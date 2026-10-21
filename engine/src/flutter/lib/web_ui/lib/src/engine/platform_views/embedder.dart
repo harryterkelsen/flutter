@@ -323,7 +323,7 @@ class PlatformViewEmbedder {
     if (_hitTestRegionGroups.isEmpty) {
       return;
     }
-    final double devicePixelRatio = EngineFlutterDisplay.instance.devicePixelRatio;
+    final double devicePixelRatio = rasterizer.view.devicePixelRatio;
     for (final CompositionEntity entity in composition.entities) {
       if (entity is! CompositionHitTestProxy) {
         continue;
@@ -514,7 +514,7 @@ class PlatformViewEmbedder {
     //
     // HTML elements use logical (CSS) pixels, but we have been using physical
     // pixels, so scale down the head element to match the logical resolution.
-    final double scale = EngineFlutterDisplay.instance.devicePixelRatio;
+    final double scale = rasterizer.view.devicePixelRatio;
     final double inverseScale = 1 / scale;
     final scaleMatrix = Matrix4.diagonal3Values(inverseScale, inverseScale, 1);
     headTransform = scaleMatrix.multiplied(headTransform);
