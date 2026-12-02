@@ -1834,6 +1834,38 @@ void main() {
       expect(attached.single.$2, expected);
       expect(hitTestRegionTimelineCount(), 1);
     });
+
+    test('detaching a PipelineOwner resets hit-test regions and notifies listeners once', () {
+      final updates = <Float64List>[];
+      const claim = Rect.fromLTWH(10, 20, 80, 40);
+      final PipelineOwner owner = createViewOwner(
+        _stack(<RenderBox>[
+          _at(const Rect.fromLTWH(0, 0, 200, 200), _platformView(1)),
+          _at(claim, _hitTarget()),
+        ]),
+        updates,
+        parent: binding.rootPipelineOwner,
+      );
+      final Float64List expected = _payload(<(int, List<Rect>)>[
+        (1, <Rect>[claim]),
+      ]);
+
+      compositeOwner(owner);
+      expect(owner.debugLastHitTestRegions, expected);
+      expect(updates, <Float64List>[expected]);
+
+      // Detaching the child PipelineOwner resets its cached regions and sends
+      // a single empty payload.
+      binding.rootPipelineOwner.dropChild(owner);
+      expect(owner.debugLastHitTestRegions, isNull);
+      expect(updates, <Float64List>[expected, Float64List(0)]);
+
+      // Re-attaching recomputes and sends the regions on the next composite.
+      binding.rootPipelineOwner.adoptChild(owner);
+      compositeOwner(owner);
+      expect(owner.debugLastHitTestRegions, expected);
+      expect(updates, <Float64List>[expected, Float64List(0), expected]);
+    });
   });
 
   group('when the flag is already on before setUp', () {
