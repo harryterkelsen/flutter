@@ -22,7 +22,9 @@ mixin AutomaticPointerInterceptorsBench on WidgetRecorder {
   @override
   Future<void> setUpAll() async {
     await super.setUpAll();
+    // ignore: experimental_member_use
     _previousEnabled = RendererBinding.instance.automaticPointerInterceptorsEnabled;
+    // ignore: experimental_member_use
     RendererBinding.instance.automaticPointerInterceptorsEnabled = true;
   }
 
@@ -30,6 +32,7 @@ mixin AutomaticPointerInterceptorsBench on WidgetRecorder {
   Future<void> tearDownAll() async {
     final bool? previous = _previousEnabled;
     if (previous != null) {
+      // ignore: experimental_member_use
       RendererBinding.instance.automaticPointerInterceptorsEnabled = previous;
       _previousEnabled = null;
     }
