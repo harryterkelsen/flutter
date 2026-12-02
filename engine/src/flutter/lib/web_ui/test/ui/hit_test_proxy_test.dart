@@ -19,7 +19,6 @@ import 'utils.dart';
 EngineFlutterWindow get implicitView => EnginePlatformDispatcher.instance.implicitView!;
 
 DomElement get sceneHost => implicitView.dom.sceneHost;
-DomShadowRoot get renderingHost => implicitView.dom.renderingHost;
 
 void main() {
   internalBootstrapBrowserTest(() => testMain);
@@ -730,27 +729,12 @@ Future<void> testMain() async {
         _expectSingleProxyRects(<ui.Rect>[_pv2Rect]);
       });
 
-      test('immediately removes proxies when an empty payload is reported without rendering a new scene or when a platform view is disposed', () async {
-        await renderDialogOverPlatformView();
-        expect(_proxies(), hasLength(1));
-
-        // Reporting an empty payload without a subsequent scene render (such as
-        // when automaticPointerInterceptorsEnabled is toggled off at runtime or
-        // a View widget is removed from a ViewCollection) removes proxies immediately.
-        implicitView.updateHitTestRegions(Float64List(0));
-        expect(_proxies(), isEmpty);
-        expect(_sceneChildren(), <String>['pv-$_pv1', 'pv-$_pv2']);
-
-        // Re-render with non-empty regions, then dispose PV1 directly.
-        await renderDialogOverPlatformView();
-        expect(_proxies(), hasLength(1));
-        renderer.rasterizers[implicitView.viewId]!.viewEmbedder.disposeView(_pv1);
-        expect(_proxies(), isEmpty);
-      });
-
       test('manages hit-test proxies independently across multiple FlutterViews, moving platform views, and view removal', () async {
         final DomElement host2 = createDomElement('div');
         host2.style
+          ..position = 'absolute'
+          ..left = '0px'
+          ..top = '0px'
           ..width = '800px'
           ..height = '600px';
         domDocument.body!.append(host2);
@@ -787,14 +771,14 @@ Future<void> testMain() async {
         Future<void> renderViewWithRegions(
           EngineFlutterView view,
           ui.Scene scene,
-          Float64List regions,
+          Float64List? regions,
         ) async {
-          final Future<void> rendered = renderer.renderScene(scene, view);
-          view.updateHitTestRegions(regions);
-          await rendered;
+          ui_web.setSceneHitTestRegions(scene, regions);
+          await renderer.renderScene(scene, view, size: ui.Size(800 * dpr, 600 * dpr));
         }
 
         // 1. Render separate platform views and payloads into implicitView and view2.
+        const view2ProxyRect = ui.Rect.fromLTWH(100, 75, 40, 40);
         await renderViewWithRegions(
           implicitView,
           buildPvScene(<(int, ui.Rect)>[(pv101, _pv1Rect)], dpr),
@@ -806,7 +790,7 @@ Future<void> testMain() async {
           view2,
           buildPvScene(<(int, ui.Rect)>[(pv102, _pv2Rect)], dpr),
           _payload(<(int, List<ui.Rect>)>[
-            (pv102, <ui.Rect>[_dialogRect]),
+            (pv102, <ui.Rect>[view2ProxyRect]),
           ], dpr),
         );
 
@@ -820,7 +804,20 @@ Future<void> testMain() async {
 
         expect(_sceneChildren(view2), <String>['pv-$pv102', 'proxy']);
         expect(_proxies(view2), hasLength(1));
-        _expectProxyRect(_proxies(view2).single.children.single, _dialogRect, view: view2);
+        _expectProxyRect(_proxies(view2).single.children.single, view2ProxyRect, view: view2);
+
+        // Overlapping FlutterViews keep pointer-events: auto on <flutter-view> and
+        // <flt-glass-pane>, so view2 stacks above implicitView in DOM hit testing.
+        expect(view2.dom.rootElement.style.pointerEvents, isNot('none'));
+        expect(view2.dom.platformViewsHost.style.pointerEvents, isNot('none'));
+        expect(view2.dom.sceneHost.style.pointerEvents, 'none');
+        final ui.Offset dialogClient = _toClient(_dialogPoint, view: view2);
+        expect(
+          domDocument.elementFromPoint(dialogClient.dx.round(), dialogClient.dy.round()),
+          view2.dom.platformViewsHost,
+        );
+        expect(_elementAt(_dialogPoint, view: view2), _proxies(view2).single.children.single);
+        expect(_platformViewIdOf(_elementAt(_pv2Point, view: view2)), pv102);
 
         // 2. Move pv102 from view2 to implicitView.
         await renderViewWithRegions(
@@ -828,22 +825,18 @@ Future<void> testMain() async {
           buildPvScene(<(int, ui.Rect)>[(pv101, _pv1Rect), (pv102, _pv2Rect)], dpr),
           _payload(<(int, List<ui.Rect>)>[
             (pv101, <ui.Rect>[_barrierRect]),
-            (pv102, <ui.Rect>[_dialogRect]),
+            (pv102, <ui.Rect>[view2ProxyRect]),
           ], dpr),
         );
-        await renderViewWithRegions(
-          view2,
-          buildPvScene(const <(int, ui.Rect)>[], dpr),
-          Float64List(0),
-        );
+        await renderViewWithRegions(view2, buildPvScene(const <(int, ui.Rect)>[], dpr), null);
 
         expect(_proxies(view2), isEmpty);
         expect(_sceneChildren(view2), isEmpty);
         expect(_sceneChildren(implicitView), <String>['pv-$pv101', 'proxy', 'pv-$pv102', 'proxy']);
         expect(_proxies(implicitView), hasLength(2));
 
-        // 3. Move pv102 back into view2, then simulate removing view2's View widget
-        // (reporting an empty payload to view2 without rendering another scene on view2).
+        // 3. Move pv102 back into view2, then render view2 with a zero-rect group
+        // ([pv102, 0]) -> view2's proxies are cleared while implicitView stays intact.
         await renderViewWithRegions(
           implicitView,
           buildPvScene(<(int, ui.Rect)>[(pv101, _pv1Rect)], dpr),
@@ -855,31 +848,35 @@ Future<void> testMain() async {
           view2,
           buildPvScene(<(int, ui.Rect)>[(pv102, _pv2Rect)], dpr),
           _payload(<(int, List<ui.Rect>)>[
-            (pv102, <ui.Rect>[_dialogRect]),
+            (pv102, <ui.Rect>[view2ProxyRect]),
           ], dpr),
         );
         expect(_proxies(view2), hasLength(1));
 
-        view2.updateHitTestRegions(Float64List(0));
+        await renderViewWithRegions(
+          view2,
+          buildPvScene(<(int, ui.Rect)>[(pv102, _pv2Rect)], dpr),
+          Float64List.fromList(<double>[pv102.toDouble(), 0]),
+        );
         expect(_proxies(view2), isEmpty);
+        expect(_sceneChildren(view2), <String>['pv-$pv102']);
         expect(_proxies(implicitView), hasLength(1));
 
-        // 4. Re-render view2 with a proxy, then report a non-empty payload containing
-        // only a zero-rect group ([pv102, 0]) without rendering a new scene ->
-        // view2's proxies are immediately cleared while implicitView's proxy stays intact.
+        // 4. Re-render view2 with a proxy, then dispose and unregister view2 ->
+        // view2's rasterizer and embedder are disposed while implicitView's proxy stays intact.
         await renderViewWithRegions(
           view2,
           buildPvScene(<(int, ui.Rect)>[(pv102, _pv2Rect)], dpr),
           _payload(<(int, List<ui.Rect>)>[
-            (pv102, <ui.Rect>[_dialogRect]),
+            (pv102, <ui.Rect>[view2ProxyRect]),
           ], dpr),
         );
         expect(_proxies(view2), hasLength(1));
 
-        view2.updateHitTestRegions(Float64List.fromList(<double>[pv102.toDouble(), 0]));
-        expect(_proxies(view2), isEmpty);
-        expect(_sceneChildren(view2), <String>['pv-$pv102']);
+        EnginePlatformDispatcher.instance.viewManager.disposeAndUnregisterView(view2.viewId);
+        expect(renderer.rasterizers[view2.viewId], isNull);
         expect(_proxies(implicitView), hasLength(1));
+        expect(_sceneChildren(implicitView), <String>['pv-$pv101', 'proxy']);
       });
     });
   }
@@ -1635,10 +1632,11 @@ ui.Offset _toClient(ui.Offset point, {EngineFlutterView? view}) {
   return ui.Offset(origin.left + point.dx, origin.top + point.dy);
 }
 
-/// Hit tests the rendering shadow root at [point] (relative to the view).
-DomElement? _elementAt(ui.Offset point) {
-  final ui.Offset client = _toClient(point);
-  return renderingHost.elementFromPoint(client.dx.round(), client.dy.round());
+/// Hit tests [view]'s rendering shadow root at [point] (relative to the view).
+DomElement? _elementAt(ui.Offset point, {EngineFlutterView? view}) {
+  final EngineFlutterView targetView = view ?? implicitView;
+  final ui.Offset client = _toClient(point, view: targetView);
+  return targetView.dom.renderingHost.elementFromPoint(client.dx.round(), client.dy.round());
 }
 
 void _expectProxyRects(DomElement proxy, List<ui.Rect> expected, {EngineFlutterView? view}) {
