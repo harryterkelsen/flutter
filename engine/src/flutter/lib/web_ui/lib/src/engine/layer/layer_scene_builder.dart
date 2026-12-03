@@ -15,6 +15,14 @@ class LayerScene implements ui.Scene {
 
   final LayerTree layerTree;
 
+  /// The hit-test regions attached to this scene by the framework, if any.
+  ///
+  /// Encoded as a flat, paint-ordered list of groups
+  /// `[platformViewId, n, (left, top, right, bottom) × n, …]` in physical
+  /// pixels. Carried through [RenderQueue] so regions stay paired with the
+  /// scene they were computed for.
+  Float64List? hitTestRegions;
+
   @override
   void dispose() {
     layerTree.rootLayer.dispose();
