@@ -8,6 +8,8 @@
 // integration. The geometry, claim rules and bookkeeping are covered in
 // test/rendering/hit_test_regions_test.dart.
 
+import 'dart:ui' as ui;
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/rendering.dart';
@@ -146,6 +148,11 @@ void main() {
     WidgetTester tester,
   ) async {
     enablePass(tester);
+    Float64List? lastAttachedRegions;
+    debugAttachHitTestRegionsToSceneOverride = (ui.Scene scene, Float64List? regions) {
+      lastAttachedRegions = regions;
+    };
+    addTearDown(() => debugAttachHitTestRegionsToSceneOverride = null);
     const homeButton = Rect.fromLTWH(20, 30, 80, 40);
     const barrier = Rect.fromLTWH(0, 0, 800, 600);
     const dialogHeader = Rect.fromLTWH(100, 100, 200, 40);
@@ -209,12 +216,79 @@ void main() {
       1: <Rect>{homeButton, barrier, dialogHeader},
       2: <Rect>{dialogButton},
     });
+
+    // The scene rendered for the view hosting the dialog has the same payload
+    // attached.
+    expect(
+      lastAttachedRegions,
+      equals(debugLastHitTestRegionsFor(RendererBinding.instance.rootPipelineOwner)),
+    );
+  });
+
+  testWidgets('attaches hit-test regions to the scene of an explicit View widget', (
+    WidgetTester tester,
+  ) async {
+    enablePass(tester);
+    final attached = <(ui.Scene, Float64List?)>[];
+    debugAttachHitTestRegionsToSceneOverride = (ui.Scene scene, Float64List? regions) {
+      attached.add((scene, regions));
+    };
+    addTearDown(() => debugAttachHitTestRegionsToSceneOverride = null);
+
+    Widget buildView({required bool withPlatformView}) {
+      return View(
+        view: tester.view,
+        child: Directionality(
+          textDirection: TextDirection.ltr,
+          child: Stack(
+            children: <Widget>[
+              if (withPlatformView)
+                Positioned.fromRect(
+                  rect: const Rect.fromLTWH(0, 0, 400, 400),
+                  child: _platformView(1),
+                ),
+              Positioned.fromRect(
+                rect: const Rect.fromLTWH(10, 20, 100, 50),
+                child: const Listener(behavior: HitTestBehavior.opaque),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+
+    // The View widget owns its PipelineOwner instead of using the binding's.
+    await tester.pumpWidget(wrapWithView: false, buildView(withPlatformView: true));
+    expect(attached, isNotEmpty);
+    expect(
+      attached.last.$2,
+      equals(
+        Float64List.fromList(<double>[
+          1.0,
+          1.0,
+          10.0 * _devicePixelRatio,
+          20.0 * _devicePixelRatio,
+          110.0 * _devicePixelRatio,
+          70.0 * _devicePixelRatio,
+        ]),
+      ),
+    );
+
+    attached.clear();
+    await tester.pumpWidget(wrapWithView: false, buildView(withPlatformView: false));
+    expect(attached, isNotEmpty);
+    expect(attached.last.$2, isNull);
   });
 
   testWidgets('a closing dialog stops claiming as soon as its exit animation starts', (
     WidgetTester tester,
   ) async {
     enablePass(tester);
+    Float64List? lastAttachedRegions;
+    debugAttachHitTestRegionsToSceneOverride = (ui.Scene scene, Float64List? regions) {
+      lastAttachedRegions = regions;
+    };
+    addTearDown(() => debugAttachHitTestRegionsToSceneOverride = null);
     final homePainter = _PaintCounter();
     late BuildContext homeContext;
 
@@ -253,6 +327,10 @@ void main() {
     // paint would miss it.
     expect(homePainter.count, homePaintCount);
     expect(_lastRegions(), <int, Set<Rect>>{1: <Rect>{}});
+    expect(
+      lastAttachedRegions,
+      equals(debugLastHitTestRegionsFor(RendererBinding.instance.rootPipelineOwner)),
+    );
   });
 
   testWidgets('render boxes that have never been laid out are skipped', (
