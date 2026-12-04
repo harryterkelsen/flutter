@@ -11,6 +11,7 @@ library;
 import 'package:flutter/animation.dart';
 import 'package:flutter/rendering.dart';
 
+import '../rendering/hit_test_regions.dart';
 import 'framework.dart';
 import 'scroll_delegate.dart';
 import 'scroll_notification.dart';
@@ -579,6 +580,7 @@ abstract class RenderTwoDimensionalViewport extends RenderBox implements RenderA
       _debugDanglingKeepAlives = <RenderBox>[];
       return true;
     }());
+    registerHitTestRegionPaintOrderVisitor(this, _visitChildrenInPaintOrder);
   }
 
   bool _hasSetCacheExtentStyle;
@@ -963,6 +965,19 @@ abstract class RenderTwoDimensionalViewport extends RenderBox implements RenderA
       child = childParentData._nextSibling;
     }
     // Do not visit children in [_keepAliveBucket].
+  }
+
+  // Mirrors [paint]: children in [_keepAliveBucket] are never painted, and
+  // only visible children are painted, in child order.
+  void _visitChildrenInPaintOrder(RenderObjectVisitor visitor) {
+    RenderBox? child = _firstChild;
+    while (child != null) {
+      final TwoDimensionalViewportParentData childParentData = parentDataOf(child);
+      if (childParentData._paintExtent != null && childParentData.isVisible) {
+        visitor(child);
+      }
+      child = childParentData._nextSibling;
+    }
   }
 
   @override
