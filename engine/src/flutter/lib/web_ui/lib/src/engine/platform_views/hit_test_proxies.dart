@@ -51,7 +51,11 @@ List<HitTestProxyGroup> decodeHitTestRegions(Float64List regions) {
   return groups;
 }
 
-/// Creates an empty `<flt-hit-test-proxy>` element.
+final List<DomElement> _proxyElementPool = <DomElement>[];
+final List<DomElement> _rectElementPool = <DomElement>[];
+
+/// Creates an empty `<flt-hit-test-proxy>` element, reusing a pooled element if
+/// available.
 ///
 /// Like platform views, the element is anchored to the top-left corner of the
 /// scene and scales its children from its top-left corner, so that they can be
@@ -60,6 +64,9 @@ List<HitTestProxyGroup> decodeHitTestRegions(Float64List regions) {
 /// events in place of the platform views painted below them. The events then
 /// bubble up to the Flutter view, which forwards them to the framework.
 DomElement createHitTestProxyElement() {
+  if (_proxyElementPool.isNotEmpty) {
+    return _proxyElementPool.removeLast();
+  }
   final DomElement element = createDomElement('flt-hit-test-proxy');
   // Without an explicit left/top, WebKit places an absolutely positioned
   // element at its static position, after the preceding siblings. The origin
@@ -74,23 +81,80 @@ DomElement createHitTestProxyElement() {
   return element;
 }
 
-/// Replaces the children of a `<flt-hit-test-proxy>` [element] with one child
-/// element per rect in [rects].
+/// Detaches any child rect elements of [element] and returns both the children
+/// and [element] to the hit-test proxy pools for reuse.
+void releaseHitTestProxyElement(DomElement element) {
+  while (element.lastElementChild != null) {
+    final DomElement child = element.lastElementChild!;
+    child.remove();
+    _rectElementPool.add(child);
+  }
+  _proxyElementPool.add(element);
+}
+
+/// Clears the pooled `<flt-hit-test-proxy>` and child `<div>` elements.
+void clearHitTestProxyPool() {
+  _proxyElementPool.clear();
+  _rectElementPool.clear();
+}
+
+DomElement _createOrTakeRectElement() {
+  if (_rectElementPool.isNotEmpty) {
+    return _rectElementPool.removeLast();
+  }
+  final DomElement rectElement = createDomHTMLDivElement();
+  rectElement.style
+    ..position = 'absolute'
+    ..pointerEvents = 'auto';
+  return rectElement;
+}
+
+/// Updates the children of a `<flt-hit-test-proxy>` [element] in-place with one
+/// child element per rect in [rects], reusing existing and pooled `<div>`
+/// elements.
 ///
 /// The children are positioned using the [rects], in physical pixels, and
 /// [element] scales them down to CSS pixels using [devicePixelRatio].
-void updateHitTestProxyElement(DomElement element, List<ui.Rect> rects, double devicePixelRatio) {
-  element.style.transform = 'scale(${1 / devicePixelRatio})';
-  element.clearChildren();
-  for (final rect in rects) {
-    final DomElement rectElement = createDomHTMLDivElement();
+///
+/// If [previousRects] describes what the existing children of [element] were
+/// last built with, children whose rect is unchanged are left untouched.
+/// Comparing the numbers avoids reading the styles back from the browser, which
+/// serializes them differently from Dart (for example, `10px` rather than
+/// `10.0px`).
+void updateHitTestProxyElement(
+  DomElement element,
+  List<ui.Rect> rects,
+  double devicePixelRatio, {
+  List<ui.Rect>? previousRects,
+  double? previousDevicePixelRatio,
+}) {
+  if (previousDevicePixelRatio != devicePixelRatio) {
+    element.style.transform = 'scale(${1 / devicePixelRatio})';
+  }
+  DomElement? currentChild = element.firstElementChild;
+  for (var i = 0; i < rects.length; i++) {
+    final ui.Rect rect = rects[i];
+    final DomElement rectElement;
+    if (currentChild != null) {
+      rectElement = currentChild;
+      currentChild = currentChild.nextElementSibling;
+      if (previousRects != null && i < previousRects.length && previousRects[i] == rect) {
+        continue;
+      }
+    } else {
+      rectElement = _createOrTakeRectElement();
+      element.append(rectElement);
+    }
     rectElement.style
-      ..position = 'absolute'
-      ..pointerEvents = 'auto'
       ..left = '${rect.left}px'
       ..top = '${rect.top}px'
       ..width = '${rect.width}px'
       ..height = '${rect.height}px';
-    element.append(rectElement);
+  }
+  while (currentChild != null) {
+    final DomElement? next = currentChild.nextElementSibling;
+    currentChild.remove();
+    _rectElementPool.add(currentChild);
+    currentChild = next;
   }
 }

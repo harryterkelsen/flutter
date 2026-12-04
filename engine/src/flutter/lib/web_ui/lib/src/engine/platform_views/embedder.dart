@@ -57,6 +57,10 @@ class PlatformViewEmbedder {
   /// The most recent composition.
   Composition _activeComposition = Composition();
 
+  /// The most recent raw hit-test regions payload received by
+  /// [updateHitTestRegions].
+  Float64List? _lastHitTestRegionsPayload;
+
   /// The most recent hit-test regions, as groups of rects (in physical pixels)
   /// in paint order.
   ///
@@ -126,11 +130,28 @@ class PlatformViewEmbedder {
   /// that content is still painted above it. Groups with no such preceding
   /// group are ignored.
   ///
+  /// Reporting a payload equal to the previous one is a no-op: it is neither
+  /// decoded again nor does it touch the proxies' child elements. The proxies
+  /// are still inserted into every subsequent composition.
+  ///
   /// See [decodeHitTestRegions] for the encoding of [regions].
   void updateHitTestRegions(Float64List? regions) {
-    _hitTestRegionGroups = regions == null || regions.isEmpty
-        ? const <HitTestProxyGroup>[]
-        : decodeHitTestRegions(regions);
+    if (regions == null || regions.isEmpty) {
+      if (_lastHitTestRegionsPayload == null) {
+        return;
+      }
+      _lastHitTestRegionsPayload = null;
+      _hitTestRegionGroups = const <HitTestProxyGroup>[];
+      return;
+    }
+    final Float64List? lastPayload = _lastHitTestRegionsPayload;
+    if (identical(lastPayload, regions) || listEquals(lastPayload, regions)) {
+      return;
+    }
+    // Keep a copy so that a caller reusing and mutating its buffer is not
+    // mistaken for reporting an unchanged payload.
+    _lastHitTestRegionsPayload = Float64List.fromList(regions);
+    _hitTestRegionGroups = decodeHitTestRegions(regions);
   }
 
   /// Inserts a [CompositionHitTestProxy] right after each platform view in
@@ -159,7 +180,12 @@ class PlatformViewEmbedder {
         precedingViewId = group.viewId;
       }
       if (precedingViewId != null && group.rects.isNotEmpty) {
-        (mergedRects[precedingViewId] ??= <ui.Rect>[]).addAll(group.rects);
+        final List<ui.Rect>? existing = mergedRects[precedingViewId];
+        if (existing == null) {
+          mergedRects[precedingViewId] = group.rects;
+        } else {
+          mergedRects[precedingViewId] = <ui.Rect>[...existing, ...group.rects];
+        }
       }
     }
     _mergeHitTestProxyRects(composition, mergedRects);
@@ -240,11 +266,17 @@ class PlatformViewEmbedder {
       final _HitTestProxyElement? proxy = _hitTestProxies[entity.viewId];
       if (proxy != null &&
           proxy.devicePixelRatio == devicePixelRatio &&
-          listEquals(proxy.rects, entity.rects)) {
+          (identical(proxy.rects, entity.rects) || listEquals(proxy.rects, entity.rects))) {
         continue;
       }
       final DomElement element = proxy?.element ?? createHitTestProxyElement();
-      updateHitTestProxyElement(element, entity.rects, devicePixelRatio);
+      updateHitTestProxyElement(
+        element,
+        entity.rects,
+        devicePixelRatio,
+        previousRects: proxy?.rects,
+        previousDevicePixelRatio: proxy?.devicePixelRatio,
+      );
       _hitTestProxies[entity.viewId] = (
         element: element,
         rects: entity.rects,
@@ -256,7 +288,11 @@ class PlatformViewEmbedder {
   /// Removes the `<flt-hit-test-proxy>` element that follows the platform view
   /// with id [viewId] from the DOM.
   void _removeHitTestProxy(int viewId) {
-    _hitTestProxies.remove(viewId)?.element.remove();
+    final DomElement? element = _hitTestProxies.remove(viewId)?.element;
+    if (element != null) {
+      element.remove();
+      releaseHitTestProxyElement(element);
+    }
   }
 
   /// Prepares to composite [viewId].
@@ -909,7 +945,9 @@ class PlatformViewEmbedder {
   void dispose() {
     _viewClipChains.keys.toList().forEach(disposeView);
     _hitTestProxies.keys.toList().forEach(_removeHitTestProxy);
+    clearHitTestProxyPool();
     _hitTestRegionGroups = const <HitTestProxyGroup>[];
+    _lastHitTestRegionsPayload = null;
     _context.disposeRecorders();
     _context = EmbedderFrameContext();
     _currentCompositionParams.clear();
