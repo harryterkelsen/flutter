@@ -11,3 +11,9 @@ import 'dart:ui_web' as ui_web;
 void attachHitTestRegionsToScene(ui.Scene scene, Float64List? regions) {
   ui_web.setSceneHitTestRegions(scene, regions);
 }
+
+/// Returns whether the web platform view with [viewId] was registered with
+/// `isVisible: false`.
+bool isInvisiblePlatformView(int viewId) {
+  return ui_web.isPlatformViewInvisible(viewId);
+}

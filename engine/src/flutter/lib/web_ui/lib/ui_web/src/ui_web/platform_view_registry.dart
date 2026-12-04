@@ -31,6 +31,12 @@ void debugOverridePlatformViewRegistry(PlatformViewRegistry? value) {
   _platformViewRegistryOverride = value;
 }
 
+/// Returns whether the platform view with [viewId] was registered with
+/// `isVisible: false`.
+// Low-level helper for Flutter's rendering library (`dart:ui_web` is accessible
+// from `package:flutter`, while `@internal` blocks cross-package imports).
+bool isPlatformViewInvisible(int viewId) => PlatformViewManager.instance.isInvisible(viewId);
+
 /// A registry for factories that create platform views.
 class PlatformViewRegistry {
   /// The view type of the built-in factory that creates visible platform view
