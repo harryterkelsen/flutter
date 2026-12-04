@@ -19,7 +19,10 @@
 /// walked.
 ///
 /// @docImport 'package:flutter/services.dart';
+/// @docImport 'package:flutter/widgets.dart';
 ///
+/// @docImport 'flow.dart';
+/// @docImport 'proxy_sliver.dart';
 /// @docImport 'stack.dart';
 library;
 
@@ -38,7 +41,13 @@ import 'debug.dart';
 import 'object.dart';
 import 'platform_view.dart';
 import 'proxy_box.dart';
+import 'proxy_sliver.dart';
+import 'sliver.dart';
+import 'sliver_group.dart';
+import 'sliver_multi_box_adaptor.dart';
+import 'stack.dart';
 import 'view.dart';
+import 'viewport.dart';
 
 /// Whether the hit-test region pass can run on the current platform.
 ///
@@ -293,7 +302,7 @@ void attachHitTestRegionsToScene(ui.Scene scene, Float64List? regions) {
 /// The hit-test regions collected for a single [PlatformViewRenderBox].
 ///
 /// One group is created for every non-empty, non-transparent platform view
-/// encountered during the child-order walk in [computeHitTestRegions].
+/// encountered during the paint-order walk in [computeHitTestRegions].
 ///
 /// * `viewId` is the [PlatformViewController.viewId] of the platform view, so
 ///   the engine can tell which platform view the regions sit on top of.
@@ -307,11 +316,45 @@ void attachHitTestRegionsToScene(ui.Scene scene, Float64List? regions) {
 ///   overlap a platform view and accept pointer events.
 typedef _PlatformViewHitTestGroup = ({int viewId, Rect platformViewRect, List<Rect> rects});
 
+// Per-render-object hit-test region overrides registered by render objects
+// outside `rendering/` or those with library-private paint-order state (such
+// as `RenderFlow`, `_RenderTheater`, and `RenderTwoDimensionalViewport`).
+class _HitTestRegionHooks {
+  void Function(RenderObjectVisitor visitor)? visitChildrenInPaintOrder;
+}
+
+final Expando<_HitTestRegionHooks> _hitTestRegionHooks = Expando<_HitTestRegionHooks>(
+  '_hitTestRegionHooks',
+);
+
+// Fast-path flags so [computeHitTestRegions] and [_visitChildrenInPaintOrderFor]
+// skip Expando (JS WeakMap) lookups until at least one hook is registered.
+bool _hasHitTestRegionHooks = false;
+bool _hasPaintOrderHooks = false;
+
+/// Registers a paint-order child visitor for [node] to be used by
+/// [computeHitTestRegions].
+///
+/// Render objects outside `rendering/` (such as `_RenderTheater` and
+/// [RenderTwoDimensionalViewport]) and render objects whose paint order relies
+/// on library-private state (such as [RenderFlow]) call this in their
+/// constructor instead of adding override points to [RenderObject].
+@internal
+void registerHitTestRegionPaintOrderVisitor(
+  RenderObject node,
+  void Function(RenderObjectVisitor visitor) visitor,
+) {
+  _hasHitTestRegionHooks = true;
+  _hasPaintOrderHooks = true;
+  (_hitTestRegionHooks[node] ??= _HitTestRegionHooks()).visitChildrenInPaintOrder = visitor;
+}
+
 // Whether pointer events can reach [node]'s children.
 bool _hitTestsChildrenFor(RenderObject node) {
   return switch (node) {
     RenderIgnorePointer() => !node.ignoring,
     RenderAbsorbPointer() => !node.absorbing,
+    RenderSliverIgnorePointer() => !node.ignoring,
     _ => true,
   };
 }
@@ -323,6 +366,109 @@ bool _hitTestsChildrenOutsideBoundsFor(RenderBox node) {
     RenderTransform() || RenderFractionalTranslation() || RenderFollowerLayer() => true,
     _ => false,
   };
+}
+
+// Visits [node]'s immediate children that are painted, in paint order.
+void _visitChildrenInPaintOrderFor(
+  RenderObject node,
+  RenderObjectVisitor visitor, {
+  _HitTestRegionHooks? hooks,
+}) {
+  final void Function(RenderObjectVisitor visitor)? hook =
+      (hooks ?? (_hasPaintOrderHooks ? _hitTestRegionHooks[node] : null))
+          ?.visitChildrenInPaintOrder;
+  if (hook != null) {
+    hook(visitor);
+    return;
+  }
+  switch (node) {
+    case RenderViewportBase():
+      switch (node.paintOrder) {
+        case SliverPaintOrder.firstIsTop:
+          RenderSliver? child = node.lastChild;
+          while (child != null) {
+            if (child.geometry?.visible ?? false) {
+              visitor(child);
+            }
+            child = node.childBefore(child);
+          }
+        case SliverPaintOrder.lastIsTop:
+          RenderSliver? child = node.firstChild;
+          while (child != null) {
+            if (child.geometry?.visible ?? false) {
+              visitor(child);
+            }
+            child = node.childAfter(child);
+          }
+      }
+    case RenderSliverMainAxisGroup():
+      RenderSliver? child = node.lastChild;
+      while (child != null) {
+        if (child.geometry?.visible ?? false) {
+          visitor(child);
+        }
+        child = node.childBefore(child);
+      }
+    case RenderSliverCrossAxisGroup():
+      RenderSliver? child = node.firstChild;
+      while (child != null) {
+        if (child.geometry?.visible ?? false) {
+          visitor(child);
+        }
+        child = node.childAfter(child);
+      }
+    case RenderSliverMultiBoxAdaptor():
+      RenderBox? child = node.firstChild;
+      while (child != null) {
+        if (node.paintsChild(child) && child.hasSize) {
+          final double? layoutOffset = node.childScrollOffset(child);
+          if (layoutOffset != null) {
+            final double mainAxisDelta = layoutOffset - node.constraints.scrollOffset;
+            final double paintExtent = switch (node.constraints.axis) {
+              Axis.horizontal => child.size.width,
+              Axis.vertical => child.size.height,
+            };
+            if (mainAxisDelta < node.constraints.remainingPaintExtent &&
+                mainAxisDelta + paintExtent > 0) {
+              visitor(child);
+            }
+          }
+        }
+        child = node.childAfter(child);
+      }
+    case RenderIndexedStack():
+      final int? index = node.index;
+      if (index == null) {
+        return;
+      }
+      RenderBox? child = node.firstChild;
+      for (var i = 0; i < index && child != null; i += 1) {
+        child = node.childAfter(child);
+      }
+      if (child != null) {
+        visitor(child);
+      }
+    case RenderOffstage():
+      if (!node.offstage) {
+        node.visitChildren(visitor);
+      }
+    case RenderSliverOffstage():
+      if (!node.offstage) {
+        node.visitChildren(visitor);
+      }
+    case RenderFollowerLayer():
+      if (node.link.leader != null || node.showWhenUnlinked) {
+        node.visitChildren(visitor);
+      }
+    default:
+      node.visitChildren(visitor);
+  }
+}
+
+/// Visits the immediate children of [node] that are painted, in paint order.
+@visibleForTesting
+void visitChildrenInPaintOrder(RenderObject node, RenderObjectVisitor visitor) {
+  _visitChildrenInPaintOrderFor(node, visitor);
 }
 
 // Whether [transform] is finite and invertible both in 3D (matching
@@ -376,10 +522,9 @@ Float64List _encodeHitTestRegionGroups(List<_PlatformViewHitTestGroup> groups) {
   return payload;
 }
 
-/// Walks the render tree rooted at [root] in child order (an approximation of
-/// paint order; see below) and encodes the bounding rectangles of render
-/// objects that paint on top of one or more [PlatformViewRenderBox] instances
-/// and claim pointer events.
+/// Walks the render tree rooted at [root] in paint order and encodes the
+/// bounding rectangles of render objects that paint on top of one or more
+/// [PlatformViewRenderBox] instances and claim pointer events.
 ///
 /// The rectangles are in [root]'s coordinate space, which is physical pixels
 /// when [root] is a [RenderView].
@@ -393,18 +538,37 @@ Float64List _encodeHitTestRegionGroups(List<_PlatformViewHitTestGroup> groups) {
 ///
 /// ## How the regions are collected
 ///
-/// * The walk follows [RenderObject.visitChildren] and treats anything visited
-///   after a platform view as painting on top of it. Child order matches paint
-///   order for most render objects, but not all: for example, viewports may
-///   paint their slivers in reverse order, and [RenderIndexedStack] lays out
-///   (and so is visited for) children that it does not paint. Such render
-///   objects are not handled specially yet, so regions under them may be
-///   missing or spurious.
+/// In one sentence: walk the render tree in paint order, tracking the
+/// accumulated paint transform and clips; every time a platform view is
+/// painted, start a new group for it, and every render box painted after that
+/// which would accept a pointer event and overlaps any platform view painted
+/// so far contributes its clipped, transformed bounds to the most recent group.
+///
+/// In more detail:
+///
+/// * The walk visits painted children in paint order and treats anything
+///   visited after a platform view as painting on top of it. Render objects
+///   whose paint order differs from their child order (for example, viewports,
+///   which may paint their slivers in reverse order) are handled so their
+///   children are visited in paint order, and children that are not painted
+///   are skipped (for example, the child of an offstage [RenderOffstage] or
+///   [RenderSliverOffstage], the child of an unlinked [RenderFollowerLayer]
+///   whose [RenderFollowerLayer.showWhenUnlinked] is false, the hidden children
+///   of a [RenderIndexedStack], the slivers of a sliver group that are not
+///   visible, or children kept alive while scrolled out of view).
+/// * Subtrees whose parent returns false from [RenderObject.paintsChild] (such
+///   as a zero-opacity [RenderOpacity], [RenderAnimatedOpacity],
+///   [RenderSliverOpacity], or [RenderSliverAnimatedOpacity]) are not painted,
+///   so platform views inside them do not start a group, while render boxes
+///   inside them that can still be hit still claim regions over earlier
+///   painted platform views.
 /// * Each child's transform is computed with [RenderObject.applyPaintTransform],
 ///   so the rectangles are in the same coordinate space as the root (physical
 ///   pixels when [root] is a [RenderView]). Two clips are tracked separately:
-///   * A paint clip accumulated from [RenderObject.describeApproximatePaintClip],
-///     which clips both platform views and claimed Flutter rectangles.
+///   * A paint clip accumulated from [RenderObject.describeApproximatePaintClip]
+///     (except for the children of a [RenderViewportBase], which are clipped to
+///     the viewport's bounds), which clips both platform views and claimed
+///     Flutter rectangles.
 ///   * A hit-test clip accumulated from each ancestor [RenderBox]'s bounds,
 ///     matching [RenderBox.hitTest]'s `size.contains(position)` check. This
 ///     clips claimed Flutter rectangles (so content overflowing a non-clipping
@@ -415,15 +579,16 @@ Float64List _encodeHitTestRegionGroups(List<_PlatformViewHitTestGroup> groups) {
 ///     [RenderFollowerLayer]). It does not clip platform views, because an
 ///     overflowing platform view DOM element still receives pointer events from
 ///     the browser unless visually clipped.
-/// * Subtrees that cannot be painted or receive pointer events are skipped:
-///   offstage subtrees ([RenderOffstage]), render boxes that have never been
-///   laid out, and subtrees with singular or non-finite paint transforms are
-///   not visited at all. For render objects handled by top-level dispatch that
-///   block pointer events from reaching their children — an ignoring
-///   [RenderIgnorePointer] or an absorbing [RenderAbsorbPointer] — no
-///   descendant claims a region. Such a render object may still claim its own
-///   bounds, and a platform view in its subtree still starts a group, because
-///   the browser still delivers pointer events to the platform view.
+/// * Subtrees that cannot be painted or receive pointer events do not claim
+///   regions: render boxes that have never been laid out and subtrees with
+///   singular or non-finite paint transforms are not visited at all, and no
+///   descendant of a render object handled by top-level dispatch that blocks
+///   pointer events from reaching its children — such as an ignoring
+///   [RenderIgnorePointer] or [RenderSliverIgnorePointer], or an absorbing
+///   [RenderAbsorbPointer] — claims a region. Such a render object may still
+///   claim its own bounds, and a platform view in its subtree still starts a
+///   group, because the browser still delivers pointer events to the platform
+///   view.
 /// * A render box claims its bounds if it is an absorbing
 ///   [RenderAbsorbPointer], or if [RenderBox.hitTestSelf] returns true at its
 ///   center. An absorbing [RenderAbsorbPointer] claims its bounds after its
@@ -492,23 +657,40 @@ Float64List? computeHitTestRegions(RenderObject root) {
     }
   }
 
-  // Visits [node] and its descendants in child order (see above). [transform] maps
+  // Returns the clip, in [parent]'s coordinate space, that [parent] applies
+  // when painting [child], or null if it does not clip it.
+  Rect? paintClipOf(RenderObject parent, RenderObject child) {
+    // A viewport describes the clip of a sliver that a pinned or floating
+    // sliver overlaps as starting where the overlap ends, so that content
+    // scrolled under a pinned header is not reported as visible to
+    // accessibility. That content is still painted (under the header), so the
+    // viewport's own bounds are used instead.
+    if (parent is RenderViewportBase) {
+      return parent.clipBehavior == Clip.none ? null : Offset.zero & parent.size;
+    }
+    return parent.describeApproximatePaintClip(child);
+  }
+
+  // Visits [node] and its descendants in paint order (see above). [transform] maps
   // [node]'s local coordinates to the root's, [paintClip] is the accumulated
   // paint clip in root coordinates (or null if unclipped), [hitClip] is the
   // accumulated RenderBox hit-test bounds clip from ancestors in root
-  // coordinates (or null if none), and [canClaim] is false when pointer events
+  // coordinates (or null if none), [canClaim] is false when pointer events
   // cannot reach [node] because an ancestor blocks hits to its children (see
-  // [_hitTestsChildrenFor]).
+  // [_hitTestsChildrenFor]), and [isPainted] is false when an ancestor's
+  // [RenderObject.paintsChild] returned false (for example, a zero-opacity
+  // [RenderOpacity] or [RenderSliverOpacity]).
   void visit(
     RenderObject node,
     Matrix4 transform,
     Rect? paintClip,
     Rect? hitClip, {
     required bool canClaim,
+    required bool isPainted,
   }) {
-    // Offstage subtrees and boxes that have never been laid out are neither
-    // painted nor hit tested, and computing clips or transforms may read size.
-    if ((node is RenderOffstage && node.offstage) || (node is RenderBox && !node.hasSize)) {
+    // Boxes that have never been laid out are neither painted nor hit tested,
+    // and computing clips or transforms may read size.
+    if (node is RenderBox && !node.hasSize) {
       return;
     }
 
@@ -516,10 +698,13 @@ Float64List? computeHitTestRegions(RenderObject root) {
       return;
     }
 
-    // A non-transparent platform view starts a new group. Everything visited
-    // after this point paints on top of it. Platform views that do not hit-test
-    // themselves (such as PlatformViewHitTestBehavior.transparent views) do not
-    // receive pointer events and are skipped.
+    final _HitTestRegionHooks? hooks = _hasHitTestRegionHooks ? _hitTestRegionHooks[node] : null;
+
+    // A painted, non-transparent platform view starts a new group. Everything
+    // visited after this point paints on top of it. Unpainted platform views
+    // (such as those inside Opacity(0.0)) and platform views that do not
+    // hit-test themselves (such as PlatformViewHitTestBehavior.transparent
+    // views) do not receive pointer events and are skipped.
     //
     // Only [paintClip] applies to platform views, not [hitClip]: a platform
     // view overflowing a non-clipping RenderBox ancestor (such as an
@@ -527,7 +712,7 @@ Float64List? computeHitTestRegions(RenderObject root) {
     // and receives browser pointer events outside that ancestor's bounds.
     if (node is PlatformViewRenderBox) {
       // ignore: invalid_use_of_protected_member
-      if (!node.hitTestSelf(Offset.zero)) {
+      if (!isPainted || !node.hitTestSelf(Offset.zero)) {
         return;
       }
       if (!node.size.isEmpty) {
@@ -565,18 +750,19 @@ Float64List? computeHitTestRegions(RenderObject root) {
 
     // Pointer events reach [node]'s children only if they reach [node] and
     // [node] passes them on. A render object that stops them from reaching its
-    // children (an ignoring RenderIgnorePointer or an absorbing
-    // RenderAbsorbPointer) may still claim its own bounds, but nothing in its
-    // subtree does.
+    // children (an ignoring RenderIgnorePointer or RenderSliverIgnorePointer,
+    // or an absorbing RenderAbsorbPointer) may still claim its own bounds, but
+    // nothing in its subtree does.
     final bool childrenCanClaim = canClaim && _hitTestsChildrenFor(node);
     var childHitClip = hitClip;
     bool computedChildHitClip = !childrenCanClaim;
-    node.visitChildren((RenderObject child) {
-      // Offstage subtrees and boxes that have never been laid out (for
-      // example, an overlay entry that has been offstage since it was
-      // inserted) are neither painted nor hit tested, and computing clips or
-      // transforms may read size.
-      if ((child is RenderOffstage && child.offstage) || (child is RenderBox && !child.hasSize)) {
+    // Descend into the painted children in paint order, accumulating each
+    // child's paint transform and clips.
+    _visitChildrenInPaintOrderFor(node, (RenderObject child) {
+      // A box that has never been laid out (for example, an overlay entry
+      // that has been offstage since it was inserted) is not painted, and
+      // computing its clip or its children's transforms may read its size.
+      if (child is RenderBox && !child.hasSize) {
         return;
       }
       if (!computedChildHitClip) {
@@ -599,14 +785,21 @@ Float64List? computeHitTestRegions(RenderObject root) {
           }
         }
       }
-      final Rect? localClip = node.describeApproximatePaintClip(child);
+      final Rect? localClip = paintClipOf(node, child);
       final Rect? childPaintClip = localClip == null
           ? paintClip
           : _intersectLocalClip(paintClip, transform, localClip);
       final Matrix4 childTransform = transform.clone();
       node.applyPaintTransform(child, childTransform);
-      visit(child, childTransform, childPaintClip, childHitClip, canClaim: childrenCanClaim);
-    });
+      visit(
+        child,
+        childTransform,
+        childPaintClip,
+        childHitClip,
+        canClaim: childrenCanClaim,
+        isPainted: isPainted && node.paintsChild(child),
+      );
+    }, hooks: hooks);
 
     // An absorbing AbsorbPointer absorbs pointer events over its whole bounds,
     // including over any platform view inside it, so it claims its bounds
@@ -627,7 +820,7 @@ Float64List? computeHitTestRegions(RenderObject root) {
     }
   }
 
-  visit(root, Matrix4.identity(), null, null, canClaim: true);
+  visit(root, Matrix4.identity(), null, null, canClaim: true, isPainted: true);
 
   if (groups.isEmpty) {
     return null;
