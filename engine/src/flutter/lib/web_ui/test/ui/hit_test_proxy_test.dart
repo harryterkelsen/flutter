@@ -340,11 +340,12 @@ Future<void> testMain() async {
         expectProxyFor(0, _pv2Rect);
         expectProxyFor(1, _barrierRect);
 
-        // PV2 leaves the scene, taking its proxy with it.
+        // PV2 leaves the scene, taking its proxy with it. Its rects merge into
+        // the proxy of PV1, which precedes it.
         await _renderWithHitTestRegions(_buildDialogScene(dpr, includePv2: false), regions);
         expect(_sceneChildren(), <String>['pv-$_pv1', 'proxy']);
         expect(_proxies(), hasLength(1));
-        expectProxyFor(0, _barrierRect);
+        _expectProxyRects(_proxies()[0], <ui.Rect>[_barrierRect, _pv2Rect]);
 
         // PV2 comes back, and so does its proxy.
         await _renderWithHitTestRegions(_buildDialogScene(dpr), regions);
