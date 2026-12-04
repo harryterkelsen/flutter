@@ -813,6 +813,71 @@ Rect _toGlobal(Rect localRect, Matrix4 transform, {required bool isSimple}) {
   return MatrixUtils.transformRect(transform, localRect);
 }
 
+bool _isExcludedPlatformView(PlatformViewRenderBox view) {
+  // Transparent platform views return false from hitTestSelf and invisible
+  // (`isVisible: false`) views do not swallow Flutter pointer events on web.
+  // ignore: invalid_use_of_protected_member
+  return !view.hitTestSelf(Offset.zero) || isInvisiblePlatformView(view.controller.viewId);
+}
+
+({Set<RenderObject> ancestors, int visibleCount})? _collectPlatformViewAncestors(
+  RenderObject root,
+  PipelineOwner owner,
+  Set<PlatformViewRenderBox>? attached,
+) {
+  if (attached == null || attached.isEmpty) {
+    return null;
+  }
+  HashSet<RenderObject>? ancestors;
+  final bool isRootNode = identical(root, owner.rootNode);
+  var visibleCount = 0;
+  for (final PlatformViewRenderBox view in attached) {
+    if (_isExcludedPlatformView(view)) {
+      continue;
+    }
+    if (isRootNode) {
+      // Production path: every attached view is under owner.rootNode, so add
+      // directly and short-circuit on shared ancestors or root.
+      ancestors ??= HashSet<RenderObject>.identity();
+      visibleCount += 1;
+      RenderObject? node = view;
+      while (node != null) {
+        if (!ancestors.add(node) || identical(node, root)) {
+          break;
+        }
+        node = node.parent;
+      }
+    } else {
+      // Non-root subtree path (tests): buffer the chain until root or an
+      // already-confirmed ancestor is reached so sibling platform views
+      // outside [root] are neither added nor counted.
+      final chain = <RenderObject>[];
+      var underRoot = false;
+      RenderObject? node = view;
+      while (node != null) {
+        if (ancestors != null && ancestors.contains(node)) {
+          underRoot = true;
+          break;
+        }
+        chain.add(node);
+        if (identical(node, root)) {
+          underRoot = true;
+          break;
+        }
+        node = node.parent;
+      }
+      if (underRoot) {
+        (ancestors ??= HashSet<RenderObject>.identity()).addAll(chain);
+        visibleCount += 1;
+      }
+    }
+  }
+  if (visibleCount == 0 || ancestors == null) {
+    return null;
+  }
+  return (ancestors: ancestors, visibleCount: visibleCount);
+}
+
 /// Walks the render tree rooted at [root] in paint order and encodes the
 /// regions in which render objects that paint on top of one or more
 /// [PlatformViewRenderBox] instances accept pointer events.
@@ -964,65 +1029,33 @@ Float64List? computeHitTestRegions(
   int? totalVisiblePlatformViews,
 }) {
   final PipelineOwner? owner = root.owner;
-  final Set<PlatformViewRenderBox>? attachedPlatformViews = owner == null
-      ? null
-      : _attachedPlatformViews[owner];
+  const bool tracksAttachedPlatformViews = kIsWeb || kDebugMode;
+  final Set<PlatformViewRenderBox>? attachedPlatformViews =
+      owner != null && tracksAttachedPlatformViews ? _attachedPlatformViews[owner] : null;
   final Set<RenderObject>? ancestorsWithPlatformViews;
-  if (enableEarlyStop && owner != null) {
-    if (totalVisiblePlatformViews == 0 ||
-        attachedPlatformViews == null ||
-        attachedPlatformViews.isEmpty) {
+  if (enableEarlyStop && owner != null && tracksAttachedPlatformViews) {
+    if (identical(root, owner.rootNode) && totalVisiblePlatformViews == 0) {
       return null;
     }
-    final ancestors = HashSet<RenderObject>.identity();
-    final bool isRootNode = identical(root, owner.rootNode);
-    var visibleCount = 0;
-    for (final PlatformViewRenderBox view in attachedPlatformViews) {
-      // ignore: invalid_use_of_protected_member
-      if (!view.hitTestSelf(Offset.zero) || isInvisiblePlatformView(view.controller.viewId)) {
-        continue;
-      }
-      if (isRootNode) {
-        visibleCount += 1;
-        RenderObject? node = view;
-        while (node != null) {
-          if (!ancestors.add(node) || identical(node, root)) {
-            break;
-          }
-          node = node.parent;
-        }
-      } else {
-        final chain = <RenderObject>[];
-        var underRoot = false;
-        RenderObject? node = view;
-        while (node != null) {
-          if (ancestors.contains(node)) {
-            underRoot = true;
-            break;
-          }
-          chain.add(node);
-          if (identical(node, root)) {
-            underRoot = true;
-            break;
-          }
-          node = node.parent;
-        }
-        if (underRoot) {
-          ancestors.addAll(chain);
-          visibleCount += 1;
-        }
-      }
+    final ({Set<RenderObject> ancestors, int visibleCount})? collected =
+        _collectPlatformViewAncestors(root, owner, attachedPlatformViews);
+    if (collected == null) {
+      return null;
     }
-    if (isRootNode) {
-      totalVisiblePlatformViews ??= visibleCount;
+    // For non-root subtrees in tests, override any owner-wide count passed by
+    // the caller with the count of visible views actually rooted under [root].
+    if (identical(root, owner.rootNode)) {
+      totalVisiblePlatformViews ??= collected.visibleCount;
     } else {
-      totalVisiblePlatformViews = visibleCount;
+      totalVisiblePlatformViews = collected.visibleCount;
     }
-    if (visibleCount == 0 || totalVisiblePlatformViews == 0) {
+    if (totalVisiblePlatformViews == 0) {
       return null;
     }
-    ancestorsWithPlatformViews = ancestors;
+    ancestorsWithPlatformViews = collected.ancestors;
   } else {
+    // Clear any caller-supplied count so unattached test trees (owner == null)
+    // and enableEarlyStop: false runs always fall back to the full walk.
     ancestorsWithPlatformViews = null;
     totalVisiblePlatformViews = null;
   }
@@ -1041,9 +1074,12 @@ Float64List? computeHitTestRegions(
         (ancestorsWithPlatformViews != null && !ancestorsWithPlatformViews.contains(node));
   }
 
+  // Checks [groups.isEmpty] rather than `visitedVisiblePlatformViews == 0` so
+  // platform-view-free subtrees following a zero-size, unpainted
+  // (`Opacity(0.0)`), or singular/non-finite-transform platform view are still
+  // skipped before the first painted group starts.
   bool skipBeforeFirstPlatformView(RenderObject node) {
-    return enableEarlyStop &&
-        groups.isEmpty &&
+    return groups.isEmpty &&
         ancestorsWithPlatformViews != null &&
         !ancestorsWithPlatformViews.contains(node);
   }
@@ -1302,15 +1338,18 @@ Float64List? computeHitTestRegions(
     // skipped. Platform views are strictly leaves of the walk, so handle them
     // before looking up or invoking any hooks.
     if (node is PlatformViewRenderBox) {
-      // ignore: invalid_use_of_protected_member
-      if (!node.hitTestSelf(Offset.zero) || isInvisiblePlatformView(node.controller.viewId)) {
+      // Skip attached views not registered with [owner] (e.g. a
+      // PlatformViewHitTestBehavior.transparent subclass overriding
+      // hitTestSelf) so unpruned walks match the pass-start ancestor set.
+      if ((owner != null &&
+              tracksAttachedPlatformViews &&
+              (attachedPlatformViews == null || !attachedPlatformViews.contains(node))) ||
+          _isExcludedPlatformView(node)) {
         return;
       }
-      // Only count views registered in [attachedPlatformViews] so a transparent
-      // subclass overriding hitTestSelf cannot inflate the count past
-      // [totalVisiblePlatformViews]. Count before the [isPainted] check because
-      // unpainted views (e.g. under Opacity(0.0)) remain registered.
-      if (attachedPlatformViews != null && attachedPlatformViews.contains(node)) {
+      // Count before the [isPainted] check because unpainted views (e.g. under
+      // Opacity(0.0)) remain registered in [attachedPlatformViews].
+      if (attachedPlatformViews != null) {
         visitedVisiblePlatformViews += 1;
         assert(
           totalVisiblePlatformViews == null ||
@@ -1340,8 +1379,8 @@ Float64List? computeHitTestRegions(
       return;
     }
 
-    if (noMorePlatformViewsIn(node) &&
-        (currentGroupFullyCovered || !canClaim || claimsSkippedAtGroupCount == groups.length)) {
+    if ((currentGroupFullyCovered || !canClaim || claimsSkippedAtGroupCount == groups.length) &&
+        noMorePlatformViewsIn(node)) {
       return;
     }
 
@@ -1390,10 +1429,10 @@ Float64List? computeHitTestRegions(
     // child's paint transform and clip, unless no platform view remains in
     // this subtree and no descendant can add an uncovered region.
     final bool skipChildren =
-        noMorePlatformViewsIn(node) &&
         (currentGroupFullyCovered ||
             !childrenCanClaim ||
-            descendantsClaimsSkippedAtGroupCount == groups.length);
+            descendantsClaimsSkippedAtGroupCount == groups.length) &&
+        noMorePlatformViewsIn(node);
     if (!skipChildren) {
       currentParent = node;
       currentDepth = depth;
@@ -1428,8 +1467,8 @@ Float64List? computeHitTestRegions(
     if (skipBeforeFirstPlatformView(child)) {
       return;
     }
-    if (noMorePlatformViewsIn(child) &&
-        (currentGroupFullyCovered || currentClaimsSkippedAtGroupCount == groups.length)) {
+    if ((currentGroupFullyCovered || currentClaimsSkippedAtGroupCount == groups.length) &&
+        noMorePlatformViewsIn(child)) {
       return;
     }
     // A box that has never been laid out (for example, an overlay entry
@@ -1467,7 +1506,7 @@ Float64List? computeHitTestRegions(
             clipMissesAllPlatformViews(descendantsHitTestClip)) {
           claimsSkippedAtGroupCount = groups.length;
           currentClaimsSkippedAtGroupCount = claimsSkippedAtGroupCount;
-          if (allPlatformViewsVisited()) {
+          if (noMorePlatformViewsIn(child)) {
             return;
           }
         }

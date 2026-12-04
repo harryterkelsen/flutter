@@ -2186,7 +2186,7 @@ void main() {
       });
       expect(firstCounter.visitChildrenCount, 0);
       expect(
-        debugLastHitTestRegionsFor(RendererBinding.instance.rootPipelineOwner),
+        _lastPayload(),
         equals(
           computeHitTestRegions(
             RendererBinding.instance.renderViews.single,
@@ -2231,7 +2231,6 @@ void main() {
 
       // Hidden OverlayPortal: no platform view attached, payload is null.
       expect(_lastPayload(), isNull);
-      expect(debugLastHitTestRegionsFor(RendererBinding.instance.rootPipelineOwner), isNull);
 
       final _RenderVisitCounter bodyCounter = tester.renderObject<_RenderVisitCounter>(
         find.byKey(bodyCounterKey),
@@ -2251,7 +2250,6 @@ void main() {
       overlayPvController.hide();
       await tester.pump();
       expect(_lastPayload(), isNull);
-      expect(debugLastHitTestRegionsFor(RendererBinding.instance.rootPipelineOwner), isNull);
 
       // OverlayPortal popup over a route platform view adds and clears its region.
       final popupController = OverlayPortalController();
