@@ -2099,6 +2099,216 @@ void main() {
       );
     },
   );
+
+  testWidgets(
+    'reparenting a GlobalKey-keyed platform view within a view updates regions and skips the vacated pre-platform-view branch',
+    (WidgetTester tester) async {
+      enablePass(tester);
+
+      final GlobalKey pvKey = GlobalKey();
+      final GlobalKey firstCounterKey = GlobalKey();
+      const firstButton = Rect.fromLTWH(20, 30, 80, 40);
+      const secondButton = Rect.fromLTWH(320, 40, 80, 40);
+      final Widget keyedPv = KeyedSubtree(key: pvKey, child: _platformView(1));
+
+      Widget buildTree({required bool inFirstBranch}) {
+        return Directionality(
+          textDirection: TextDirection.ltr,
+          child: Stack(
+            children: <Widget>[
+              Positioned(
+                left: 0,
+                top: 0,
+                width: 300,
+                height: 300,
+                child: _VisitCounter(
+                  key: firstCounterKey,
+                  child: Stack(
+                    children: <Widget>[
+                      if (inFirstBranch)
+                        Positioned(left: 0, top: 0, width: 300, height: 300, child: keyedPv),
+                      Positioned.fromRect(
+                        rect: firstButton,
+                        child: const Listener(behavior: HitTestBehavior.opaque),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+              Positioned(
+                left: 300,
+                top: 0,
+                width: 300,
+                height: 300,
+                child: Stack(
+                  children: <Widget>[
+                    if (!inFirstBranch)
+                      Positioned(left: 0, top: 0, width: 300, height: 300, child: keyedPv),
+                    Positioned(
+                      left: secondButton.left - 300,
+                      top: secondButton.top,
+                      width: secondButton.width,
+                      height: secondButton.height,
+                      child: const Listener(behavior: HitTestBehavior.opaque),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        );
+      }
+
+      // Frame 1: platform view is in the second branch, so the first branch is skipped.
+      await tester.pumpWidget(buildTree(inFirstBranch: false));
+      final _RenderVisitCounter firstCounter = tester.renderObject<_RenderVisitCounter>(
+        find.byKey(firstCounterKey),
+      );
+      expect(_lastRegions(), <int, Set<Rect>>{
+        1: <Rect>{secondButton},
+      });
+      expect(firstCounter.visitChildrenCount, 0);
+
+      // Frame 2: reparent the GlobalKey-keyed platform view to the first branch.
+      firstCounter.visitChildrenCount = 0;
+      await tester.pumpWidget(buildTree(inFirstBranch: true));
+      expect(_lastRegions(), <int, Set<Rect>>{
+        1: <Rect>{firstButton},
+      });
+      expect(firstCounter.visitChildrenCount, 1);
+
+      // Frame 3: reparent back to the second branch; the vacated first branch
+      // is skipped again and matches enableEarlyStop: false.
+      firstCounter.visitChildrenCount = 0;
+      await tester.pumpWidget(buildTree(inFirstBranch: false));
+      expect(_lastRegions(), <int, Set<Rect>>{
+        1: <Rect>{secondButton},
+      });
+      expect(firstCounter.visitChildrenCount, 0);
+      expect(
+        debugLastHitTestRegionsFor(RendererBinding.instance.rootPipelineOwner),
+        equals(
+          computeHitTestRegions(
+            RendererBinding.instance.renderViews.single,
+            enableEarlyStop: false,
+          ),
+        ),
+      );
+    },
+  );
+
+  testWidgets(
+    'OverlayPortal overlay children update and clear hit-test regions and skip pre-overlay content',
+    (WidgetTester tester) async {
+      enablePass(tester);
+
+      final overlayPvController = OverlayPortalController();
+      final GlobalKey bodyCounterKey = GlobalKey();
+      const overlayButton = Rect.fromLTWH(120, 140, 80, 40);
+
+      await tester.pumpWidget(
+        _app(
+          OverlayPortal(
+            controller: overlayPvController,
+            overlayChildBuilder: (BuildContext context) {
+              return Stack(
+                children: <Widget>[
+                  Positioned(left: 100, top: 100, width: 200, height: 200, child: _platformView(1)),
+                  Positioned.fromRect(
+                    rect: overlayButton,
+                    child: const Listener(behavior: HitTestBehavior.opaque),
+                  ),
+                ],
+              );
+            },
+            child: _VisitCounter(
+              key: bodyCounterKey,
+              child: const Listener(behavior: HitTestBehavior.opaque),
+            ),
+          ),
+        ),
+      );
+
+      // Hidden OverlayPortal: no platform view attached, payload is null.
+      expect(_lastPayload(), isNull);
+      expect(debugLastHitTestRegionsFor(RendererBinding.instance.rootPipelineOwner), isNull);
+
+      final _RenderVisitCounter bodyCounter = tester.renderObject<_RenderVisitCounter>(
+        find.byKey(bodyCounterKey),
+      );
+
+      // Show OverlayPortal with an overlay platform view: regions reflect the
+      // overlay child and the main body painted beneath it is skipped.
+      bodyCounter.visitChildrenCount = 0;
+      overlayPvController.show();
+      await tester.pump();
+      expect(_lastRegions(), <int, Set<Rect>>{
+        1: <Rect>{overlayButton},
+      });
+      expect(bodyCounter.visitChildrenCount, 0);
+
+      // Hide OverlayPortal: platform view detaches and regions clear to null.
+      overlayPvController.hide();
+      await tester.pump();
+      expect(_lastPayload(), isNull);
+      expect(debugLastHitTestRegionsFor(RendererBinding.instance.rootPipelineOwner), isNull);
+
+      // OverlayPortal popup over a route platform view adds and clears its region.
+      final popupController = OverlayPortalController();
+      const popupRect = Rect.fromLTWH(40, 50, 90, 45);
+      await tester.pumpWidget(
+        _app(
+          Stack(
+            children: <Widget>[
+              Positioned(left: 0, top: 0, width: 400, height: 400, child: _platformView(2)),
+              OverlayPortal(
+                controller: popupController,
+                overlayChildBuilder: (BuildContext context) {
+                  return Stack(
+                    children: <Widget>[
+                      Positioned.fromRect(
+                        rect: popupRect,
+                        child: const Listener(behavior: HitTestBehavior.opaque),
+                      ),
+                    ],
+                  );
+                },
+                child: const SizedBox.shrink(),
+              ),
+            ],
+          ),
+        ),
+      );
+      expect(_lastRegions(), <int, Set<Rect>>{2: <Rect>{}});
+
+      popupController.show();
+      await tester.pump();
+      expect(_lastRegions(), <int, Set<Rect>>{
+        2: <Rect>{popupRect},
+      });
+
+      popupController.hide();
+      await tester.pump();
+      expect(_lastRegions(), <int, Set<Rect>>{2: <Rect>{}});
+    },
+  );
+}
+
+class _VisitCounter extends SingleChildRenderObjectWidget {
+  const _VisitCounter({super.key, super.child});
+
+  @override
+  _RenderVisitCounter createRenderObject(BuildContext context) => _RenderVisitCounter();
+}
+
+class _RenderVisitCounter extends RenderProxyBox {
+  int visitChildrenCount = 0;
+
+  @override
+  void visitChildrenInPaintOrder(RenderObjectVisitor visitor) {
+    visitChildrenCount += 1;
+    super.visitChildrenInPaintOrder(visitor);
+  }
 }
 
 class _SceneHitTestRegionsRecorder {
