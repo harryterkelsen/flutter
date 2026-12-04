@@ -141,14 +141,15 @@ class PlatformViewEmbedder {
   ///
   /// Called by [ViewRasterizer.draw] right before [submitFrame] so the regions
   /// stay paired with their scene. A `<flt-hit-test-proxy>` element is placed
-  /// right after each platform view in the scene that ends up with non-empty
-  /// rects, including rects merged from missing platform views (see below).
-  /// Passing `null` or an empty list clears all active hit-test regions.
+  /// right after each visible platform view in the scene that ends up with
+  /// non-empty rects, including rects merged from missing or `isVisible: false`
+  /// platform views (see below). Passing `null` or an empty list clears all
+  /// active hit-test regions.
   ///
-  /// The rects of a group whose platform view isn't in the scene are merged
-  /// into the rects of the closest preceding group whose platform view is, as
-  /// that content is still painted above it. Groups with no such preceding
-  /// group are ignored.
+  /// The rects of a group whose platform view isn't in the scene or is marked
+  /// `isVisible: false` are merged into the rects of the closest preceding
+  /// group whose visible platform view is in the scene, as that content is
+  /// still painted above it. Groups with no such preceding group are ignored.
   ///
   /// Reporting a payload equal to the previous one is a no-op: it is neither
   /// decoded again nor does it touch the proxies' child elements. The proxies
@@ -187,9 +188,15 @@ class PlatformViewEmbedder {
     _mergedHitTestRectsCache = null;
   }
 
-  /// Inserts a [CompositionHitTestProxy] right after each platform view in
-  /// [composition] that has hit-test regions, including the regions merged
-  /// from the platform views missing from [composition] that follow it.
+  /// Inserts a [CompositionHitTestProxy] right after each visible platform view
+  /// in [composition] that has hit-test regions, including the regions merged
+  /// from missing or `isVisible: false` platform views that follow it.
+  ///
+  /// Platform views registered with `isVisible: false` never receive a proxy;
+  /// if a skipped invisible view is present in [composition] and has rects in
+  /// `_hitTestRegionGroups` (for example, because a direct
+  /// `PlatformViewSurface` attached before async `'create'` completed), its
+  /// rects merge into the preceding visible platform view's proxy.
   ///
   /// DOM proxy elements are created and updated after rasterization succeeds,
   /// alongside platform view DOM updates.
@@ -197,11 +204,13 @@ class PlatformViewEmbedder {
     if (_hitTestRegionGroups.isEmpty) {
       return;
     }
-    // Views unknown to the PlatformViewManager are pruned after rasterization
-    // anyway (see submitFrame). Newly added views do not enter _viewClipChains
-    // until _compositeWithParams runs after rasterization, so check knowsViewId
-    // here to keep the composition compared for canvas leasing equal to the one
-    // that is published.
+    // Views unknown to the PlatformViewManager (pruned after rasterization)
+    // and invisible (`isVisible: false`) views never receive proxies. Newly
+    // added views do not enter _viewClipChains until _compositeWithParams runs
+    // after rasterization, so check knowsViewId and !isInvisible here to keep
+    // the composition compared for canvas leasing equal to the one that is
+    // published while merging invisible views' rects into the preceding
+    // visible view.
     final List<CompositionEntity> entities = composition.entities;
     final PlatformViewManager viewManager = PlatformViewManager.instance;
     final _MergedHitTestRectsCache? cache = _mergedHitTestRectsCache;
@@ -214,7 +223,9 @@ class PlatformViewEmbedder {
     final presentViewIds = <int>{};
     for (var i = 0; i < entities.length; i++) {
       final CompositionEntity entity = entities[i];
-      if (entity is CompositionPlatformView && viewManager.knowsViewId(entity.viewId)) {
+      if (entity is CompositionPlatformView &&
+          viewManager.knowsViewId(entity.viewId) &&
+          !viewManager.isInvisible(entity.viewId)) {
         orderedPresentViewIds.add(entity.viewId);
         presentViewIds.add(entity.viewId);
       }
@@ -252,7 +263,9 @@ class PlatformViewEmbedder {
     var presentIndex = 0;
     for (var i = 0; i < entities.length; i++) {
       final CompositionEntity entity = entities[i];
-      if (entity is CompositionPlatformView && viewManager.knowsViewId(entity.viewId)) {
+      if (entity is CompositionPlatformView &&
+          viewManager.knowsViewId(entity.viewId) &&
+          !viewManager.isInvisible(entity.viewId)) {
         if (presentIndex >= cachedViewIds.length || cachedViewIds[presentIndex] != entity.viewId) {
           return false;
         }
@@ -706,6 +719,15 @@ class PlatformViewEmbedder {
         }
       }
     }
+    if (invisibleProxyViewIds != null) {
+      indexMap ??= List<int>.generate(composition.entities.length, (int index) => index);
+      _pruneInvisibleHitTestProxies(
+        composition,
+        invisibleProxyViewIds,
+        indexMap: indexMap,
+        devicePixelRatio: devicePixelRatio,
+      );
+    }
     _updateHitTestProxyElements(composition, devicePixelRatio);
     if (indexMap == null) {
       // The new composition now owns the same canvases in the same DOM order.
@@ -744,7 +766,7 @@ class PlatformViewEmbedder {
   /// proxies, from [composition].
   ///
   /// The rects of a removed hit-test proxy are merged into the hit-test proxy
-  /// of the closest preceding platform view that isn't removed, as that
+  /// of the closest preceding visible platform view that isn't removed, as that
   /// content is still painted above it.
   ///
   /// When [indexMap] is provided, it's updated to match [composition].
@@ -765,10 +787,54 @@ class PlatformViewEmbedder {
       CompositionCanvas() => false,
     };
 
+    _removeAndRemergeProxies(
+      composition,
+      viewIds,
+      shouldRemove: isPrunedView,
+      excludedPrecedingViewIds: viewIds,
+      indexMap: indexMap,
+      devicePixelRatio: devicePixelRatio,
+    );
+    _compositionOrder.removeWhere(viewIds.contains);
+    printWarning('Cannot render platform views: ${viewIds.join(', ')}. $reason');
+  }
+
+  /// Removes [CompositionHitTestProxy] entities whose platform view became
+  /// `isVisible: false` during async rasterization, keeping the invisible
+  /// [CompositionPlatformView] entity mounted and re-merging its proxy rects
+  /// into the closest preceding visible platform view.
+  void _pruneInvisibleHitTestProxies(
+    Composition composition,
+    Set<int> viewIds, {
+    required List<int> indexMap,
+    required double devicePixelRatio,
+  }) {
+    _mergedHitTestRectsCache = null;
+    _removeAndRemergeProxies(
+      composition,
+      viewIds,
+      shouldRemove: (CompositionEntity entity) =>
+          entity is CompositionHitTestProxy && viewIds.contains(entity.viewId),
+      excludedPrecedingViewIds: const <int>{},
+      indexMap: indexMap,
+      devicePixelRatio: devicePixelRatio,
+    );
+  }
+
+  void _removeAndRemergeProxies(
+    Composition composition,
+    Set<int> viewIds, {
+    required bool Function(CompositionEntity entity) shouldRemove,
+    required Set<int> excludedPrecedingViewIds,
+    List<int>? indexMap,
+    required double devicePixelRatio,
+  }) {
     final remergedRects = <int, List<ui.Rect>>{};
     int? precedingViewId;
     for (final CompositionEntity entity in composition.entities) {
-      if (entity is CompositionPlatformView && !viewIds.contains(entity.viewId)) {
+      if (entity is CompositionPlatformView &&
+          !excludedPrecedingViewIds.contains(entity.viewId) &&
+          !PlatformViewManager.instance.isInvisible(entity.viewId)) {
         precedingViewId = entity.viewId;
       } else if (entity is CompositionHitTestProxy &&
           viewIds.contains(entity.viewId) &&
@@ -780,13 +846,12 @@ class PlatformViewEmbedder {
     if (indexMap != null) {
       // Preserve the indices of canvases leased before rasterization.
       for (int i = composition.entities.length - 1; i >= 0; i--) {
-        if (isPrunedView(composition.entities[i])) {
+        if (shouldRemove(composition.entities[i])) {
           indexMap.removeAt(i);
         }
       }
     }
-    composition.entities.removeWhere(isPrunedView);
-    _compositionOrder.removeWhere(viewIds.contains);
+    composition.entities.removeWhere(shouldRemove);
     viewIds.forEach(_removeHitTestProxy);
     final List<int>? insertedViewIds = indexMap == null && remergedRects.isNotEmpty
         ? <int>[]
@@ -807,7 +872,6 @@ class PlatformViewEmbedder {
         }
       }
     }
-    printWarning('Cannot render platform views: ${viewIds.join(', ')}. $reason');
   }
 
   Future<void> _drawDebugBounds() async {
