@@ -332,6 +332,30 @@ void testMain() {
       expect(dispatchedViewFocusEvents[0].direction, ui.ViewFocusDirection.undefined);
     });
 
+    test('requestViewFocusChange moves the focus from a platform view to the view', () {
+      final EngineFlutterView view = createAndRegisterView(dispatcher);
+      view.dom.sceneHost.append(createPlatformViewSlot(1));
+      final DomElement platformView = createDomElement('flt-platform-view')
+        ..setAttribute('slot', getPlatformViewSlotName(1));
+      view.dom.platformViewsHost.append(platformView);
+
+      for (final tagName in <String>['input', 'iframe']) {
+        final DomElement focusable = createDomElement(tagName);
+        platformView.append(focusable);
+        focusable.focusWithoutScroll();
+        expect(domDocument.activeElement, focusable, reason: tagName);
+
+        dispatcher.requestViewFocusChange(
+          viewId: view.viewId,
+          state: ui.ViewFocusState.focused,
+          direction: ui.ViewFocusDirection.undefined,
+        );
+
+        expect(domDocument.activeElement, view.dom.rootElement, reason: tagName);
+        focusable.remove();
+      }
+    });
+
     test('works even if focus is changed in the middle of a blur call', () {
       debugViewFocusDocumentHasFocusOverride = true;
       final DomElement input1 = createDomElement('input');

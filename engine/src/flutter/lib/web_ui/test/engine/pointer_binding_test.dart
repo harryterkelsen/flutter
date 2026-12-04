@@ -3225,6 +3225,53 @@ void testMain() {
     expect(captured, isEmpty);
   });
 
+  test('presses on Flutter content focus the view', () async {
+    final context = _PointerEventContext();
+    stubSetPointerCapture();
+    EnginePlatformDispatcher.instance.viewManager.registerView(view);
+    addTearDown(() => EnginePlatformDispatcher.instance.viewManager.unregisterView(view.viewId));
+
+    final DomElement platformViewWrapper = createDomElement('flt-platform-view')
+      ..setAttribute('slot', getPlatformViewSlotName(1));
+    final DomElement platformViewContent = createDomHTMLDivElement();
+    platformViewWrapper.append(platformViewContent);
+    view.dom.platformViewsHost.append(platformViewWrapper);
+    addTearDown(() => platformViewWrapper.remove());
+
+    final DomElement textInput = createDomHTMLInputElement();
+    view.dom.textEditingHost.append(textInput);
+    addTearDown(() => textInput.remove());
+
+    // Presses on hit-test proxies inside the glass pane's shadow root are
+    // retargeted to `platformViewsHost`, and count as Flutter content.
+    final cases = <(String, DomElement, bool)>[
+      ('view root', rootElement, true),
+      ('platform views host', view.dom.platformViewsHost, true),
+      ('platform view content', platformViewContent, false),
+      ('text field', textInput, false),
+    ];
+    var pointerId = 1;
+    for (final (String name, DomElement target, bool focusesView) in cases) {
+      rootElement.blur();
+      expect(domDocument.activeElement, isNot(rootElement), reason: name);
+
+      final DomEvent down = pointerEvent('pointerdown', pointerId: pointerId, buttons: 1);
+      target.dispatchEvent(down);
+      rootElement.dispatchEvent(
+        context.mouseUp(pointerId: pointerId, button: 0, buttons: 0, clientX: 10, clientY: 10),
+      );
+      pointerId++;
+      await Future<void>.delayed(Duration.zero);
+
+      expect(down.defaultPrevented, focusesView, reason: name);
+      expect(
+        domDocument.activeElement,
+        focusesView ? rootElement : isNot(rootElement),
+        reason: name,
+      );
+    }
+  });
+
   test('presses on Flutter content still work when pointer capture throws', () {
     final context = _PointerEventContext();
     // A synthetic touch has no active browser pointer, so the real

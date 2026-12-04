@@ -42,11 +42,14 @@ const ui.Rect _pv1Rect = ui.Rect.fromLTWH(0, 0, 400, 300);
 const ui.Rect _barrierRect = ui.Rect.fromLTWH(0, 0, 400, 300);
 const ui.Rect _dialogRect = ui.Rect.fromLTWH(100, 75, 200, 150);
 const ui.Rect _pv2Rect = ui.Rect.fromLTWH(150, 100, 100, 100);
+// A rect over PV1 that is outside of the dialog and PV2.
+const ui.Rect _cornerRect = ui.Rect.fromLTWH(320, 220, 60, 60);
 
 // Points in CSS pixels, relative to the Flutter view.
 const ui.Offset _barrierPoint = ui.Offset(20, 20);
 const ui.Offset _dialogPoint = ui.Offset(120, 90);
 const ui.Offset _pv2Point = ui.Offset(200, 150);
+const ui.Offset _cornerPoint = ui.Offset(350, 250);
 
 Future<void> testMain() async {
   setUpUnitTests(withImplicitView: true, setUpTestViewDimensions: false);
@@ -94,6 +97,23 @@ Future<void> testMain() async {
         await renderDialogOverPlatformView();
 
         _expectSingleProxyRects(<ui.Rect>[_barrierRect, _dialogRect]);
+
+        // Like platform views, the proxy is anchored to the top-left corner of
+        // the scene and positions its rects in physical pixels, scaled down to
+        // CSS pixels by the device pixel ratio.
+        final DomElement proxy = _singleProxy();
+        expect(proxy.style.position, 'absolute');
+        expect(proxy.style.left, '0px');
+        expect(proxy.style.top, '0px');
+        _expectProxyScale(proxy, dpr);
+        final List<DomElement> rects = proxy.children.toList();
+        for (final (int i, ui.Rect rect) in <ui.Rect>[_barrierRect, _dialogRect].indexed) {
+          final ui.Rect physical = _scale(rect, dpr);
+          expect(rects[i].style.left, '${physical.left.round()}px');
+          expect(rects[i].style.top, '${physical.top.round()}px');
+          expect(rects[i].style.width, '${physical.width.round()}px');
+          expect(rects[i].style.height, '${physical.height.round()}px');
+        }
       });
 
       test('proxies win hit tests over the platform view below them', () async {
@@ -116,9 +136,16 @@ Future<void> testMain() async {
           ui.PlatformDispatcher.instance.onPointerDataPacket = oldCallback;
         });
 
+        // An <iframe> inside PV1, below the proxy, has the keyboard focus.
+        final DomElement iframe = createDomHTMLIFrameElement();
+        implicitView.dom.platformViewsHost.querySelector('#view-$_pv1')!.append(iframe);
+        iframe.focusWithoutScroll();
+        expect(domDocument.activeElement, iframe);
+
         final DomElement dialogProxyRect = _singleProxy().children.toList()[1];
         final ui.Offset client = _toClient(_dialogPoint);
-        dialogProxyRect.dispatchEvent(_pointerEvent('pointerdown', client, buttons: 1));
+        final DomPointerEvent pointerDown = _pointerEvent('pointerdown', client, buttons: 1);
+        dialogProxyRect.dispatchEvent(pointerDown);
         dialogProxyRect.dispatchEvent(_pointerEvent('pointerup', client, buttons: 0));
 
         final ui.PointerData down = packets
@@ -127,6 +154,21 @@ Future<void> testMain() async {
         expect(down.viewId, implicitView.viewId);
         expect(down.physicalX, _dialogPoint.dx * dpr);
         expect(down.physicalY, _dialogPoint.dy * dpr);
+
+        // Pressing the proxy moves the keyboard focus from the <iframe> back to
+        // the Flutter view, like pressing any other Flutter content.
+        expect(pointerDown.defaultPrevented, isTrue);
+        await Future<void>.delayed(Duration.zero);
+        expect(domDocument.activeElement, implicitView.dom.rootElement);
+
+        // The proxy doesn't prevent the default of `mousedown` itself.
+        final DomMouseEvent mouseDown = createDomMouseEvent('mousedown', <String, Object>{
+          'bubbles': true,
+          'cancelable': true,
+          'composed': true,
+        });
+        dialogProxyRect.dispatchEvent(mouseDown);
+        expect(mouseDown.defaultPrevented, isFalse);
       });
 
       test('removes proxies when the payload becomes empty', () async {
@@ -170,18 +212,38 @@ Future<void> testMain() async {
         expect(_platformViewIdOf(_elementAt(_barrierPoint)), _pv1);
       });
 
-      test('ignores groups for platform views that are not in the scene', () async {
+      test('merges rects of platform views missing from the scene into the proxy of the '
+          'preceding platform view', () async {
+        // Neither PV2 nor the unknown view is in the scene. The leading group
+        // has no platform view before it, so its rects are dropped, while the
+        // rects of the group following PV1 merge into PV1's proxy.
         await _renderWithHitTestRegions(
           _buildDialogScene(dpr, includePv2: false),
           _payload(<(int, List<ui.Rect>)>[
-            (_unknownViewId, <ui.Rect>[_dialogRect]),
-            (_pv1, <ui.Rect>[_barrierRect]),
-            (_pv2, <ui.Rect>[_dialogRect]),
+            (_unknownViewId, <ui.Rect>[_barrierRect]),
+            (_pv1, <ui.Rect>[_dialogRect]),
+            (_pv2, <ui.Rect>[_cornerRect]),
           ], dpr),
         );
 
         expect(_sceneChildren(), <String>['pv-$_pv1', 'proxy']);
-        _expectSingleProxyRects(<ui.Rect>[_barrierRect]);
+        _expectSingleProxyRects(<ui.Rect>[_dialogRect, _cornerRect]);
+        expect(_platformViewIdOf(_elementAt(_barrierPoint)), _pv1);
+        expect(_elementAt(_cornerPoint), _singleProxy().children.toList()[1]);
+
+        // Merged rects create a proxy for PV1 even when its own group is empty.
+        await _renderWithHitTestRegions(
+          _buildDialogScene(dpr, includePv2: false),
+          _payload(<(int, List<ui.Rect>)>[
+            (_pv1, <ui.Rect>[]),
+            (_unknownViewId, <ui.Rect>[_cornerRect]),
+          ], dpr),
+        );
+
+        expect(_sceneChildren(), <String>['pv-$_pv1', 'proxy']);
+        _expectSingleProxyRects(<ui.Rect>[_cornerRect]);
+        expect(_elementAt(_cornerPoint), _singleProxy().children.single);
+        expect(_platformViewIdOf(_elementAt(_barrierPoint)), _pv1);
       });
 
       test('updates proxy rects when only the regions or device pixel ratio change', () async {
@@ -205,6 +267,7 @@ Future<void> testMain() async {
         await _renderWithHitTestRegions(_buildDialogScene(newDpr), updatedRegions);
 
         _expectSingleProxyRects(<ui.Rect>[_scale(_pv2Rect, dpr / newDpr)]);
+        _expectProxyScale(_singleProxy(), newDpr);
       });
 
       test('attaching regions to a scene overwrites earlier regions and does not mutate the DOM until rendered', () async {
@@ -222,6 +285,23 @@ Future<void> testMain() async {
           ], dpr),
         );
         expect(_proxies(), isEmpty);
+        expect(
+          (firstScene as LayerScene).hitTestRegions,
+          _payload(<(int, List<ui.Rect>)>[
+            (_pv1, <ui.Rect>[_dialogRect]),
+          ], dpr),
+        );
+
+        // Scenes that aren't produced by the engine's SceneBuilder are ignored.
+        expect(
+          () => ui_web.setSceneHitTestRegions(
+            _FakeScene(),
+            _payload(<(int, List<ui.Rect>)>[
+              (_pv1, <ui.Rect>[_barrierRect]),
+            ], dpr),
+          ),
+          returnsNormally,
+        );
 
         await renderScene(firstScene);
         _expectSingleProxyRects(<ui.Rect>[_dialogRect]);
@@ -484,6 +564,69 @@ Future<void> testMain() async {
     );
     _expectSingleProxyRects(<ui.Rect>[_pv2Rect]);
   });
+
+  for (final (String description, List<ui.Rect> pv1Rects, void Function() prunePv2)
+      in <(String, List<ui.Rect>, void Function())>[
+        (
+          'disposed by the embedder',
+          <ui.Rect>[_dialogRect],
+          () => renderer.rasterizers[implicitView.viewId]!.viewEmbedder.disposeView(_pv2),
+        ),
+        (
+          'cleared from the PlatformViewManager',
+          <ui.Rect>[],
+          () => PlatformViewManager.instance.clearPlatformView(_pv2),
+        ),
+      ]) {
+    test('merges the rects of a platform view $description mid-composition into the proxy of '
+        'the preceding platform view', () async {
+      EngineFlutterDisplay.instance.debugOverrideDevicePixelRatio(1);
+      await createPlatformView(_pv1, _platformViewType);
+      await createPlatformView(_pv2, _platformViewType);
+
+      final Float64List regions = _payload(<(int, List<ui.Rect>)>[
+        (_pv1, pv1Rects),
+        (_pv2, <ui.Rect>[_cornerRect]),
+      ], 1);
+      const frameSize = ui.Size(400, 300);
+
+      final _HoldingViewRasterizer holdingRasterizer = _installHoldingRasterizer();
+      final ui.Scene initialScene = _buildDialogScene(1);
+      addTearDown(initialScene.dispose);
+      ui_web.setSceneHitTestRegions(initialScene, regions);
+      await renderer.renderScene(initialScene, implicitView, size: frameSize);
+      expect(_sceneChildren().last, 'proxy');
+
+      // PV2 is pruned after its proxy entity was inserted into the composition
+      // but before the composition reaches the DOM.
+      final rasterizeStarted = Completer<void>();
+      final rasterizeHold = Completer<void>();
+      holdingRasterizer
+        ..rasterizeStarted = rasterizeStarted
+        ..rasterizeCompleter = rasterizeHold;
+      final ui.Scene scene = _buildDialogScene(1);
+      addTearDown(scene.dispose);
+      ui_web.setSceneHitTestRegions(scene, regions);
+      final Future<void> rendered = renderer.renderScene(scene, implicitView, size: frameSize);
+      await rasterizeStarted.future;
+
+      prunePv2();
+      rasterizeHold.complete();
+      await rendered;
+
+      expect(_sceneChildren(), <String>['pv-$_pv1', 'proxy']);
+      _expectSingleProxyRects(<ui.Rect>[...pv1Rects, _cornerRect]);
+      expect(_elementAt(_cornerPoint), _singleProxy().children.toList().last);
+      expect(
+        holdingRasterizer.viewEmbedder.debugActiveComposition.entities.where(
+          (CompositionEntity e) =>
+              (e is CompositionPlatformView && e.viewId == _pv2) ||
+              (e is CompositionHitTestProxy && e.viewId == _pv2),
+        ),
+        isEmpty,
+      );
+    });
+  }
 
   test(
     'clears proxies only after an in-flight scene finishes when a queued scene has null regions',
@@ -877,17 +1020,39 @@ void _expectSingleProxyRects(List<ui.Rect> expected) {
 }
 
 void _expectProxyRect(DomElement element, ui.Rect expected) {
-  expect(element.style.left, '${expected.left.round()}px');
-  expect(element.style.top, '${expected.top.round()}px');
-  expect(element.style.width, '${expected.width.round()}px');
-  expect(element.style.height, '${expected.height.round()}px');
-
   final DomRect bounds = element.getBoundingClientRect();
   final ui.Offset origin = _toClient(ui.Offset.zero);
   expect(bounds.left - origin.dx, expected.left);
   expect(bounds.top - origin.dy, expected.top);
   expect(bounds.width, expected.width);
   expect(bounds.height, expected.height);
+}
+
+/// Expects the `<flt-hit-test-proxy>` [proxy] to scale its physical-pixel
+/// children down to CSS pixels from its top-left corner.
+void _expectProxyScale(DomElement proxy, double devicePixelRatio) {
+  final DomCSSStyleDeclaration style = domWindow.getComputedStyle(proxy);
+  expect(style.transformOrigin, startsWith('0px 0px'));
+  final double scale = 1 / devicePixelRatio;
+  final cssScale = scale == scale.roundToDouble() ? '${scale.toInt()}' : '$scale';
+  expect(
+    style.transform,
+    devicePixelRatio == 1
+        ? anyOf('none', 'matrix(1, 0, 0, 1, 0, 0)')
+        : 'matrix($cssScale, 0, 0, $cssScale, 0, 0)',
+  );
+}
+
+/// A [ui.Scene] that isn't a [LayerScene].
+class _FakeScene implements ui.Scene {
+  @override
+  Future<ui.Image> toImage(int width, int height) => throw UnimplementedError();
+
+  @override
+  ui.Image toImageSync(int width, int height) => throw UnimplementedError();
+
+  @override
+  void dispose() {}
 }
 
 DomPointerEvent _pointerEvent(String type, ui.Offset client, {required int buttons}) {
