@@ -1709,8 +1709,6 @@ void main() {
     'multi-view ViewCollection delivers separate Scene payloads per view, updates per-view DPR, moves platform view between views, and clears payload on view removal',
     (WidgetTester tester) async {
       configureTestView(tester);
-      debugEnableHitTestRegionsOnAllPlatforms = true;
-      RendererBinding.instance.automaticPointerInterceptorsEnabled = true;
 
       final recorder = _SceneHitTestRegionsRecorder();
       final view1 = _TestFlutterView(tester.view, recorder: recorder);
@@ -1723,7 +1721,7 @@ void main() {
             textDirection: TextDirection.ltr,
             child: Stack(
               children: <Widget>[
-                Positioned(left: 0, top: 0, width: 200, height: 200, child: _buildPlatformView(1)),
+                Positioned(left: 0, top: 0, width: 200, height: 200, child: _platformView(1)),
                 Positioned(
                   left: 10,
                   top: 20,
@@ -1732,13 +1730,7 @@ void main() {
                   child: Listener(behavior: HitTestBehavior.opaque, onPointerDown: (_) {}),
                 ),
                 if (includePv2) ...<Widget>[
-                  Positioned(
-                    left: 0,
-                    top: 0,
-                    width: 200,
-                    height: 200,
-                    child: _buildPlatformView(2),
-                  ),
+                  Positioned(left: 0, top: 0, width: 200, height: 200, child: _platformView(2)),
                   Positioned(
                     left: 30,
                     top: 40,
@@ -1761,13 +1753,7 @@ void main() {
             child: Stack(
               children: <Widget>[
                 if (withPlatformView)
-                  Positioned(
-                    left: 0,
-                    top: 0,
-                    width: 200,
-                    height: 200,
-                    child: _buildPlatformView(2),
-                  ),
+                  Positioned(left: 0, top: 0, width: 200, height: 200, child: _platformView(2)),
                 Positioned(
                   left: 30,
                   top: 40,
@@ -1871,18 +1857,16 @@ void main() {
         equals(Float64List.fromList(<double>[1.0, 1.0, 10.0, 20.0, 60.0, 80.0])),
       );
       expect(
-        RendererBinding.instance.rootPipelineOwner.debugLastHitTestRegions,
+        debugLastHitTestRegionsFor(RendererBinding.instance.rootPipelineOwner),
         equals(Float64List.fromList(<double>[1.0, 1.0, 10.0, 20.0, 60.0, 80.0])),
       );
     },
   );
 
   testWidgets(
-    'ViewAnchor child view delivers hit-test regions, exposes debugLastHitTestRegions through rootPipelineOwner, and clears on removal',
+    'ViewAnchor child view delivers hit-test regions, exposes debugLastHitTestRegionsFor through rootPipelineOwner, and clears on removal',
     (WidgetTester tester) async {
       configureTestView(tester);
-      debugEnableHitTestRegionsOnAllPlatforms = true;
-      RendererBinding.instance.automaticPointerInterceptorsEnabled = true;
 
       final recorder = _SceneHitTestRegionsRecorder();
       final secondView = _TestFlutterView(tester.view, recorder: recorder);
@@ -1897,13 +1881,7 @@ void main() {
                 textDirection: TextDirection.ltr,
                 child: Stack(
                   children: <Widget>[
-                    Positioned(
-                      left: 0,
-                      top: 0,
-                      width: 200,
-                      height: 200,
-                      child: _buildPlatformView(2),
-                    ),
+                    Positioned(left: 0, top: 0, width: 200, height: 200, child: _platformView(2)),
                     Positioned(
                       left: 30,
                       top: 40,
@@ -1923,28 +1901,26 @@ void main() {
       final expectedPayload = Float64List.fromList(<double>[2.0, 1.0, 30.0, 40.0, 100.0, 120.0]);
       expect(secondView.lastHitTestRegions, equals(expectedPayload));
       expect(
-        RendererBinding.instance.rootPipelineOwner.debugLastHitTestRegions,
+        debugLastHitTestRegionsFor(RendererBinding.instance.rootPipelineOwner),
         equals(expectedPayload),
       );
 
-      // Remove the ViewAnchor's child view -> rootPipelineOwner.debugLastHitTestRegions
-      // becomes null.
+      // Remove the ViewAnchor's child view -> debugLastHitTestRegionsFor on
+      // rootPipelineOwner becomes null.
       await tester.pumpWidget(
         const Directionality(
           textDirection: TextDirection.ltr,
           child: ViewAnchor(child: SizedBox(width: 100, height: 100)),
         ),
       );
-      expect(RendererBinding.instance.rootPipelineOwner.debugLastHitTestRegions, isNull);
+      expect(debugLastHitTestRegionsFor(RendererBinding.instance.rootPipelineOwner), isNull);
     },
   );
 
   testWidgets(
-    'toggling automaticPointerInterceptorsEnabled off at runtime clears hit-test regions across ViewCollection and ViewAnchor views',
+    'toggling isAutomaticPointerInterceptorsEnabled off and back on at runtime clears and restores hit-test regions across ViewCollection and ViewAnchor views',
     (WidgetTester tester) async {
       configureTestView(tester);
-      debugEnableHitTestRegionsOnAllPlatforms = true;
-      RendererBinding.instance.automaticPointerInterceptorsEnabled = true;
 
       final recorder = _SceneHitTestRegionsRecorder();
       final firstView = _TestFlutterView(tester.view, recorder: recorder);
@@ -1954,7 +1930,7 @@ void main() {
       Widget buildViewWithPv(int pvId, Rect overlayRect, {Widget? viewAnchorChild}) {
         final stack = Stack(
           children: <Widget>[
-            Positioned(left: 0, top: 0, width: 200, height: 200, child: _buildPlatformView(pvId)),
+            Positioned(left: 0, top: 0, width: 200, height: 200, child: _platformView(pvId)),
             Positioned.fromRect(
               rect: overlayRect,
               child: Listener(behavior: HitTestBehavior.opaque, onPointerDown: (_) {}),
@@ -1987,28 +1963,37 @@ void main() {
         ),
       );
 
-      expect(
-        firstView.lastHitTestRegions,
-        equals(Float64List.fromList(<double>[1.0, 1.0, 10.0, 20.0, 60.0, 80.0])),
-      );
-      expect(
-        secondView.lastHitTestRegions,
-        equals(Float64List.fromList(<double>[2.0, 1.0, 30.0, 40.0, 100.0, 120.0])),
-      );
-      expect(
-        thirdView.lastHitTestRegions,
-        equals(Float64List.fromList(<double>[3.0, 1.0, 5.0, 15.0, 30.0, 50.0])),
-      );
-      expect(RendererBinding.instance.rootPipelineOwner.debugLastHitTestRegions, isNotNull);
+      final expectedFirst = Float64List.fromList(<double>[1.0, 1.0, 10.0, 20.0, 60.0, 80.0]);
+      final expectedSecond = Float64List.fromList(<double>[2.0, 1.0, 30.0, 40.0, 100.0, 120.0]);
+      final expectedThird = Float64List.fromList(<double>[3.0, 1.0, 5.0, 15.0, 30.0, 50.0]);
+      expect(firstView.lastHitTestRegions, equals(expectedFirst));
+      expect(secondView.lastHitTestRegions, equals(expectedSecond));
+      expect(thirdView.lastHitTestRegions, equals(expectedThird));
+      expect(debugLastHitTestRegionsFor(RendererBinding.instance.rootPipelineOwner), isNotNull);
 
-      RendererBinding.instance.automaticPointerInterceptorsEnabled = false;
-      expect(RendererBinding.instance.rootPipelineOwner.debugLastHitTestRegions, isNull);
+      isAutomaticPointerInterceptorsEnabled = false;
+      expect(tester.binding.hasScheduledFrame, isFalse);
+      expect(debugLastHitTestRegionsFor(RendererBinding.instance.rootPipelineOwner), isNotNull);
 
-      // The scheduled frame renders scenes with null hit-test regions for every view.
+      // The next composited frame clears cached regions and renders scenes with
+      // null hit-test regions for every view.
+      tester.binding.scheduleFrame();
       await tester.pump();
+      expect(debugLastHitTestRegionsFor(RendererBinding.instance.rootPipelineOwner), isNull);
       expect(firstView.lastHitTestRegions, isNull);
       expect(secondView.lastHitTestRegions, isNull);
       expect(thirdView.lastHitTestRegions, isNull);
+
+      // Re-enabling recomputes and re-attaches regions for every view on the
+      // next composited frame.
+      isAutomaticPointerInterceptorsEnabled = true;
+      expect(tester.binding.hasScheduledFrame, isFalse);
+      tester.binding.scheduleFrame();
+      await tester.pump();
+      expect(firstView.lastHitTestRegions, equals(expectedFirst));
+      expect(secondView.lastHitTestRegions, equals(expectedSecond));
+      expect(thirdView.lastHitTestRegions, equals(expectedThird));
+      expect(debugLastHitTestRegionsFor(RendererBinding.instance.rootPipelineOwner), isNotNull);
     },
   );
 
@@ -2016,14 +2001,12 @@ void main() {
     'reparenting a GlobalKey-keyed platform view between two Views in a single frame clears source view and updates destination view',
     (WidgetTester tester) async {
       configureTestView(tester);
-      debugEnableHitTestRegionsOnAllPlatforms = true;
-      RendererBinding.instance.automaticPointerInterceptorsEnabled = true;
 
       final recorder = _SceneHitTestRegionsRecorder();
       final firstView = _TestFlutterView(tester.view, recorder: recorder);
       final secondView = _TestFlutterView(tester.view, viewId: 101, recorder: recorder);
       final GlobalKey pvKey = GlobalKey();
-      final Widget keyedPv = KeyedSubtree(key: pvKey, child: _buildPlatformView(1));
+      final Widget keyedPv = KeyedSubtree(key: pvKey, child: _platformView(1));
 
       Widget buildTrees({required bool pvInSecondView}) {
         return ViewCollection(
