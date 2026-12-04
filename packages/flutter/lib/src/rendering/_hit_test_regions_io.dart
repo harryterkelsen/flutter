@@ -8,3 +8,7 @@ import 'dart:ui' as ui;
 /// No-op on non-web platforms where hit-test regions are not attached to
 /// scenes.
 void attachHitTestRegionsToScene(ui.Scene scene, Float64List? regions) {}
+
+/// Always returns `false` because non-web platforms do not register invisible
+/// web platform views.
+bool isInvisiblePlatformView(int viewId) => false;
