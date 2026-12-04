@@ -5990,7 +5990,7 @@ void main() {
       // Frame 2: Reparent PV1 from stackA to stackB. Now branchB is visited
       // and its full-cover target covers PV1, so PV-free branchA is skipped.
       stackA.remove(pv1Box);
-      stackB.insert(pv1Box);
+      stackB.insert(_at(pv1Rect, pv1Box));
       branchA.visitChildrenCount = 0;
       branchB.visitChildrenCount = 0;
       compositeOwner(owner);
