@@ -53,7 +53,9 @@ List<HitTestProxyGroup> decodeHitTestRegions(Float64List regions) {
 
 /// Creates an empty `<flt-hit-test-proxy>` element.
 ///
-/// The element covers the whole scene but doesn't receive pointer events
+/// Like platform views, the element is anchored to the top-left corner of the
+/// scene and scales its children from its top-left corner, so that they can be
+/// positioned in physical pixels. The element doesn't receive pointer events
 /// itself. Its children, added by [updateHitTestProxyElement], receive pointer
 /// events in place of the platform views painted below them. The events then
 /// bubble up to the Flutter view, which forwards them to the framework.
@@ -61,35 +63,30 @@ DomElement createHitTestProxyElement() {
   final DomElement element = createDomElement('flt-hit-test-proxy');
   element.style
     ..position = 'absolute'
-    ..setProperty('inset', '0')
+    ..left = '0'
+    ..top = '0'
+    ..transformOrigin = '0 0 0'
     ..pointerEvents = 'none';
-  // Like `package:pointer_interceptor`, prevent the default action of
-  // `mousedown` so that clicking a proxy doesn't steal focus from a Flutter
-  // text field.
-  element.addEventListener('mousedown', _preventDefaultListener);
   return element;
 }
-
-final DomEventListener _preventDefaultListener = createDomEventListener((DomEvent event) {
-  event.preventDefault();
-});
 
 /// Replaces the children of a `<flt-hit-test-proxy>` [element] with one child
 /// element per rect in [rects].
 ///
-/// The [rects] are in physical pixels and are converted to CSS pixels using
-/// [devicePixelRatio].
+/// The children are positioned using the [rects], in physical pixels, and
+/// [element] scales them down to CSS pixels using [devicePixelRatio].
 void updateHitTestProxyElement(DomElement element, List<ui.Rect> rects, double devicePixelRatio) {
+  element.style.transform = 'scale(${1 / devicePixelRatio})';
   element.clearChildren();
   for (final rect in rects) {
     final DomElement rectElement = createDomHTMLDivElement();
     rectElement.style
       ..position = 'absolute'
       ..pointerEvents = 'auto'
-      ..left = '${rect.left / devicePixelRatio}px'
-      ..top = '${rect.top / devicePixelRatio}px'
-      ..width = '${rect.width / devicePixelRatio}px'
-      ..height = '${rect.height / devicePixelRatio}px';
+      ..left = '${rect.left}px'
+      ..top = '${rect.top}px'
+      ..width = '${rect.width}px'
+      ..height = '${rect.height}px';
     element.append(rectElement);
   }
 }

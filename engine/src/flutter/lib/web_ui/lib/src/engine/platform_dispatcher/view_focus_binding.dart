@@ -65,8 +65,13 @@ final class ViewFocusBinding {
 
     switch (state) {
       case ui.ViewFocusState.focused:
-        // Only move the focus to the flutter view if nothing inside it is focused already.
-        if (viewId != _viewId(domDocument.activeElement)) {
+        // Only move the focus to the flutter view if nothing inside it is
+        // focused already. A focused platform view (e.g. an `<iframe>`) is
+        // inside the view too, but it isn't Flutter content, so the focus must
+        // still move from it to the view.
+        final DomElement? activeElement = domDocument.activeElement;
+        if (viewId != _viewId(activeElement) ||
+            activeElement?.closest('flt-platform-view') != null) {
           viewElement?.focusWithoutScroll();
         }
       case ui.ViewFocusState.unfocused:

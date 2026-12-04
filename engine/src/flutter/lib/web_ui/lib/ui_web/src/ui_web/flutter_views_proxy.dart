@@ -13,10 +13,14 @@ import 'package:ui/ui.dart' as ui;
 /// The [regions] are encoded as a flat, paint-ordered list of groups,
 /// `[platformViewId, n, (left, top, right, bottom) × n, …]`, in physical
 /// pixels. Passing `null` clears any regions previously attached to [scene].
+///
+/// Scenes that weren't built by the engine's [ui.SceneBuilder] are ignored.
 // Low-level helper for Flutter's rendering library (`dart:ui_web` is accessible
 // from `package:flutter`, while `@internal` blocks cross-package imports).
 void setSceneHitTestRegions(ui.Scene scene, Float64List? regions) {
-  (scene as LayerScene).hitTestRegions = regions;
+  if (scene is LayerScene) {
+    scene.hitTestRegions = regions;
+  }
 }
 
 /// Exposes web-only functionality for this app's `FlutterView`s objects.

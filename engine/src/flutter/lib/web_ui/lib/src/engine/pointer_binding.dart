@@ -1249,7 +1249,10 @@ class _PointerAdapter extends _BaseAdapter with _WheelEventListenerMixin {
       _callback(event, pointerData);
       _capturePointerIfFlutterContent(event);
 
-      if (event.target == _viewTarget) {
+      // Presses on hit-test proxies inside the glass pane's shadow root are
+      // retargeted to `platformViewsHost`, and are presses on Flutter content
+      // like presses on the view itself.
+      if (event.target == _viewTarget || event.target == _view.dom.platformViewsHost) {
         // Ensure smooth focus transitions between text fields within the Flutter view.
         // Without preventing the default and this delay, the engine may not have fully
         // rendered the next input element, leading to the focus incorrectly returning to
