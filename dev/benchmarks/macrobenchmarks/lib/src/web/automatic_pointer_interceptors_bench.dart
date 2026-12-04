@@ -4,13 +4,14 @@
 
 import 'dart:ui_web' as ui_web;
 
-import 'package:flutter/rendering.dart';
+// ignore: implementation_imports
+import 'package:flutter/src/foundation/_features.dart';
 import 'package:web/web.dart' as web;
 
 import 'recorder.dart';
 
-/// Turns on [RendererBinding.automaticPointerInterceptorsEnabled] for the
-/// duration of a platform view hit-region benchmark.
+/// Turns on [isAutomaticPointerInterceptorsEnabled] for the duration of a
+/// platform view hit-region benchmark.
 ///
 /// The previous value of the flag is restored in [tearDownAll] rather than
 /// forcing it to `false`, so a benchmark that uses this mixin does not change
@@ -22,18 +23,18 @@ mixin AutomaticPointerInterceptorsBench on WidgetRecorder {
   @override
   Future<void> setUpAll() async {
     await super.setUpAll();
-    // ignore: experimental_member_use
-    _previousEnabled = RendererBinding.instance.automaticPointerInterceptorsEnabled;
-    // ignore: experimental_member_use
-    RendererBinding.instance.automaticPointerInterceptorsEnabled = true;
+    // ignore: invalid_use_of_internal_member
+    _previousEnabled = isAutomaticPointerInterceptorsEnabled;
+    // ignore: invalid_use_of_internal_member
+    isAutomaticPointerInterceptorsEnabled = true;
   }
 
   @override
   Future<void> tearDownAll() async {
     final bool? previous = _previousEnabled;
     if (previous != null) {
-      // ignore: experimental_member_use
-      RendererBinding.instance.automaticPointerInterceptorsEnabled = previous;
+      // ignore: invalid_use_of_internal_member
+      isAutomaticPointerInterceptorsEnabled = previous;
       _previousEnabled = null;
     }
     await super.tearDownAll();
