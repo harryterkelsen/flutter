@@ -5918,11 +5918,11 @@ void main() {
             ),
           ];
 
-      for (final c in cases) {
+      for (final testCase in cases) {
         final pruned = _CountingVisitChildrenBox(child: _hitTarget());
         final RenderStack root = _stack(<RenderBox>[
           _at(pv1Rect, _platformView(1)),
-          ...c.buildBetween(pruned),
+          ...testCase.buildBetween(pruned),
           _at(pv2Rect, _platformView(2)),
           _at(claimOverPv2, _hitTarget()),
         ]);
@@ -5934,16 +5934,16 @@ void main() {
         expect(
           withEarlyStop,
           _payload(<(int, List<Rect>)>[
-            (1, c.expectedPv1Rects),
+            (1, testCase.expectedPv1Rects),
             (2, <Rect>[claimOverPv2]),
           ]),
-          reason: c.description,
+          reason: testCase.description,
         );
-        expect(pruned.visitChildrenCount, 0, reason: c.description);
+        expect(pruned.visitChildrenCount, 0, reason: testCase.description);
 
         final Float64List? withoutEarlyStop = computeHitTestRegions(root, enableEarlyStop: false);
-        expect(withEarlyStop, equals(withoutEarlyStop), reason: c.description);
-        expect(pruned.visitChildrenCount, 1, reason: c.description);
+        expect(withEarlyStop, equals(withoutEarlyStop), reason: testCase.description);
+        expect(pruned.visitChildrenCount, 1, reason: testCase.description);
       }
     });
 
@@ -6166,8 +6166,16 @@ void main() {
           expect(withEarlyStop, equals(withoutEarlyStop), reason: topology.description);
           if (withEarlyStop != null && withoutEarlyStop != null) {
             expect(
-              withEarlyStop.buffer.asUint8List(),
-              equals(withoutEarlyStop.buffer.asUint8List()),
+              withEarlyStop.buffer.asUint8List(
+                withEarlyStop.offsetInBytes,
+                withEarlyStop.lengthInBytes,
+              ),
+              equals(
+                withoutEarlyStop.buffer.asUint8List(
+                  withoutEarlyStop.offsetInBytes,
+                  withoutEarlyStop.lengthInBytes,
+                ),
+              ),
               reason: topology.description,
             );
           }
@@ -6234,12 +6242,13 @@ void main() {
           (1, <Rect>[claim1]),
         ]),
       );
-      expect(
-        computeHitTestRegions(subtreeB, totalVisiblePlatformViews: 1),
-        equals(computeHitTestRegions(subtreeB, enableEarlyStop: false)),
+      final Float64List? subtreeBRegions = computeHitTestRegions(
+        subtreeB,
+        totalVisiblePlatformViews: 1,
       );
+      expect(subtreeBRegions, equals(computeHitTestRegions(subtreeB, enableEarlyStop: false)));
       expect(
-        computeHitTestRegions(subtreeB, totalVisiblePlatformViews: 1),
+        subtreeBRegions,
         _payload(<(int, List<Rect>)>[
           (2, <Rect>[fullCover2]),
           (3, <Rect>[claim3]),
@@ -6269,13 +6278,17 @@ void main() {
         layout(mixedRoot, phase: EnginePhase.composite);
         expect(attachedPlatformViewsFor(binding.rootPipelineOwner), hasLength(1));
 
-        mixedRoot.visitChildrenCount = 0;
-        expect(computeHitTestRegions(binding.renderView), isNull);
-        expect(mixedRoot.visitChildrenCount, 0);
-        expect(computeHitTestRegions(mixedRoot), isNull);
-        expect(mixedRoot.visitChildrenCount, 0);
-        expect(computeHitTestRegions(mixedRoot, enableEarlyStop: false), isNull);
-        expect(mixedRoot.visitChildrenCount, 1);
+        void expectNullWithoutWalking(_CountingVisitChildrenBox subtree) {
+          subtree.visitChildrenCount = 0;
+          expect(computeHitTestRegions(binding.renderView), isNull);
+          expect(subtree.visitChildrenCount, 0);
+          expect(computeHitTestRegions(subtree), isNull);
+          expect(subtree.visitChildrenCount, 0);
+          expect(computeHitTestRegions(subtree, enableEarlyStop: false), isNull);
+          expect(subtree.visitChildrenCount, 1);
+        }
+
+        expectNullWithoutWalking(mixedRoot);
 
         final transparentOnlyRoot = _CountingVisitChildrenBox(
           child: _stack(<RenderBox>[
@@ -6289,13 +6302,7 @@ void main() {
         layout(transparentOnlyRoot, phase: EnginePhase.composite);
         expect(attachedPlatformViewsFor(binding.rootPipelineOwner), isEmpty);
 
-        transparentOnlyRoot.visitChildrenCount = 0;
-        expect(computeHitTestRegions(binding.renderView), isNull);
-        expect(transparentOnlyRoot.visitChildrenCount, 0);
-        expect(computeHitTestRegions(transparentOnlyRoot), isNull);
-        expect(transparentOnlyRoot.visitChildrenCount, 0);
-        expect(computeHitTestRegions(transparentOnlyRoot, enableEarlyStop: false), isNull);
-        expect(transparentOnlyRoot.visitChildrenCount, 1);
+        expectNullWithoutWalking(transparentOnlyRoot);
       },
     );
 
