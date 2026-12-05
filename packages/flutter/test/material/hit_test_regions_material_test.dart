@@ -56,6 +56,17 @@ void _enableHitTestRegions(WidgetTester tester) {
   });
 }
 
+/// Records the hit-test regions attached to each rendered scene for the rest
+/// of the test, and returns a function that reads the most recent ones.
+Float64List? Function() _captureAttachedRegions() {
+  Float64List? lastAttachedRegions;
+  debugAttachHitTestRegionsToSceneOverride = (ui.Scene scene, Float64List? regions) {
+    lastAttachedRegions = regions;
+  };
+  addTearDown(() => debugAttachHitTestRegionsToSceneOverride = null);
+  return () => lastAttachedRegions;
+}
+
 List<_HitTestRegionGroup> _lastGroups() {
   final Float64List? payload = debugLastHitTestRegionsFor(
     RendererBinding.instance.rootPipelineOwner,
@@ -399,11 +410,7 @@ void main() {
   for (final _MaterialScenario scenario in _scenarios) {
     testWidgets(scenario.description, (WidgetTester tester) async {
       _enableHitTestRegions(tester);
-      Float64List? lastAttachedRegions;
-      debugAttachHitTestRegionsToSceneOverride = (ui.Scene scene, Float64List? regions) {
-        lastAttachedRegions = regions;
-      };
-      addTearDown(() => debugAttachHitTestRegionsToSceneOverride = null);
+      final Float64List? Function() lastAttachedRegions = _captureAttachedRegions();
 
       await tester.pumpWidget(
         MaterialApp(
@@ -421,7 +428,7 @@ void main() {
       scenario.verify(tester, _lastGroups());
       // The scene rendered for the Material app carries the same payload.
       expect(
-        lastAttachedRegions,
+        lastAttachedRegions(),
         debugLastHitTestRegionsFor(RendererBinding.instance.rootPipelineOwner),
       );
     }, variant: _desktopPlatforms);
@@ -474,11 +481,7 @@ void main() {
     WidgetTester tester,
   ) async {
     _enableHitTestRegions(tester);
-    Float64List? lastAttachedRegions;
-    debugAttachHitTestRegionsToSceneOverride = (ui.Scene scene, Float64List? regions) {
-      lastAttachedRegions = regions;
-    };
-    addTearDown(() => debugAttachHitTestRegionsToSceneOverride = null);
+    final Float64List? Function() lastAttachedRegions = _captureAttachedRegions();
 
     await tester.pumpWidget(
       MaterialApp(
@@ -498,10 +501,10 @@ void main() {
     );
 
     expect(debugLastHitTestRegionsFor(RendererBinding.instance.rootPipelineOwner), isNull);
-    expect(lastAttachedRegions, isNull);
+    expect(lastAttachedRegions(), isNull);
   });
 
-  group('when the flag is already on before _enableHitTestRegions', () {
+  group('when the flag is already on before the pass is enabled', () {
     late bool initialGroupInterceptorsEnabled;
 
     setUpAll(() {
@@ -512,8 +515,8 @@ void main() {
     tearDownAll(() {
       final bool restored = isAutomaticPointerInterceptorsEnabled;
       isAutomaticPointerInterceptorsEnabled = initialGroupInterceptorsEnabled;
-      // _enableHitTestRegions and tearDown restored the value the test started
-      // with, not a hardcoded false.
+      // _enableHitTestRegions restored the value the test started with, not a
+      // hardcoded false.
       expect(restored, isTrue);
     });
 
@@ -521,11 +524,7 @@ void main() {
       WidgetTester tester,
     ) async {
       _enableHitTestRegions(tester);
-      Float64List? lastAttachedRegions;
-      debugAttachHitTestRegionsToSceneOverride = (ui.Scene scene, Float64List? regions) {
-        lastAttachedRegions = regions;
-      };
-      addTearDown(() => debugAttachHitTestRegionsToSceneOverride = null);
+      final Float64List? Function() lastAttachedRegions = _captureAttachedRegions();
 
       await tester.pumpWidget(
         MaterialApp(
@@ -549,7 +548,7 @@ void main() {
       tester.binding.scheduleFrame();
       await tester.pump();
       expect(debugLastHitTestRegionsFor(RendererBinding.instance.rootPipelineOwner), isNull);
-      expect(lastAttachedRegions, isNull);
+      expect(lastAttachedRegions(), isNull);
     });
   });
 }

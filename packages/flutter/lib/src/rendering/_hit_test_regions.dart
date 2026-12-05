@@ -331,6 +331,8 @@ final Expando<_HitTestRegionHooks> _hitTestRegionHooks = Expando<_HitTestRegionH
 // skip Expando (JS WeakMap) lookups until at least one hook is registered.
 // Once one is, [computeHitTestRegions] still looks up each visited render
 // object at most once and passes the result to [_visitChildrenInPaintOrderFor].
+// The flags are separate so that hooks of other kinds can be added without
+// making every paint-order dispatch look up the Expando.
 bool _hasHitTestRegionHooks = false;
 bool _hasPaintOrderHooks = false;
 
@@ -376,9 +378,9 @@ bool _hitTestsChildrenOutsideBoundsFor(RenderBox node) {
 // (or null if [node] has none); this function never looks it up itself.
 void _visitChildrenInPaintOrderFor(
   RenderObject node,
-  _HitTestRegionHooks? hooks,
-  RenderObjectVisitor visitor,
-) {
+  RenderObjectVisitor visitor, {
+  required _HitTestRegionHooks? hooks,
+}) {
   final void Function(RenderObjectVisitor visitor)? hook = hooks?.visitChildrenInPaintOrder;
   if (hook != null) {
     hook(visitor);
@@ -473,8 +475,8 @@ void _visitChildrenInPaintOrderFor(
 void visitChildrenInPaintOrder(RenderObject node, RenderObjectVisitor visitor) {
   _visitChildrenInPaintOrderFor(
     node,
-    _hasPaintOrderHooks ? _hitTestRegionHooks[node] : null,
     visitor,
+    hooks: _hasPaintOrderHooks ? _hitTestRegionHooks[node] : null,
   );
 }
 
@@ -589,8 +591,8 @@ Float64List _encodeHitTestRegionGroups(List<_PlatformViewHitTestGroup> groups) {
 /// * Subtrees that cannot be painted or receive pointer events do not claim
 ///   regions: render boxes that have never been laid out and subtrees with
 ///   singular or non-finite paint transforms are not visited at all, and no
-///   descendant of a render object handled by top-level dispatch that blocks
-///   pointer events from reaching its children — such as an ignoring
+///   descendant of a render object that blocks pointer events from reaching
+///   its children — such as an ignoring
 ///   [RenderIgnorePointer] or [RenderSliverIgnorePointer], or an absorbing
 ///   [RenderAbsorbPointer] — claims a region. Such a render object may still
 ///   claim its own bounds, and a platform view in its subtree still starts a
@@ -705,8 +707,6 @@ Float64List? computeHitTestRegions(RenderObject root) {
       return;
     }
 
-    // The only hook lookup for [node]; the result is passed on below.
-    final _HitTestRegionHooks? hooks = _hasHitTestRegionHooks ? _hitTestRegionHooks[node] : null;
 
     // A painted, non-transparent platform view starts a new group. Everything
     // visited after this point paints on top of it. Unpainted platform views
@@ -765,8 +765,10 @@ Float64List? computeHitTestRegions(RenderObject root) {
     var childHitClip = hitClip;
     bool computedChildHitClip = !childrenCanClaim;
     // Descend into the painted children in paint order, accumulating each
-    // child's paint transform and clips.
-    _visitChildrenInPaintOrderFor(node, hooks, (RenderObject child) {
+    // child's paint transform and clips. This is the only hook lookup for
+    // [node].
+    final _HitTestRegionHooks? hooks = _hasHitTestRegionHooks ? _hitTestRegionHooks[node] : null;
+    _visitChildrenInPaintOrderFor(node, (RenderObject child) {
       // A box that has never been laid out (for example, an overlay entry
       // that has been offstage since it was inserted) is not painted, and
       // computing its clip or its children's transforms may read its size.
@@ -807,7 +809,7 @@ Float64List? computeHitTestRegions(RenderObject root) {
         canClaim: childrenCanClaim,
         isPainted: isPainted && node.paintsChild(child),
       );
-    });
+    }, hooks: hooks);
 
     // An absorbing AbsorbPointer absorbs pointer events over its whole bounds,
     // including over any platform view inside it, so it claims its bounds
