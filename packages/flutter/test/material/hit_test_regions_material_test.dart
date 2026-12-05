@@ -536,6 +536,135 @@ void main() {
     }
   });
 
+  // RawChip's opaque Material claims the full chip first, so the inner chip
+  // render object's split between label and delete icon is checked directly
+  // against its own hitTest instead of through a platform view payload.
+  testWidgets(
+    'chip render object claims exactly where its hitTest accepts taps across directions and child hit-testability',
+    (WidgetTester tester) async {
+      final GlobalKey labelKey = GlobalKey();
+      final cases =
+          <
+            ({
+              String description,
+              Widget Function() buildLabel,
+              VoidCallback? onDeleted,
+              double? maxWidth,
+              bool expectEmpty,
+              bool expectFull,
+            })
+          >[
+            (
+              description: 'delete-only with non-hitting label',
+              buildLabel: () => SizedBox(key: labelKey, width: 40, height: 16),
+              onDeleted: () {},
+              maxWidth: null,
+              expectEmpty: false,
+              expectFull: false,
+            ),
+            (
+              description: 'label-only without delete icon',
+              buildLabel: () => Text('chip', key: labelKey),
+              onDeleted: null,
+              maxWidth: null,
+              expectEmpty: false,
+              expectFull: false,
+            ),
+            (
+              description: 'both label and delete icon hit',
+              buildLabel: () => Text('chip', key: labelKey),
+              onDeleted: () {},
+              maxWidth: null,
+              expectEmpty: false,
+              expectFull: true,
+            ),
+            (
+              description: 'neither label nor delete icon hits',
+              buildLabel: () => SizedBox(key: labelKey, width: 40, height: 16),
+              onDeleted: null,
+              maxWidth: null,
+              expectEmpty: true,
+              expectFull: false,
+            ),
+            (
+              description: 'tight width smaller than horizontal padding with delete-only',
+              buildLabel: () => SizedBox(key: labelKey, width: 40, height: 16),
+              onDeleted: () {},
+              maxWidth: 16,
+              expectEmpty: false,
+              expectFull: false,
+            ),
+            (
+              description: 'tight width smaller than horizontal padding with label-only',
+              buildLabel: () => Text('chip', key: labelKey),
+              onDeleted: null,
+              maxWidth: 16,
+              expectEmpty: false,
+              expectFull: false,
+            ),
+          ];
+
+      for (final TextDirection direction in TextDirection.values) {
+        for (final c in cases) {
+          Widget chipWidget = RawChip(
+            key: UniqueKey(),
+            padding: const EdgeInsets.fromLTRB(18, 0, 6, 0),
+            labelPadding: const EdgeInsets.fromLTRB(10, 0, 8, 0),
+            label: c.buildLabel(),
+            onDeleted: c.onDeleted,
+          );
+          if (c.maxWidth != null) {
+            chipWidget = ConstrainedBox(
+              constraints: BoxConstraints(maxWidth: c.maxWidth!),
+              child: chipWidget,
+            );
+          }
+          await tester.pumpWidget(
+            MaterialApp(
+              home: Directionality(
+                textDirection: direction,
+                child: Material(
+                  child: Align(alignment: Alignment.topLeft, child: chipWidget),
+                ),
+              ),
+            ),
+          );
+
+          final chipBox = tester.renderObject(find.byKey(labelKey)).parent! as RenderBox;
+          final claims = <Rect>[];
+          visitHitTestRegions(chipBox, claims.add);
+
+          final Size size = chipBox.size;
+          final caseReason = '$direction ${c.description} (size=$size, claims=$claims)';
+          if (c.expectEmpty) {
+            expect(claims, isEmpty, reason: caseReason);
+          } else if (c.expectFull) {
+            expect(claims, <Rect>[Offset.zero & size], reason: caseReason);
+          } else if (c.maxWidth == null) {
+            expect(claims, hasLength(1), reason: caseReason);
+            expect(claims.single.width, greaterThan(0), reason: caseReason);
+            expect(claims.single.width, lessThan(size.width), reason: caseReason);
+          }
+
+          const divisions = 24;
+          for (var y = 0; y < divisions; y++) {
+            for (var x = 0; x < divisions; x++) {
+              final point = Offset(
+                size.width * (x + 0.5) / divisions,
+                size.height * (y + 0.5) / divisions,
+              );
+              expect(
+                claims.any((Rect rect) => rect.contains(point)),
+                chipBox.hitTest(BoxHitTestResult(), position: point),
+                reason: '$caseReason at $point',
+              );
+            }
+          }
+        }
+      }
+    },
+  );
+
   testWidgets('does not compute hit-test regions for a Material app without platform views', (
     WidgetTester tester,
   ) async {
