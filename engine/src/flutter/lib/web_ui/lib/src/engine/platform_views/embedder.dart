@@ -55,8 +55,10 @@ class PlatformViewEmbedder {
   final List<int> _activeCompositionOrder = <int>[];
 
   /// The device pixel ratio used to composite the views in
-  /// [_activeCompositionOrder], or `null` when none are active.
-  double? _activeDevicePixelRatio;
+  /// [_activeCompositionOrder]. Valid only while [_hasActiveDevicePixelRatio]
+  /// is true (unboxed to avoid `dart2wasm` nullable `double?` allocations).
+  double _activeDevicePixelRatio = 0.0;
+  bool _hasActiveDevicePixelRatio = false;
 
   /// The most recent composition.
   Composition _activeComposition = Composition();
@@ -270,21 +272,18 @@ class PlatformViewEmbedder {
   /// proxy where there isn't one yet.
   ///
   /// When [indexMap] is provided, `-1` is inserted into it for each inserted
-  /// proxy. When [domCommitted] is true, [composition] is already in the DOM,
-  /// so the proxies' elements are updated, and newly inserted proxies are
-  /// placed into [sceneHost] right after their platform view.
+  /// proxy. When [insertedViewIds] is provided, each platform view id that
+  /// received a newly inserted proxy is appended to it.
   void _mergeHitTestProxyRects(
     Composition composition,
     Map<int, List<ui.Rect>> rects, {
     List<int>? indexMap,
-    bool domCommitted = false,
-    double? devicePixelRatio,
+    List<int>? insertedViewIds,
   }) {
     if (rects.isEmpty) {
       return;
     }
     final List<CompositionEntity> entities = composition.entities;
-    final List<int>? insertedViewIds = domCommitted ? <int>[] : null;
     for (var i = 0; i < entities.length; i++) {
       final CompositionEntity entity = entities[i];
       if (entity is! CompositionPlatformView) {
@@ -307,22 +306,12 @@ class PlatformViewEmbedder {
       }
       i++;
     }
-    if (!domCommitted) {
-      return;
-    }
-    _updateHitTestProxyElements(composition, devicePixelRatio!);
-    for (final int viewId in insertedViewIds!) {
-      final DomElement? root = _viewClipChains[viewId]?.root;
-      final DomElement? element = _hitTestProxies[viewId]?.element;
-      if (root != null && element != null && root.parentNode == sceneHost) {
-        sceneHost.insertBefore(element, root.nextSibling);
-      }
-    }
   }
 
   /// Creates or updates `<flt-hit-test-proxy>` DOM elements for all
   /// [CompositionHitTestProxy] entities in [composition] whose platform view
-  /// still has a [ViewClipChain], scaled by [devicePixelRatio].
+  /// still has a [ViewClipChain], scaled to logical pixels using
+  /// [devicePixelRatio].
   void _updateHitTestProxyElements(Composition composition, double devicePixelRatio) {
     // Proxies are only inserted while there are hit-test regions.
     if (_hitTestRegionGroups.isEmpty) {
@@ -644,11 +633,15 @@ class PlatformViewEmbedder {
     }
 
     // Publish platform-view parameters and DOM order after rasterization.
-    // Snapshot the view's device pixel ratio once at commit time so platform
-    // view slots and hit-test proxies are scaled consistently, and recomposite
+    // Snapshot the view's device pixel ratio once at commit time (skipped on
+    // canvas-only frames to avoid per-frame JS interop reads) so platform view
+    // slots and hit-test proxies are scaled consistently, and recomposite
     // active views whenever it changes even if their physical params match.
-    final double devicePixelRatio = rasterizer.view.devicePixelRatio;
-    final devicePixelRatioChanged = _activeDevicePixelRatio != devicePixelRatio;
+    final bool hasPlatformViews = _compositionOrder.isNotEmpty;
+    final double devicePixelRatio = hasPlatformViews ? rasterizer.view.devicePixelRatio : 1.0;
+    final bool devicePixelRatioChanged =
+        hasPlatformViews &&
+        (!_hasActiveDevicePixelRatio || _activeDevicePixelRatio != devicePixelRatio);
     final proxyViewIds = <int>{
       for (final CompositionEntity entity in composition.entities)
         if (entity is CompositionHitTestProxy) entity.viewId,
@@ -661,6 +654,9 @@ class PlatformViewEmbedder {
         continue;
       }
       rasterizer.view.dom.injectPlatformView(viewId);
+      // Always consume the pending recomposite flag so it does not leak across
+      // DPR-change frames, and skip views whose params were cleared by a
+      // mid-frame disposeView() during rasterize() (pruned via missingViewIds).
       final bool needsRecomposite = _viewsToRecomposite.remove(viewId);
       final EmbeddedViewParams? params = _currentCompositionParams[viewId];
       if (params != null && (needsRecomposite || devicePixelRatioChanged)) {
@@ -681,6 +677,7 @@ class PlatformViewEmbedder {
         composition,
         invalidViewIds,
         indexMap: indexMap,
+        devicePixelRatio: devicePixelRatio,
         reason: 'These views have not been created, or they have been deleted.',
       );
     }
@@ -703,7 +700,13 @@ class PlatformViewEmbedder {
         ..clear()
         ..addAll(_compositionOrder);
     }
-    _activeDevicePixelRatio = _activeCompositionOrder.isEmpty ? null : devicePixelRatio;
+    if (_activeCompositionOrder.isEmpty) {
+      _hasActiveDevicePixelRatio = false;
+      _activeDevicePixelRatio = 0.0;
+    } else if (devicePixelRatioChanged) {
+      _hasActiveDevicePixelRatio = true;
+      _activeDevicePixelRatio = devicePixelRatio;
+    }
     _compositionOrder.clear();
     _context = EmbedderFrameContext();
 
@@ -720,12 +723,15 @@ class PlatformViewEmbedder {
   /// content is still painted above it.
   ///
   /// When [indexMap] is provided, it's updated to match [composition].
-  /// Otherwise, [composition] is already in the DOM, which is updated too.
+  /// Otherwise, [composition] is already in the DOM, so surviving proxy
+  /// elements are updated (and any newly inserted proxies are placed into
+  /// [sceneHost] right after their platform view) scaled using
+  /// [devicePixelRatio].
   void _prunePlatformViews(
     Composition composition,
     Set<int> viewIds, {
     List<int>? indexMap,
-    double? devicePixelRatio,
+    required double devicePixelRatio,
     required String reason,
   }) {
     bool isPrunedView(CompositionEntity entity) => switch (entity) {
@@ -757,13 +763,25 @@ class PlatformViewEmbedder {
     composition.entities.removeWhere(isPrunedView);
     _compositionOrder.removeWhere(viewIds.contains);
     viewIds.forEach(_removeHitTestProxy);
+    final List<int>? insertedViewIds = indexMap == null && remergedRects.isNotEmpty
+        ? <int>[]
+        : null;
     _mergeHitTestProxyRects(
       composition,
       remergedRects,
       indexMap: indexMap,
-      domCommitted: indexMap == null,
-      devicePixelRatio: devicePixelRatio,
+      insertedViewIds: insertedViewIds,
     );
+    if (insertedViewIds != null) {
+      _updateHitTestProxyElements(composition, devicePixelRatio);
+      for (final int viewId in insertedViewIds) {
+        final DomElement? root = _viewClipChains[viewId]?.root;
+        final DomElement? element = _hitTestProxies[viewId]?.element;
+        if (root != null && element != null && root.parentNode == sceneHost) {
+          sceneHost.insertBefore(element, root.nextSibling);
+        }
+      }
+    }
     printWarning('Cannot render platform views: ${viewIds.join(', ')}. $reason');
   }
 
@@ -1056,7 +1074,8 @@ class PlatformViewEmbedder {
     _viewClipChains.clear();
     _viewsToRecomposite.clear();
     _activeCompositionOrder.clear();
-    _activeDevicePixelRatio = null;
+    _hasActiveDevicePixelRatio = false;
+    _activeDevicePixelRatio = 0.0;
     _compositionOrder.clear();
     for (final CompositionCanvas canvas in _activeComposition.canvases) {
       canvas.displayCanvas?.hostElement.remove();

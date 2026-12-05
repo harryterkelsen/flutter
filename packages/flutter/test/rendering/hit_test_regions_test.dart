@@ -1837,42 +1837,23 @@ void main() {
 
     test('debugLastHitTestRegionsFor traverses child owners even when parent has a rootNode, and clears when dropped', () {
       const claim = Rect.fromLTWH(10, 20, 80, 40);
-      final parentOwner = PipelineOwner();
-      final parentView = RenderView(
-        configuration: _viewConfiguration(),
-        view: _FakeFlutterView(viewId: nextFakeViewId++),
+      final PipelineOwner parentOwner = createViewOwner(
+        _stack(<RenderBox>[_at(claim, _hitTarget())]),
+        onRender: (_) {},
       );
-      parentOwner.rootNode = parentView;
-      parentView.prepareInitialFrame();
-      parentView.child = _stack(<RenderBox>[_at(claim, _hitTarget())]);
-      addTearDown(() {
-        parentView.child = null;
-        parentOwner.rootNode = null;
-        parentView.dispose();
-        parentOwner.dispose();
-      });
-
-      final childOwner = PipelineOwner();
+      final PipelineOwner childOwner = createViewOwner(
+        _stack(<RenderBox>[
+          _at(const Rect.fromLTWH(0, 0, 200, 200), _platformView(1)),
+          _at(claim, _hitTarget()),
+        ]),
+        onRender: (_) {},
+      );
       parentOwner.adoptChild(childOwner);
       var childDropped = false;
-      final childView = RenderView(
-        configuration: _viewConfiguration(),
-        view: _FakeFlutterView(viewId: nextFakeViewId++),
-      );
-      childOwner.rootNode = childView;
-      childView.prepareInitialFrame();
-      childView.child = _stack(<RenderBox>[
-        _at(const Rect.fromLTWH(0, 0, 200, 200), _platformView(1)),
-        _at(claim, _hitTarget()),
-      ]);
       addTearDown(() {
-        childView.child = null;
-        childOwner.rootNode = null;
-        childView.dispose();
         if (!childDropped) {
           parentOwner.dropChild(childOwner);
         }
-        childOwner.dispose();
       });
 
       final Float64List expected = _payload(<(int, List<Rect>)>[
