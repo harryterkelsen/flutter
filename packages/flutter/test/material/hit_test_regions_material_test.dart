@@ -93,6 +93,22 @@ void _expectRectsSpan(List<Rect> rects, Rect expected) {
   expect(_boundingRect(rects), expected);
 }
 
+/// Asserts that [claims] match [box]'s `hitTest` on a 24x24 interior grid.
+void _expectHitTestRegionGridParity(RenderBox box, List<Rect> claims, {required String reason}) {
+  const divisions = 24;
+  final Size size = box.size;
+  for (var y = 0; y < divisions; y++) {
+    for (var x = 0; x < divisions; x++) {
+      final point = Offset(size.width * (x + 0.5) / divisions, size.height * (y + 0.5) / divisions);
+      expect(
+        claims.any((Rect rect) => rect.contains(point)),
+        box.hitTest(BoxHitTestResult(), position: point),
+        reason: '$reason at $point',
+      );
+    }
+  }
+}
+
 /// The single platform view group contains no rects.
 void _expectNoRegions(WidgetTester tester, List<_HitTestRegionGroup> groups) {
   expect(groups, hasLength(1));
@@ -517,22 +533,7 @@ void main() {
         }
       }
       expect(padding, isNotNull, reason: '$orientation');
-
-      const divisions = 24;
-      final Size size = padding!.size;
-      for (var y = 0; y < divisions; y++) {
-        for (var x = 0; x < divisions; x++) {
-          final point = Offset(
-            size.width * (x + 0.5) / divisions,
-            size.height * (y + 0.5) / divisions,
-          );
-          expect(
-            claims.any((Rect rect) => rect.contains(point)),
-            padding.hitTest(BoxHitTestResult(), position: point),
-            reason: '$orientation at $point with claims $claims',
-          );
-        }
-      }
+      _expectHitTestRegionGridParity(padding!, claims, reason: '$orientation with claims $claims');
     }
   });
 
@@ -646,20 +647,7 @@ void main() {
             expect(claims.single.width, lessThan(size.width), reason: caseReason);
           }
 
-          const divisions = 24;
-          for (var y = 0; y < divisions; y++) {
-            for (var x = 0; x < divisions; x++) {
-              final point = Offset(
-                size.width * (x + 0.5) / divisions,
-                size.height * (y + 0.5) / divisions,
-              );
-              expect(
-                claims.any((Rect rect) => rect.contains(point)),
-                chipBox.hitTest(BoxHitTestResult(), position: point),
-                reason: '$caseReason at $point',
-              );
-            }
-          }
+          _expectHitTestRegionGridParity(chipBox, claims, reason: caseReason);
         }
       }
     },
