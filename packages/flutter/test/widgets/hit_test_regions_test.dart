@@ -107,8 +107,6 @@ Widget _followerOverPlatformView({
   );
 }
 
-Widget _buildApp(Widget home) => _app(home);
-
 void configureTestView(WidgetTester tester) {
   final bool initialAutomaticPointerInterceptorsEnabled = isAutomaticPointerInterceptorsEnabled;
   debugEnableHitTestRegionsOnAllPlatforms = true;
@@ -703,7 +701,7 @@ void main() {
     semanticsEnabled: false,
   );
 
-  group('when the flag is already on before enablePass or configureTestView', () {
+  group('when the flag is already on before the pass is enabled', () {
     late bool initialGroupInterceptorsEnabled;
 
     setUpAll(() {
@@ -916,7 +914,7 @@ void main() {
     late BuildContext savedContext;
 
     await tester.pumpWidget(
-      _buildApp(
+      _app(
         Builder(
           builder: (BuildContext context) {
             savedContext = context;
