@@ -345,6 +345,32 @@ class _HitTestableTransparentPlatformViewRenderBox extends PlatformViewRenderBox
   bool hitTestSelf(Offset position) => true;
 }
 
+/// A [PlatformViewRenderBox] whose [hitTestSelf] inspects [size], verifying
+/// ancestor collection does not call [hitTestSelf] before layout.
+class _SizeReadingPlatformViewRenderBox extends PlatformViewRenderBox {
+  _SizeReadingPlatformViewRenderBox({required super.controller})
+    : super(
+        hitTestBehavior: PlatformViewHitTestBehavior.opaque,
+        gestureRecognizers: const <Factory<OneSequenceGestureRecognizer>>{},
+      );
+
+  @override
+  bool hitTestSelf(Offset position) => size.contains(position);
+}
+
+/// A box that keeps its child attached without laying it out or painting it,
+/// matching an initially-offstage deferred overlay entry.
+class _UnlaidOutChildBox extends RenderBox with RenderObjectWithChildMixin<RenderBox> {
+  _UnlaidOutChildBox({RenderBox? child}) {
+    this.child = child;
+  }
+
+  @override
+  void performLayout() {
+    size = constraints.biggest;
+  }
+}
+
 /// A [RenderAbsorbPointer] subclass whose [hitTestSelf] returns true, so tests
 /// can verify pre-order self claims are skipped while [absorbing] is true and
 /// kept while [absorbing] is false.
@@ -5812,13 +5838,22 @@ void main() {
       expect(beforePvSubtree.visitChildrenCount, 1);
     });
 
-    test('excludes transparent, invisible, zero-size, and unpainted platform views from pre-first-platform-view ancestor traversal', () {
+    test('excludes transparent, non-hit-testable, invisible, and unlaid-out platform views from ancestor traversal and skips subtrees after zero-size or unpainted views', () {
       _setInvisiblePlatformViews(const <int>{2});
 
       final transparentSubtree = _CountingVisitChildrenBox(
         child: _platformView(1, hitTestBehavior: PlatformViewHitTestBehavior.transparent),
       );
       final invisibleSubtree = _CountingVisitChildrenBox(child: _platformView(2));
+      final nonHitTestableSubtree = _CountingVisitChildrenBox(
+        child: _NonHitTestablePlatformViewRenderBox(controller: FakePlatformViewController(6)),
+      );
+      final unlaidOutPv = _SizeReadingPlatformViewRenderBox(
+        controller: FakePlatformViewController(7),
+      );
+      final unlaidOutSubtree = _CountingVisitChildrenBox(
+        child: _UnlaidOutChildBox(child: unlaidOutPv),
+      );
       final afterZeroSizeSubtree = _CountingVisitChildrenBox(child: _hitTarget());
       final afterUnpaintedSubtree = _CountingVisitChildrenBox(child: _hitTarget());
       const claimOverPv5 = Rect.fromLTWH(320, 320, 50, 40);
@@ -5826,6 +5861,8 @@ void main() {
       final RenderStack root = _stack(<RenderBox>[
         _at(const Rect.fromLTWH(0, 0, 100, 100), transparentSubtree),
         _at(const Rect.fromLTWH(100, 0, 100, 100), invisibleSubtree),
+        _at(const Rect.fromLTWH(0, 200, 100, 100), nonHitTestableSubtree),
+        _at(const Rect.fromLTWH(100, 200, 100, 100), unlaidOutSubtree),
         _at(Rect.zero, _platformView(3)),
         _at(const Rect.fromLTWH(200, 0, 80, 80), afterZeroSizeSubtree),
         _at(
@@ -5838,9 +5875,13 @@ void main() {
       ]);
 
       layout(root, phase: EnginePhase.composite);
+      expect(unlaidOutPv.attached, isTrue);
+      expect(unlaidOutPv.hasSize, isFalse);
 
       transparentSubtree.visitChildrenCount = 0;
       invisibleSubtree.visitChildrenCount = 0;
+      nonHitTestableSubtree.visitChildrenCount = 0;
+      unlaidOutSubtree.visitChildrenCount = 0;
       afterZeroSizeSubtree.visitChildrenCount = 0;
       afterUnpaintedSubtree.visitChildrenCount = 0;
 
@@ -5853,6 +5894,8 @@ void main() {
       );
       expect(transparentSubtree.visitChildrenCount, 0);
       expect(invisibleSubtree.visitChildrenCount, 0);
+      expect(nonHitTestableSubtree.visitChildrenCount, 0);
+      expect(unlaidOutSubtree.visitChildrenCount, 0);
       expect(afterZeroSizeSubtree.visitChildrenCount, 0);
       expect(afterUnpaintedSubtree.visitChildrenCount, 0);
 
@@ -5860,6 +5903,8 @@ void main() {
       expect(withEarlyStop, equals(withoutEarlyStop));
       expect(transparentSubtree.visitChildrenCount, 1);
       expect(invisibleSubtree.visitChildrenCount, 1);
+      expect(nonHitTestableSubtree.visitChildrenCount, 1);
+      expect(unlaidOutSubtree.visitChildrenCount, 1);
       expect(afterZeroSizeSubtree.visitChildrenCount, 1);
       expect(afterUnpaintedSubtree.visitChildrenCount, 1);
     });
@@ -6025,8 +6070,6 @@ void main() {
       expect(branchB.visitChildrenCount, 0);
       expect(branchA.visitChildrenCount, 0);
 
-      branchA.visitChildrenCount = 0;
-      branchB.visitChildrenCount = 0;
       compositeOwner(owner);
       expect(attached.last, equals(expectedFrame3));
       expect(branchB.visitChildrenCount, 0);
@@ -6171,22 +6214,21 @@ void main() {
           layout(root, phase: EnginePhase.composite);
           final Float64List? withEarlyStop = computeHitTestRegions(root);
           final Float64List? withoutEarlyStop = computeHitTestRegions(root, enableEarlyStop: false);
+          expect(withEarlyStop, isNotNull, reason: topology.description);
           expect(withEarlyStop, equals(withoutEarlyStop), reason: topology.description);
-          if (withEarlyStop != null && withoutEarlyStop != null) {
-            expect(
-              withEarlyStop.buffer.asUint8List(
-                withEarlyStop.offsetInBytes,
-                withEarlyStop.lengthInBytes,
+          expect(
+            withEarlyStop!.buffer.asUint8List(
+              withEarlyStop.offsetInBytes,
+              withEarlyStop.lengthInBytes,
+            ),
+            equals(
+              withoutEarlyStop!.buffer.asUint8List(
+                withoutEarlyStop.offsetInBytes,
+                withoutEarlyStop.lengthInBytes,
               ),
-              equals(
-                withoutEarlyStop.buffer.asUint8List(
-                  withoutEarlyStop.offsetInBytes,
-                  withoutEarlyStop.lengthInBytes,
-                ),
-              ),
-              reason: topology.description,
-            );
-          }
+            ),
+            reason: topology.description,
+          );
         }
       },
     );
