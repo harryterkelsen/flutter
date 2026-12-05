@@ -13,6 +13,7 @@ import 'package:flutter/foundation.dart';
 import 'package:vector_math/vector_math_64.dart';
 
 import 'box.dart';
+import 'hit_test_regions.dart';
 import 'layer.dart';
 import 'object.dart';
 
@@ -191,6 +192,7 @@ class RenderFlow extends RenderBox
     this._clipBehavior = Clip.hardEdge,
   }) {
     addAll(children);
+    registerHitTestRegionPaintOrderVisitor(this, _visitChildrenInPaintOrder);
   }
 
   @override
@@ -421,6 +423,24 @@ class RenderFlow extends RenderBox
   void dispose() {
     _clipRectLayer.layer = null;
     super.dispose();
+  }
+
+  void _visitChildrenInPaintOrder(RenderObjectVisitor visitor) {
+    // Visit the children in the order the delegate painted them during the
+    // last paint, skipping the ones it did not paint. Like [hitTestChildren],
+    // this includes children painted with an opacity of zero, since they can
+    // still be hit.
+    final List<RenderBox> children = getChildrenAsList();
+    for (final int childIndex in _lastPaintOrder) {
+      if (childIndex >= children.length) {
+        continue;
+      }
+      final RenderBox child = children[childIndex];
+      final childParentData = child.parentData! as FlowParentData;
+      if (childParentData._transform != null) {
+        visitor(child);
+      }
+    }
   }
 
   @override
