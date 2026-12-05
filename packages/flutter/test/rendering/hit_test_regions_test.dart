@@ -126,7 +126,8 @@ class _PaintOrderFlowDelegate extends FlowDelegate {
 
 /// A box with custom hit testing that accepts pointer events only within
 /// [regions] (in its local coordinates, which may extend beyond its own
-/// bounds), and reports those regions via [registerHitTestRegionVisitor].
+/// bounds), and reports [claimedRegions] (defaulting to [regions]) via
+/// [registerHitTestRegionVisitor].
 class _RegionHitTestBox extends RenderBox {
   _RegionHitTestBox(this.regions, {List<Rect>? claimedRegions})
     : claimedRegions = claimedRegions ?? regions {
@@ -2732,6 +2733,7 @@ void main() {
           (2, <Rect>[claimOverMirroredPv]),
         ], scale: 2.0),
       );
+      // A NaN translation cannot be inverted safely during debug hit-test checks.
       debugCheckHitTestRegions = false;
       expect(
         regionsFor(
@@ -2747,7 +2749,6 @@ void main() {
         ),
         isNull,
       );
-      debugCheckHitTestRegions = true;
     });
 
     test('claims map to their exact bounds under chains of mirrors and non-uniform scales', () {
@@ -2858,7 +2859,8 @@ void main() {
           'huge and tiny scales',
           <Matrix4>[scale(1e300, 1e-300)],
           // Clipped on the right to the 800x600 stack, which hit tests within
-          // its bounds.
+          // its bounds. Inverting the extreme axis scales overflows in
+          // HitTestResult.pushTransform, so skip the debug hit-test cross-check.
           <Rect>[const Rect.fromLTRB(0, 0, 800, 20 * 1e-300)],
           false,
         ),
@@ -2887,7 +2889,6 @@ void main() {
           reason: description,
         );
       }
-      debugCheckHitTestRegions = true;
     });
   });
 
@@ -3411,7 +3412,6 @@ void main() {
           ]);
         }
       }
-      debugCheckHitTestRegions = true;
       expect(results, expected);
     });
 
@@ -6618,6 +6618,12 @@ void main() {
       return errors;
     }
 
+    List<String> errorSummaries(List<FlutterErrorDetails> errors) {
+      return <String>[
+        for (final FlutterErrorDetails e in errors) e.exceptionAsString().split('\n').first,
+      ];
+    }
+
     test('debugAssertAllRenderVarsUnset throws when debugCheckHitTestRegions is left enabled', () {
       debugEnableHitTestRegionsOnAllPlatforms = false;
       expect(
@@ -6742,10 +6748,9 @@ void main() {
             const <Rect>[Rect.fromLTWH(60, 0, 60, 60)],
             claimedRegions: const <Rect>[Rect.fromLTWH(0, 0, 60, 60)],
           );
-          final translucentPv = PlatformViewRenderBox(
-            controller: FakePlatformViewController(3),
+          final PlatformViewRenderBox translucentPv = _platformView(
+            3,
             hitTestBehavior: PlatformViewHitTestBehavior.translucent,
-            gestureRecognizers: const <Factory<OneSequenceGestureRecognizer>>{},
           );
           final overclaimingOverTranslucentPv = _OverclaimingHitBox();
           final RenderStack root = _stack(<RenderBox>[
@@ -6760,9 +6765,7 @@ void main() {
 
           final List<FlutterErrorDetails> errors = captureFrameErrors(() => regionsFor(root));
           expect(
-            <String>[
-              for (final FlutterErrorDetails e in errors) e.exceptionAsString().split('\n').first,
-            ],
+            errorSummaries(errors),
             unorderedMatches(<Matcher>[
               allOf(contains('over-claim'), contains(describeIdentity(overclaimingAboveBoth))),
               allOf(contains('over-claim'), contains(describeIdentity(shiftedBox))),
@@ -6811,14 +6814,6 @@ void main() {
     });
 
     test('reports nothing for opaque ancestors and earlier absorbers under translucent or ignored platform views, while catching unclaimed absorbers painted above them', () {
-      PlatformViewRenderBox translucentPlatformView(int viewId) {
-        return PlatformViewRenderBox(
-          controller: FakePlatformViewController(viewId),
-          hitTestBehavior: PlatformViewHitTestBehavior.translucent,
-          gestureRecognizers: const <Factory<OneSequenceGestureRecognizer>>{},
-        );
-      }
-
       // 1. Opaque ancestor wrapping a translucent platform view (with an
       // absorbing RenderAbsorbPointer painted *below* it) and an ignored
       // platform view, plus an invisible platform view painted over a visible
@@ -6830,7 +6825,10 @@ void main() {
         behavior: HitTestBehavior.opaque,
         child: _stack(<RenderBox>[
           _at(const Rect.fromLTWH(0, 0, 100, 100), RenderAbsorbPointer(child: _hitTarget())),
-          _at(const Rect.fromLTWH(0, 0, 200, 200), translucentPlatformView(1)),
+          _at(
+            const Rect.fromLTWH(0, 0, 200, 200),
+            _platformView(1, hitTestBehavior: PlatformViewHitTestBehavior.translucent),
+          ),
           _at(const Rect.fromLTWH(20, 20, 80, 80), _platformView(4)),
           _at(const Rect.fromLTWH(220, 0, 200, 200), RenderIgnorePointer(child: _platformView(2))),
         ]),
@@ -6845,7 +6843,10 @@ void main() {
       // 2. An unclaimed absorbing box painted *above* a translucent platform
       // view inside an opaque ancestor still reports an under-claim.
       final RenderStack innerStack = _stack(<RenderBox>[
-        _at(const Rect.fromLTWH(0, 0, 200, 200), translucentPlatformView(3)),
+        _at(
+          const Rect.fromLTWH(0, 0, 200, 200),
+          _platformView(3, hitTestBehavior: PlatformViewHitTestBehavior.translucent),
+        ),
         _at(const Rect.fromLTWH(20, 20, 80, 80), _UnclaimedAbsorbPointer(child: _hitTarget())),
       ]);
       final RenderBox underclaimedRoot = RenderPointerListener(
@@ -6895,9 +6896,7 @@ void main() {
         ]),
       );
       expect(
-        <String>[
-          for (final FlutterErrorDetails e in errors) e.exceptionAsString().split('\n').first,
-        ],
+        errorSummaries(errors),
         unorderedMatches(<Matcher>[
           allOf(contains('under-claim'), contains(describeIdentity(unclaimedPaint))),
         ]),
@@ -6953,9 +6952,7 @@ void main() {
         ]),
       );
       expect(
-        <String>[
-          for (final FlutterErrorDetails e in errors) e.exceptionAsString().split('\n').first,
-        ],
+        errorSummaries(errors),
         unorderedMatches(<Matcher>[
           allOf(contains('under-claim'), contains(describeIdentity(unclaimed))),
           allOf(
@@ -7058,9 +7055,7 @@ void main() {
         ]),
       );
       expect(
-        <String>[
-          for (final FlutterErrorDetails e in errors) e.exceptionAsString().split('\n').first,
-        ],
+        errorSummaries(errors),
         unorderedMatches(<Matcher>[
           allOf(
             contains('under-claim'),
@@ -7242,9 +7237,7 @@ void main() {
         ]),
       );
       expect(
-        <String>[
-          for (final FlutterErrorDetails e in errors) e.exceptionAsString().split('\n').first,
-        ],
+        errorSummaries(errors),
         unorderedMatches(<Matcher>[
           allOf(
             contains('under-claim'),
@@ -7289,9 +7282,7 @@ void main() {
         () => regionsFor(opaqueAncestorRoot),
       );
       expect(
-        <String>[
-          for (final FlutterErrorDetails e in opaqueErrors) e.exceptionAsString().split('\n').first,
-        ],
+        errorSummaries(opaqueErrors),
         unorderedMatches(<Matcher>[
           allOf(contains('over-claim'), contains(describeIdentity(overclaimerOverTranslucent))),
         ]),
@@ -7337,9 +7328,7 @@ void main() {
 
       final List<FlutterErrorDetails> errors = captureFrameErrors(() => regionsFor(root));
       expect(
-        <String>[
-          for (final FlutterErrorDetails e in errors) e.exceptionAsString().split('\n').first,
-        ],
+        errorSummaries(errors),
         unorderedMatches(<Matcher>[
           allOf(contains('over-claim'), contains(describeIdentity(cornerOverclaimer))),
         ]),
@@ -7369,9 +7358,7 @@ void main() {
 
       final List<FlutterErrorDetails> errors = captureFrameErrors(() => regionsFor(root));
       expect(
-        <String>[
-          for (final FlutterErrorDetails e in errors) e.exceptionAsString().split('\n').first,
-        ],
+        errorSummaries(errors),
         unorderedMatches(<Matcher>[
           allOf(contains('over-claim'), contains(describeIdentity(partiallyShadowedOverclaimer))),
           allOf(contains('over-claim'), contains(describeIdentity(aboveLowerExcludedOverclaimer))),
