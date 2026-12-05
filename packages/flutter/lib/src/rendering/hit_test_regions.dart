@@ -992,9 +992,10 @@ bool _isExcludedPlatformView(PlatformViewRenderBox view) {
 ///   and once all attached visible platform views have been visited, the same
 ///   pruning applies to all remaining subtrees.
 ///   Callers that have already counted the visible, interceptable platform
-///   views attached to `root.owner` may pass [totalVisiblePlatformViews] to
-///   avoid recounting them; when omitted, the count is derived from
-///   `root.owner`'s attached views (returning `null` immediately when `0`).
+///   views attached to `root.owner` may pass [totalVisiblePlatformViews] when
+///   [root] is `root.owner!.rootNode` to avoid recounting them (returning
+///   `null` immediately when `0`); when omitted, or when [root] is a non-root
+///   subtree, the count is derived from the attached views rooted under [root].
 /// * Platform views that are not registered with [root]'s [PipelineOwner] when
 ///   attached (such as [PlatformViewHitTestBehavior.transparent] platform
 ///   views), whose [PlatformViewRenderBox.hitTestSelf] returns false, or which

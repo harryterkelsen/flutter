@@ -5750,12 +5750,16 @@ void main() {
 
       countedChild.visitChildrenCount = 0;
       visibilityChecks = 0;
-      expect(computeHitTestRegions(root, totalVisiblePlatformViews: 0), isNull);
+      expect(computeHitTestRegions(binding.renderView, totalVisiblePlatformViews: 0), isNull);
       expect(countedChild.visitChildrenCount, 0);
       expect(visibilityChecks, 0);
 
       expect(
-        computeHitTestRegions(root, enableEarlyStop: false, totalVisiblePlatformViews: 0),
+        computeHitTestRegions(
+          binding.renderView,
+          enableEarlyStop: false,
+          totalVisiblePlatformViews: 0,
+        ),
         isNull,
       );
       expect(countedChild.visitChildrenCount, 1);
