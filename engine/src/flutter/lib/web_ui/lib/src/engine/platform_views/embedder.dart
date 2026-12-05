@@ -59,6 +59,10 @@ class PlatformViewEmbedder {
   /// The most recent composition order.
   final List<int> _activeCompositionOrder = <int>[];
 
+  /// The device pixel ratio used to composite the views in
+  /// [_activeCompositionOrder], or `null` when none are active.
+  double? _activeDevicePixelRatio;
+
   /// The most recent composition.
   Composition _activeComposition = Composition();
 
@@ -309,17 +313,17 @@ class PlatformViewEmbedder {
       }
       i++;
     }
+
   }
 
   /// Creates or updates `<flt-hit-test-proxy>` DOM elements for all
   /// [CompositionHitTestProxy] entities in [composition] whose platform view
-  /// still has a [ViewClipChain].
-  void _updateHitTestProxyElements(Composition composition) {
+  /// still has a [ViewClipChain], scaled by [devicePixelRatio].
+  void _updateHitTestProxyElements(Composition composition, double devicePixelRatio) {
     // Proxies are only inserted while there are hit-test regions.
     if (_hitTestRegionGroups.isEmpty) {
       return;
     }
-    final double devicePixelRatio = rasterizer.view.devicePixelRatio;
     for (final CompositionEntity entity in composition.entities) {
       if (entity is! CompositionHitTestProxy) {
         continue;
@@ -377,7 +381,11 @@ class PlatformViewEmbedder {
     _context.sceneElements.add(PlatformViewSceneElement(viewId));
   }
 
-  void _compositeWithParams(int platformViewId, EmbeddedViewParams params) {
+  void _compositeWithParams(
+    int platformViewId,
+    EmbeddedViewParams params,
+    double devicePixelRatio,
+  ) {
     // If we haven't seen this viewId yet, cache it for clips/transforms.
     final ViewClipChain clipChain = _viewClipChains.putIfAbsent(platformViewId, () {
       return ViewClipChain(view: createPlatformViewSlot(platformViewId));
@@ -407,7 +415,7 @@ class PlatformViewEmbedder {
     }
 
     // Apply mutators to the slot
-    _applyMutators(params, slot, platformViewId);
+    _applyMutators(params, slot, platformViewId, devicePixelRatio);
   }
 
   int _countClips(MutatorsStack mutators) {
@@ -455,7 +463,12 @@ class PlatformViewEmbedder {
     return head;
   }
 
-  void _applyMutators(EmbeddedViewParams params, DomElement embeddedView, int viewId) {
+  void _applyMutators(
+    EmbeddedViewParams params,
+    DomElement embeddedView,
+    int viewId,
+    double devicePixelRatio,
+  ) {
     final MutatorsStack mutators = params.mutators;
     var head = embeddedView;
     var headTransform = params.offset == ui.Offset.zero
@@ -519,8 +532,7 @@ class PlatformViewEmbedder {
     //
     // HTML elements use logical (CSS) pixels, but we have been using physical
     // pixels, so scale down the head element to match the logical resolution.
-    final double scale = rasterizer.view.devicePixelRatio;
-    final double inverseScale = 1 / scale;
+    final double inverseScale = 1 / devicePixelRatio;
     final scaleMatrix = Matrix4.diagonal3Values(inverseScale, inverseScale, 1);
     headTransform = scaleMatrix.multiplied(headTransform);
     head.style.transform = float64ListToCssTransform(headTransform.storage);
@@ -637,6 +649,11 @@ class PlatformViewEmbedder {
     }
 
     // Publish platform-view parameters and DOM order after rasterization.
+    // Snapshot the view's device pixel ratio once at commit time so platform
+    // view slots and hit-test proxies are scaled consistently, and recomposite
+    // active views whenever it changes even if their physical params match.
+    final double devicePixelRatio = rasterizer.view.devicePixelRatio;
+    final devicePixelRatioChanged = _activeDevicePixelRatio != devicePixelRatio;
     Set<int>? invalidViewIds;
     for (final int viewId in _compositionOrder) {
       if (!PlatformViewManager.instance.knowsViewId(viewId)) {
@@ -645,8 +662,10 @@ class PlatformViewEmbedder {
         continue;
       }
       rasterizer.view.dom.injectPlatformView(viewId);
-      if (_viewsToRecomposite.remove(viewId)) {
-        _compositeWithParams(viewId, _currentCompositionParams[viewId]!);
+      final bool needsRecomposite = _viewsToRecomposite.remove(viewId);
+      final EmbeddedViewParams? params = _currentCompositionParams[viewId];
+      if (params != null && (needsRecomposite || devicePixelRatioChanged)) {
+        _compositeWithParams(viewId, params, devicePixelRatio);
       }
       // Disposing a view can detach its root even when the composition order
       // stays the same. Keep the canvas indices and reconcile the DOM.
@@ -660,6 +679,7 @@ class PlatformViewEmbedder {
         composition,
         invalidViewIds,
         indexMap: indexMap,
+        devicePixelRatio: devicePixelRatio,
         reason: 'These views have not been created, or they have been deleted.',
       );
     } else if (indexMap == null && _hitTestRegionGroups.isNotEmpty) {
@@ -674,7 +694,7 @@ class PlatformViewEmbedder {
         }
       }
     }
-    _updateHitTestProxyElements(composition);
+    _updateHitTestProxyElements(composition, devicePixelRatio);
     if (indexMap == null) {
       // The new composition now owns the same canvases in the same DOM order.
       for (final CompositionEntity entity in _activeComposition.entities) {
@@ -683,7 +703,7 @@ class PlatformViewEmbedder {
         }
       }
     } else {
-      _updateDomForNewComposition(composition, indexMap);
+      _updateDomForNewComposition(composition, indexMap, devicePixelRatio);
     }
     _activeComposition = composition;
     if (!listEquals(_compositionOrder, _activeCompositionOrder)) {
@@ -693,6 +713,7 @@ class PlatformViewEmbedder {
         ..clear()
         ..addAll(_compositionOrder);
     }
+    _activeDevicePixelRatio = _activeCompositionOrder.isEmpty ? null : devicePixelRatio;
     _compositionOrder.clear();
     _context = EmbedderFrameContext();
 
@@ -714,6 +735,7 @@ class PlatformViewEmbedder {
     Composition composition,
     Set<int> viewIds, {
     List<int>? indexMap,
+    double? devicePixelRatio,
     required String reason,
   }) {
     bool isPrunedView(CompositionEntity entity) => switch (entity) {
@@ -755,7 +777,7 @@ class PlatformViewEmbedder {
       insertedViewIds: insertedViewIds,
     );
     if (insertedViewIds != null) {
-      _updateHitTestProxyElements(composition);
+      _updateHitTestProxyElements(composition, devicePixelRatio!);
       for (final int viewId in insertedViewIds) {
         final DomElement? root = _viewClipChains[viewId]?.root;
         final DomElement? element = _hitTestProxies[viewId]?.element;
@@ -854,7 +876,11 @@ class PlatformViewEmbedder {
     return result;
   }
 
-  void _updateDomForNewComposition(Composition composition, List<int> indexMap) {
+  void _updateDomForNewComposition(
+    Composition composition,
+    List<int> indexMap,
+    double devicePixelRatio,
+  ) {
     // A canvas needs to be stacked as an overlay (and thus styled with
     // `position: absolute`) whenever it shares the composition with a
     // platform view, since the platform view's DOM element sits between
@@ -969,6 +995,7 @@ class PlatformViewEmbedder {
       _prunePlatformViews(
         composition,
         missingViewIds,
+        devicePixelRatio: devicePixelRatio,
         reason: 'These views were disposed while they were being composited.',
       );
     }
@@ -1058,6 +1085,7 @@ class PlatformViewEmbedder {
     _viewClipChains.clear();
     _viewsToRecomposite.clear();
     _activeCompositionOrder.clear();
+    _activeDevicePixelRatio = null;
     _compositionOrder.clear();
     for (final CompositionCanvas canvas in _activeComposition.canvases) {
       canvas.displayCanvas?.hostElement.remove();
