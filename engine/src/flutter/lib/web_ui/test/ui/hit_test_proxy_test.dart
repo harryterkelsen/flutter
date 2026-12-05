@@ -1484,18 +1484,370 @@ Future<void> testMain() async {
     _expectProxyRects(proxies[0], <ui.Rect>[_dialogRect]);
     _expectProxyRects(proxies[1], <ui.Rect>[_pv2Rect]);
   });
+
+  test('rescales clipped platform view root transform and hit-test proxy together when view DPR changes with identical params', () async {
+    EngineFlutterDisplay.instance.debugOverrideDevicePixelRatio(1);
+    await createPlatformView(_pv1, _platformViewType);
+
+    final _CustomDprEngineFlutterView view = _registerCustomDprView(2.0);
+    const clipRect = ui.Rect.fromLTWH(0, 0, 240, 200);
+    const proxyRect = ui.Rect.fromLTWH(40, 40, 80, 80);
+    final Float64List payload = _payload(<(int, List<ui.Rect>)>[
+      (_pv1, <ui.Rect>[proxyRect]),
+    ], 2.0);
+
+    ui.Scene buildClippedScene() {
+      final ui.Rect physicalPv = _scale(_pv1Rect, 2.0);
+      final sb = ui.SceneBuilder();
+      sb.pushClipRect(_scale(clipRect, 2.0));
+      sb.addPlatformView(
+        _pv1,
+        offset: physicalPv.topLeft,
+        width: physicalPv.width,
+        height: physicalPv.height,
+      );
+      sb.pop();
+      return sb.build();
+    }
+
+    await _renderViewWithHitTestRegions(view, buildClippedScene(), payload);
+
+    final DomElement slot = _platformViewSlot(_pv1, view);
+    final DomElement clipRoot = slot.parent!;
+    expect(clipRoot.tagName.toLowerCase(), 'flt-clip');
+    final DomElement proxy = _proxies(view).single;
+    _expectProxyScale(clipRoot, 2.0);
+    _expectProxyRect(slot, _pv1Rect, view: view);
+    _expectProxyScale(proxy, 2.0);
+    _expectProxyRect(proxy.children.single, proxyRect, view: view);
+    expect(_elementAt(const ui.Offset(60, 60), view: view), proxy.children.single);
+    expect(_platformViewIdOf(_elementAt(const ui.Offset(160, 120), view: view)), _pv1);
+    expect(_platformViewIdOf(_elementAt(const ui.Offset(300, 250), view: view)), isNull);
+
+    // Re-render the exact same physical clipped scene and payload at DPR 4.0.
+    // (160, 120) remains inside the halved slot (200x150) but falls outside
+    // the halved clip (120x100), confirming the clip root itself rescaled.
+    view.devicePixelRatio = 4.0;
+    await _renderViewWithHitTestRegions(view, buildClippedScene(), payload);
+
+    expect(_platformViewSlot(_pv1, view).parent, clipRoot);
+    expect(_proxies(view).single, proxy);
+    _expectProxyScale(clipRoot, 4.0);
+    _expectProxyRect(slot, _scale(_pv1Rect, 0.5), view: view);
+    _expectProxyScale(proxy, 4.0);
+    _expectProxyRect(proxy.children.single, _scale(proxyRect, 0.5), view: view);
+    expect(_elementAt(const ui.Offset(30, 30), view: view), proxy.children.single);
+    expect(_platformViewIdOf(_elementAt(const ui.Offset(90, 80), view: view)), _pv1);
+    expect(_platformViewIdOf(_elementAt(const ui.Offset(160, 120), view: view)), isNull);
+  });
+
+  test(
+    'recomposites platform view slot and proxy after a rasterization failure on a DPR change',
+    () async {
+      EngineFlutterDisplay.instance.debugOverrideDevicePixelRatio(1);
+      await createPlatformView(_pv2, _platformViewType);
+
+      final _CustomDprEngineFlutterView view = _registerCustomDprView(2.0);
+      final _HoldingViewRasterizer holdingRasterizer = _installHoldingRasterizer(view);
+      const proxyRect = ui.Rect.fromLTWH(160, 110, 40, 40);
+      final Float64List payload = _payload(<(int, List<ui.Rect>)>[
+        (_pv2, <ui.Rect>[proxyRect]),
+      ], 2.0);
+
+      await _renderViewWithHitTestRegions(
+        view,
+        _buildUnwrappedPlatformViewsScene(<(int, ui.Rect)>[(_pv2, _pv2Rect)], 2.0),
+        payload,
+      );
+      final DomElement proxy = _proxies(view).single;
+      _expectProxyRect(_platformViewSlot(_pv2, view), _pv2Rect, view: view);
+      _expectProxyScale(proxy, 2.0);
+      _expectProxyRect(proxy.children.single, proxyRect, view: view);
+
+      view.devicePixelRatio = 4.0;
+      holdingRasterizer.failNextFrame = true;
+      await expectLater(
+        _renderViewWithHitTestRegions(
+          view,
+          _buildUnwrappedPlatformViewsScene(<(int, ui.Rect)>[(_pv2, _pv2Rect)], 2.0),
+          payload,
+        ),
+        throwsStateError,
+      );
+      _expectProxyRect(_platformViewSlot(_pv2, view), _pv2Rect, view: view);
+      _expectProxyScale(proxy, 2.0);
+      _expectProxyRect(proxy.children.single, proxyRect, view: view);
+
+      // A subsequent successful frame at the same new DPR must still
+      // recomposite both the slot and the proxy.
+      await _renderViewWithHitTestRegions(
+        view,
+        _buildUnwrappedPlatformViewsScene(<(int, ui.Rect)>[(_pv2, _pv2Rect)], 2.0),
+        payload,
+      );
+      expect(_proxies(view).single, proxy);
+      _expectProxyRect(_platformViewSlot(_pv2, view), _scale(_pv2Rect, 0.5), view: view);
+      _expectProxyScale(proxy, 4.0);
+      _expectProxyRect(proxy.children.single, _scale(proxyRect, 0.5), view: view);
+    },
+  );
+
+  test(
+    'handles mid-frame disposeView during a DPR change and re-merges proxy rects at the new DPR',
+    () async {
+      EngineFlutterDisplay.instance.debugOverrideDevicePixelRatio(1);
+      await createPlatformView(_pv1, _platformViewType);
+      await createPlatformView(_pv2, _platformViewType);
+
+      final _CustomDprEngineFlutterView view = _registerCustomDprView(2.0);
+      final _HoldingViewRasterizer holdingRasterizer = _installHoldingRasterizer(view);
+      final Float64List payload = _payload(<(int, List<ui.Rect>)>[
+        (_pv1, <ui.Rect>[]),
+        (_pv2, <ui.Rect>[_cornerRect]),
+      ], 2.0);
+      final views = <(int, ui.Rect)>[(_pv1, _pv1Rect), (_pv2, _pv2Rect)];
+
+      await _renderViewWithHitTestRegions(
+        view,
+        _buildUnwrappedPlatformViewsScene(views, 2.0),
+        payload,
+      );
+      expect(_sceneChildren(view), <String>['pv-$_pv1', 'pv-$_pv2', 'proxy']);
+      _expectProxyRect(_platformViewSlot(_pv1, view), _pv1Rect, view: view);
+      _expectProxyScale(_proxies(view).single, 2.0);
+
+      final rasterizeStarted = Completer<void>();
+      final rasterizeHold = Completer<void>();
+      holdingRasterizer
+        ..rasterizeStarted = rasterizeStarted
+        ..rasterizeCompleter = rasterizeHold;
+
+      final Future<void> rendered = _renderViewWithHitTestRegions(
+        view,
+        _buildUnwrappedPlatformViewsScene(views, 2.0),
+        payload,
+      );
+      await rasterizeStarted.future;
+
+      view.devicePixelRatio = 4.0;
+      holdingRasterizer.viewEmbedder.disposeView(_pv2);
+      rasterizeHold.complete();
+      await rendered;
+
+      expect(_sceneChildren(view), <String>['pv-$_pv1', 'proxy']);
+      final DomElement mergedProxy = _proxies(view).single;
+      _expectProxyRect(_platformViewSlot(_pv1, view), _scale(_pv1Rect, 0.5), view: view);
+      _expectProxyScale(mergedProxy, 4.0);
+      _expectProxyRect(mergedProxy.children.single, _scale(_cornerRect, 0.5), view: view);
+      expect(_elementAt(_cornerPoint * 0.5, view: view), mergedProxy.children.single);
+      expect(
+        holdingRasterizer.viewEmbedder.debugActiveComposition.entities.where(
+          (CompositionEntity e) =>
+              (e is CompositionPlatformView && e.viewId == _pv2) ||
+              (e is CompositionHitTestProxy && e.viewId == _pv2),
+        ),
+        isEmpty,
+      );
+    },
+  );
+
+  test(
+    'commits slot and proxy at the post-rasterize DPR snapshot when DPR changes during rasterize',
+    () async {
+      EngineFlutterDisplay.instance.debugOverrideDevicePixelRatio(1);
+      await createPlatformView(_pv2, _platformViewType);
+
+      final _CustomDprEngineFlutterView view = _registerCustomDprView(2.0);
+      final _HoldingViewRasterizer holdingRasterizer = _installHoldingRasterizer(view);
+      const proxyRect = ui.Rect.fromLTWH(160, 110, 40, 40);
+      final Float64List payload = _payload(<(int, List<ui.Rect>)>[
+        (_pv2, <ui.Rect>[proxyRect]),
+      ], 2.0);
+
+      await _renderViewWithHitTestRegions(
+        view,
+        _buildUnwrappedPlatformViewsScene(<(int, ui.Rect)>[(_pv2, _pv2Rect)], 2.0),
+        payload,
+      );
+      final DomElement proxy = _proxies(view).single;
+      _expectProxyRect(_platformViewSlot(_pv2, view), _pv2Rect, view: view);
+      _expectProxyScale(proxy, 2.0);
+
+      final rasterizeStarted = Completer<void>();
+      final rasterizeHold = Completer<void>();
+      holdingRasterizer
+        ..rasterizeStarted = rasterizeStarted
+        ..rasterizeCompleter = rasterizeHold;
+
+      final Future<void> rendered = _renderViewWithHitTestRegions(
+        view,
+        _buildUnwrappedPlatformViewsScene(<(int, ui.Rect)>[(_pv2, _pv2Rect)], 2.0),
+        payload,
+      );
+      await rasterizeStarted.future;
+
+      // Active DOM remains at the prior DPR while rasterization is pending.
+      _expectProxyRect(_platformViewSlot(_pv2, view), _pv2Rect, view: view);
+      _expectProxyScale(proxy, 2.0);
+
+      view.devicePixelRatio = 4.0;
+      holdingRasterizer
+        ..rasterizeStarted = null
+        ..rasterizeCompleter = null;
+      rasterizeHold.complete();
+      await rendered;
+
+      expect(_proxies(view).single, proxy);
+      _expectProxyRect(_platformViewSlot(_pv2, view), _scale(_pv2Rect, 0.5), view: view);
+      _expectProxyScale(proxy, 4.0);
+      _expectProxyRect(proxy.children.single, _scale(proxyRect, 0.5), view: view);
+
+      // Returning to DPR 2.0 recomposites because the commit recorded 4.0.
+      view.devicePixelRatio = 2.0;
+      await _renderViewWithHitTestRegions(
+        view,
+        _buildUnwrappedPlatformViewsScene(<(int, ui.Rect)>[(_pv2, _pv2Rect)], 2.0),
+        payload,
+      );
+      _expectProxyRect(_platformViewSlot(_pv2, view), _pv2Rect, view: view);
+      _expectProxyScale(proxy, 2.0);
+      _expectProxyRect(proxy.children.single, proxyRect, view: view);
+    },
+  );
+
+  test('preserves a moved platform view and proxy when the source FlutterView is disposed without an empty frame', () async {
+    EngineFlutterDisplay.instance.debugOverrideDevicePixelRatio(1);
+    const pv101 = 101;
+    const pv102 = 102;
+    await createPlatformView(pv101, _platformViewType);
+    await createPlatformView(pv102, _platformViewType);
+
+    final _CustomDprEngineFlutterView view2 = _registerCustomDprView(2.0);
+    final DomElement host2 = view2.embeddingStrategy.hostElement;
+    const view2ProxyRect = ui.Rect.fromLTWH(150, 100, 40, 40);
+
+    await _renderViewWithHitTestRegions(
+      implicitView,
+      _buildUnwrappedPlatformViewsScene(<(int, ui.Rect)>[(pv101, _pv1Rect)], 1.0),
+      _payload(<(int, List<ui.Rect>)>[
+        (pv101, <ui.Rect>[_barrierRect]),
+      ], 1.0),
+    );
+    await _renderViewWithHitTestRegions(
+      view2,
+      _buildUnwrappedPlatformViewsScene(<(int, ui.Rect)>[(pv102, _pv2Rect)], 2.0),
+      _payload(<(int, List<ui.Rect>)>[
+        (pv102, <ui.Rect>[view2ProxyRect]),
+      ], 2.0),
+    );
+    final DomElement view2Proxy = _proxies(view2).single;
+
+    // Move pv102 into implicitView and immediately dispose view2 without
+    // rendering an empty frame on view2 first.
+    await _renderViewWithHitTestRegions(
+      implicitView,
+      _buildUnwrappedPlatformViewsScene(<(int, ui.Rect)>[
+        (pv101, _pv1Rect),
+        (pv102, _pv2Rect),
+      ], 1.0),
+      _payload(<(int, List<ui.Rect>)>[
+        (pv101, <ui.Rect>[_barrierRect]),
+        (pv102, <ui.Rect>[view2ProxyRect]),
+      ], 1.0),
+    );
+    EnginePlatformDispatcher.instance.viewManager.disposeAndUnregisterView(view2.viewId);
+
+    expect(renderer.rasterizers[view2.viewId], isNull);
+    expect(view2Proxy.isConnected, isFalse);
+    // Remove the now-empty overlay host container before viewport hit tests.
+    host2.remove();
+
+    final DomElement slottedPv102 = PlatformViewManager.instance.getSlottedContent(pv102)!;
+    expect(slottedPv102.isConnected, isTrue);
+    expect(slottedPv102.parent, implicitView.dom.platformViewsHost);
+    expect(_sceneChildren(implicitView), <String>['pv-$pv101', 'proxy', 'pv-$pv102', 'proxy']);
+    final List<DomElement> proxies = _proxies(implicitView);
+    expect(proxies, hasLength(2));
+    _expectProxyRect(_platformViewSlot(pv102, implicitView), _pv2Rect, view: implicitView);
+    _expectProxyScale(proxies[1], 1.0);
+    _expectProxyRect(proxies[1].children.single, view2ProxyRect, view: implicitView);
+    expect(_elementAt(const ui.Offset(170, 120), view: implicitView), proxies[1].children.single);
+    expect(_platformViewIdOf(_elementAt(const ui.Offset(220, 170), view: implicitView)), pv102);
+  });
 }
 
-_HoldingViewRasterizer _installHoldingRasterizer() {
-  final ViewRasterizer originalRasterizer = renderer.rasterizers[implicitView.viewId]!;
+_CustomDprEngineFlutterView _registerCustomDprView(double devicePixelRatio) {
+  final DomElement host = createDomElement('div');
+  host.style
+    ..position = 'absolute'
+    ..left = '0px'
+    ..top = '0px'
+    ..width = '800px'
+    ..height = '600px';
+  domDocument.body!.append(host);
+  final view = _CustomDprEngineFlutterView(
+    EngineFlutterView(EnginePlatformDispatcher.instance, host),
+    devicePixelRatio: devicePixelRatio,
+  );
+  EnginePlatformDispatcher.instance.viewManager.registerView(view);
+  addTearDown(() {
+    if (EnginePlatformDispatcher.instance.viewManager[view.viewId] != null) {
+      EnginePlatformDispatcher.instance.viewManager.disposeAndUnregisterView(view.viewId);
+    } else if (!view.isDisposed) {
+      view.dispose();
+    }
+    host.remove();
+  });
+  return view;
+}
+
+/// Builds a scene containing only [views] scaled by [scaleDpr], omitting
+/// `pushOffset` so identical physical coordinates yield equal
+/// [EmbeddedViewParams] across frames.
+ui.Scene _buildUnwrappedPlatformViewsScene(List<(int, ui.Rect)> views, double scaleDpr) {
+  final sb = ui.SceneBuilder();
+  for (final (int viewId, ui.Rect logicalRect) in views) {
+    final ui.Rect physical = _scale(logicalRect, scaleDpr);
+    sb.addPlatformView(
+      viewId,
+      offset: physical.topLeft,
+      width: physical.width,
+      height: physical.height,
+    );
+  }
+  return sb.build();
+}
+
+Future<void> _renderViewWithHitTestRegions(
+  EngineFlutterView view,
+  ui.Scene scene,
+  Float64List? regions,
+) async {
+  addTearDown(scene.dispose);
+  ui_web.setSceneHitTestRegions(scene, regions);
+  await renderer.renderScene(
+    scene,
+    view,
+    size: ui.Size(800 * view.devicePixelRatio, 600 * view.devicePixelRatio),
+  );
+}
+
+_HoldingViewRasterizer _installHoldingRasterizer([EngineFlutterView? view]) {
+  final EngineFlutterView targetView = view ?? implicitView;
+  final ViewRasterizer originalRasterizer = renderer.rasterizers[targetView.viewId]!;
   final displayFactory = DisplayCanvasFactory<DisplayCanvas>(
     createCanvas: () => _FakeDisplayCanvas(),
   );
-  final holdingRasterizer = _HoldingViewRasterizer(implicitView, displayFactory);
-  renderer.rasterizers[implicitView.viewId] = holdingRasterizer;
+  final holdingRasterizer = _HoldingViewRasterizer(targetView, displayFactory);
+  renderer.rasterizers[targetView.viewId] = holdingRasterizer;
   addTearDown(() {
-    renderer.rasterizers[implicitView.viewId] = originalRasterizer;
-    implicitView.dom.setScene(originalRasterizer.sceneElement);
+    if (!targetView.isDisposed &&
+        EnginePlatformDispatcher.instance.viewManager[targetView.viewId] != null) {
+      renderer.rasterizers[targetView.viewId] = originalRasterizer;
+      targetView.dom.setScene(originalRasterizer.sceneElement);
+    } else {
+      originalRasterizer.dispose();
+    }
     holdingRasterizer.dispose();
   });
   return holdingRasterizer;
