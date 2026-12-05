@@ -243,6 +243,22 @@ class _CountingHitTestPainter extends CustomPainter {
   bool shouldRepaint(_CountingHitTestPainter oldDelegate) => false;
 }
 
+/// A painter whose [hitTest] returns a constant nullable [result].
+class _NullableHitTestPainter extends CustomPainter {
+  const _NullableHitTestPainter(this.result);
+
+  final bool? result;
+
+  @override
+  void paint(Canvas canvas, Size size) {}
+
+  @override
+  bool? hitTest(Offset position) => result;
+
+  @override
+  bool shouldRepaint(_NullableHitTestPainter oldDelegate) => result != oldDelegate.result;
+}
+
 /// A hit-target box that counts how many times its registered hit-test region
 /// visitor is called.
 class _CountingHitTestBox extends RenderBox {
@@ -6947,6 +6963,302 @@ void main() {
             anyOf(
               contains(describeIdentity(unclaimedAbsorber)),
               contains(describeIdentity(unclaimedAbsorberRegion)),
+            ),
+          ),
+        ]),
+      );
+    });
+
+    test('verifies non-opaque RenderMouseRegion siblings and foreground-painter ancestors over ignored platform views', () {
+      const absorbedRect = Rect.fromLTWH(10, 10, 50, 50);
+      const paddedOuterRect = Rect.fromLTWH(130, 10, 70, 70);
+      const paddedInnerRect = Rect.fromLTWH(145, 25, 40, 40);
+      const transformedOuterRect = Rect.fromLTWH(210, 10, 70, 70);
+      const transformedInnerRect = Rect.fromLTWH(225, 20, 35, 35);
+      const ancestorFgRect = Rect.fromLTWH(0, 180, 100, 100);
+      const unclaimedAncestorFgRect = Rect.fromLTWH(120, 180, 100, 100);
+
+      final unclaimedAbsorber = _UnclaimedAbsorbPointer(child: _hitTarget());
+      final unclaimedAbsorberRegion = RenderMouseRegion(opaque: false, child: unclaimedAbsorber);
+      final unclaimedForegroundPaint = RenderCustomPaint(
+        foregroundPainter: _CountingHitTestPainter(),
+        child: RenderIgnorePointer(child: _platformView(3)),
+      );
+      registerPostOrderHitTestRegionVisitor(
+        unclaimedForegroundPaint,
+        (HitTestRegionVisitor visitor) {},
+      );
+
+      final RenderStack root = _stack(<RenderBox>[
+        _at(const Rect.fromLTWH(0, 0, 300, 160), RenderIgnorePointer(child: _platformView(1))),
+        _at(
+          absorbedRect,
+          RenderMouseRegion(opaque: false, child: RenderAbsorbPointer(child: _hitTarget())),
+        ),
+        // Empty non-opaque RenderMouseRegion adds itself to hit-test path
+        // while rootBox.hitTest returns false.
+        _at(const Rect.fromLTWH(70, 10, 50, 50), RenderMouseRegion(opaque: false)),
+        // Padded absorber: padding outside inner box misses while inner box claims.
+        _at(
+          paddedOuterRect,
+          RenderMouseRegion(
+            opaque: false,
+            child: RenderPadding(
+              padding: const EdgeInsets.all(15),
+              child: RenderAbsorbPointer(child: _hitTarget()),
+            ),
+          ),
+        ),
+        // Transformed absorber positioned strictly inside the mouse region bounds.
+        _at(
+          transformedOuterRect,
+          RenderMouseRegion(
+            opaque: false,
+            child: RenderPositionedBox(
+              alignment: Alignment.topLeft,
+              child: RenderTransform(
+                transform: Matrix4.translationValues(15, 10, 0),
+                child: RenderConstrainedBox(
+                  additionalConstraints: const BoxConstraints.tightFor(width: 35, height: 35),
+                  child: RenderAbsorbPointer(child: _hitTarget()),
+                ),
+              ),
+            ),
+          ),
+        ),
+        _at(const Rect.fromLTWH(10, 90, 50, 50), unclaimedAbsorberRegion),
+        // Non-opaque RenderMouseRegion wrapping an ancestor RenderCustomPaint
+        // with a hitting foregroundPainter over an ignored platform view.
+        _at(
+          ancestorFgRect,
+          RenderMouseRegion(
+            opaque: false,
+            child: RenderCustomPaint(
+              foregroundPainter: _CountingHitTestPainter(),
+              child: RenderIgnorePointer(child: _platformView(2)),
+            ),
+          ),
+        ),
+        _at(
+          unclaimedAncestorFgRect,
+          RenderMouseRegion(opaque: false, child: unclaimedForegroundPaint),
+        ),
+      ]);
+
+      Float64List? regions;
+      final List<FlutterErrorDetails> errors = captureFrameErrors(() {
+        regions = regionsFor(root);
+      });
+      expect(
+        regions,
+        _payload(<(int, List<Rect>)>[
+          (1, <Rect>[absorbedRect, paddedInnerRect, transformedInnerRect]),
+          (2, <Rect>[ancestorFgRect]),
+          (3, <Rect>[]),
+        ]),
+      );
+      expect(
+        <String>[
+          for (final FlutterErrorDetails e in errors) e.exceptionAsString().split('\n').first,
+        ],
+        unorderedMatches(<Matcher>[
+          allOf(
+            contains('under-claim'),
+            anyOf(
+              contains(describeIdentity(unclaimedAbsorber)),
+              contains(describeIdentity(unclaimedAbsorberRegion)),
+            ),
+          ),
+          allOf(contains('under-claim'), contains(describeIdentity(unclaimedForegroundPaint))),
+        ]),
+      );
+    });
+
+    test('verifies ancestor RenderCustomPaint null hitTest, combined background and non-hitting foreground painters, and foregroundPainter toggles', () {
+      const toggledRect = Rect.fromLTWH(0, 120, 100, 100);
+      final toggledPaint = RenderCustomPaint(
+        painter: const _NullableHitTestPainter(true),
+        child: RenderIgnorePointer(child: _platformView(5)),
+      );
+      final RenderStack root = _stack(<RenderBox>[
+        // foregroundPainter returning null must behave as false.
+        _at(
+          const Rect.fromLTWH(0, 0, 80, 80),
+          RenderCustomPaint(
+            foregroundPainter: const _NullableHitTestPainter(null),
+            child: RenderIgnorePointer(child: _platformView(1)),
+          ),
+        ),
+        // background painter returning null behaves as true behind the platform view.
+        _at(
+          const Rect.fromLTWH(90, 0, 80, 80),
+          RenderCustomPaint(
+            painter: const _NullableHitTestPainter(null),
+            child: RenderIgnorePointer(child: _platformView(2)),
+          ),
+        ),
+        // Hitting background painter + explicitly false foregroundPainter.
+        _at(
+          const Rect.fromLTWH(180, 0, 80, 80),
+          RenderCustomPaint(
+            painter: const _NullableHitTestPainter(true),
+            foregroundPainter: const _NullableHitTestPainter(false),
+            child: RenderIgnorePointer(child: _platformView(3)),
+          ),
+        ),
+        // Hitting background painter + null-returning foregroundPainter.
+        _at(
+          const Rect.fromLTWH(270, 0, 80, 80),
+          RenderCustomPaint(
+            painter: const _NullableHitTestPainter(true),
+            foregroundPainter: const _NullableHitTestPainter(null),
+            child: RenderIgnorePointer(child: _platformView(4)),
+          ),
+        ),
+        _at(toggledRect, toggledPaint),
+      ]);
+
+      final steps = <(CustomPainter? painter, bool claims)>[
+        (null, false),
+        (const _NullableHitTestPainter(true), true),
+        (const _NullableHitTestPainter(false), false),
+        (const _NullableHitTestPainter(null), false),
+        (const _NullableHitTestPainter(true), true),
+        (null, false),
+      ];
+
+      for (var i = 0; i < steps.length; i++) {
+        final (CustomPainter? painter, bool claims) = steps[i];
+        toggledPaint.foregroundPainter = painter;
+        Float64List? regions;
+        final List<FlutterErrorDetails> errors = captureFrameErrors(() {
+          regions = i == 0 ? regionsFor(root) : regionsAfterFrame();
+        });
+        expect(errors, isEmpty, reason: 'step $i');
+        expect(
+          regions,
+          _payload(<(int, List<Rect>)>[
+            (1, <Rect>[]),
+            (2, <Rect>[]),
+            (3, <Rect>[]),
+            (4, <Rect>[]),
+            (5, <Rect>[if (claims) toggledRect]),
+          ]),
+          reason: 'step $i',
+        );
+      }
+    });
+
+    test('verifies absorbing RenderAbsorbPointer under an ancestor non-opaque RenderMouseRegion', () {
+      const directRect = Rect.fromLTWH(0, 0, 80, 80);
+      const ignoredPvRect = Rect.fromLTWH(90, 0, 80, 80);
+      const stackedPvRect = Rect.fromLTWH(180, 0, 100, 100);
+      const stackedAbsorberLocal = Rect.fromLTWH(15, 15, 60, 60);
+      final Rect stackedAbsorberGlobal = stackedAbsorberLocal.shift(stackedPvRect.topLeft);
+      const behindSiblingRect = Rect.fromLTWH(0, 110, 80, 80);
+      const unclaimedDirectRect = Rect.fromLTWH(90, 110, 80, 80);
+      const unclaimedStackedRect = Rect.fromLTWH(180, 110, 100, 100);
+
+      final unclaimedDirectAbsorber = _UnclaimedAbsorbPointer(child: _platformView(5));
+      final unclaimedDirectRegion = RenderMouseRegion(
+        opaque: false,
+        child: unclaimedDirectAbsorber,
+      );
+      final unclaimedStackedAbsorber = _UnclaimedAbsorbPointer(child: _hitTarget());
+      final RenderStack unclaimedInnerStack = _stack(<RenderBox>[
+        _at(const Rect.fromLTWH(0, 0, 100, 100), _platformView(6)),
+        _at(stackedAbsorberLocal, unclaimedStackedAbsorber),
+      ]);
+      final unclaimedStackedRegion = RenderMouseRegion(opaque: false, child: unclaimedInnerStack);
+
+      final RenderStack root = _stack(<RenderBox>[
+        // Direct ancestor RenderMouseRegion(opaque: false) -> RenderAbsorbPointer -> PV.
+        _at(
+          directRect,
+          RenderMouseRegion(opaque: false, child: RenderAbsorbPointer(child: _platformView(1))),
+        ),
+        // Same with ignored PV underneath the absorber.
+        _at(
+          ignoredPvRect,
+          RenderMouseRegion(
+            opaque: false,
+            child: RenderAbsorbPointer(child: RenderIgnorePointer(child: _platformView(2))),
+          ),
+        ),
+        // Ancestor RenderMouseRegion(opaque: false) wrapping a Stack with PV and absorber sibling.
+        _at(
+          stackedPvRect,
+          RenderMouseRegion(
+            opaque: false,
+            child: _stack(<RenderBox>[
+              _at(const Rect.fromLTWH(0, 0, 100, 100), _platformView(3)),
+              _at(stackedAbsorberLocal, RenderAbsorbPointer(child: _hitTarget())),
+            ]),
+          ),
+        ),
+        // Opaque sibling painted behind the ancestor non-opaque RenderMouseRegion.
+        _at(behindSiblingRect, _hitTarget()),
+        _at(
+          behindSiblingRect,
+          RenderMouseRegion(opaque: false, child: RenderAbsorbPointer(child: _platformView(4))),
+        ),
+        // Unclaimed variants must report under-claims.
+        _at(unclaimedDirectRect, unclaimedDirectRegion),
+        _at(unclaimedStackedRect, unclaimedStackedRegion),
+        // Absorber painted *below* an ignored PV (and non-absorbing ancestor)
+        // inside a non-opaque RenderMouseRegion must NOT claim or report errors.
+        _at(
+          const Rect.fromLTWH(0, 220, 80, 80),
+          RenderMouseRegion(
+            opaque: false,
+            child: RenderAbsorbPointer(
+              absorbing: false,
+              child: _stack(<RenderBox>[
+                _at(const Rect.fromLTWH(0, 0, 80, 80), RenderAbsorbPointer(child: _hitTarget())),
+                _at(
+                  const Rect.fromLTWH(0, 0, 80, 80),
+                  RenderIgnorePointer(child: _platformView(7)),
+                ),
+              ]),
+            ),
+          ),
+        ),
+      ]);
+
+      Float64List? regions;
+      final List<FlutterErrorDetails> errors = captureFrameErrors(() {
+        regions = regionsFor(root);
+      });
+      expect(
+        regions,
+        _payload(<(int, List<Rect>)>[
+          (1, <Rect>[directRect]),
+          (2, <Rect>[ignoredPvRect]),
+          (3, <Rect>[stackedAbsorberGlobal]),
+          (4, <Rect>[behindSiblingRect]),
+          (5, <Rect>[]),
+          (6, <Rect>[]),
+          (7, <Rect>[]),
+        ]),
+      );
+      expect(
+        <String>[
+          for (final FlutterErrorDetails e in errors) e.exceptionAsString().split('\n').first,
+        ],
+        unorderedMatches(<Matcher>[
+          allOf(
+            contains('under-claim'),
+            anyOf(
+              contains(describeIdentity(unclaimedDirectAbsorber)),
+              contains(describeIdentity(unclaimedDirectRegion)),
+            ),
+          ),
+          allOf(
+            contains('under-claim'),
+            anyOf(
+              contains(describeIdentity(unclaimedStackedAbsorber)),
+              contains(describeIdentity(unclaimedInnerStack)),
+              contains(describeIdentity(unclaimedStackedRegion)),
             ),
           ),
         ]),
