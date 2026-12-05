@@ -61,6 +61,10 @@ List<HitTestProxyGroup> decodeHitTestRegions(Float64List regions) {
 /// bubble up to the Flutter view, which forwards them to the framework.
 DomElement createHitTestProxyElement() {
   final DomElement element = createDomElement('flt-hit-test-proxy');
+  // Without an explicit left/top, WebKit places an absolutely positioned
+  // element at its static position, after the preceding siblings. The origin
+  // is explicit so children keep scaling from the top-left corner even if the
+  // element is ever given a size.
   element.style
     ..position = 'absolute'
     ..left = '0'
