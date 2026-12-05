@@ -259,6 +259,26 @@ class _NonHitTestablePlatformViewRenderBox extends PlatformViewRenderBox {
   bool hitTestSelf(Offset position) => false;
 }
 
+/// A [RenderAbsorbPointer] subclass whose [hitTestSelf] returns true, so tests
+/// can verify pre-order self claims are skipped while [absorbing] is true and
+/// kept while [absorbing] is false.
+class _SelfHitTestAbsorbPointer extends RenderAbsorbPointer {
+  _SelfHitTestAbsorbPointer({super.absorbing, super.child});
+
+  @override
+  bool hitTestSelf(Offset position) => true;
+}
+
+/// A [RenderIgnorePointer] subclass whose [hitTestSelf] returns true, so tests
+/// can verify pre-order self claims are skipped while [ignoring] is true and
+/// kept while [ignoring] is false.
+class _SelfHitTestIgnorePointer extends RenderIgnorePointer {
+  _SelfHitTestIgnorePointer({super.ignoring, super.child});
+
+  @override
+  bool hitTestSelf(Offset position) => true;
+}
+
 /// A proxy box that registers [childrenHitTestable] via
 /// [registerHitTestRegionChildrenFilter], so pointer events reach its child
 /// only while that is true.
@@ -2436,6 +2456,36 @@ void main() {
               claimsAfter: false,
             ),
             (
+              description: 'absorbing AbsorbPointer subclass whose hitTestSelf returns true',
+              wrapper: (RenderBox child) => _SelfHitTestAbsorbPointer(child: child),
+              claimsBefore: false,
+              childClaims: false,
+              claimsAfter: true,
+            ),
+            (
+              description: 'non-absorbing AbsorbPointer subclass whose hitTestSelf returns true',
+              wrapper: (RenderBox child) =>
+                  _SelfHitTestAbsorbPointer(absorbing: false, child: child),
+              claimsBefore: true,
+              childClaims: true,
+              claimsAfter: false,
+            ),
+            (
+              description: 'ignoring IgnorePointer subclass whose hitTestSelf returns true',
+              wrapper: (RenderBox child) => _SelfHitTestIgnorePointer(child: child),
+              claimsBefore: false,
+              childClaims: false,
+              claimsAfter: false,
+            ),
+            (
+              description: 'non-ignoring IgnorePointer subclass whose hitTestSelf returns true',
+              wrapper: (RenderBox child) =>
+                  _SelfHitTestIgnorePointer(ignoring: false, child: child),
+              claimsBefore: true,
+              childClaims: true,
+              claimsAfter: false,
+            ),
+            (
               description: 'CustomPaint painter',
               wrapper: (RenderBox child) =>
                   RenderCustomPaint(painter: const _PointHitTestPainter(center), child: child),
@@ -2882,6 +2932,51 @@ void main() {
           (1, <Rect>[claimOverPv1AndPv2]),
         ]),
       );
+    });
+
+    test('computeHitTestRegions treats PlatformViewRenderBox as a leaf without invoking hooks', () {
+      final calledHooks = <String>[];
+      final PlatformViewRenderBox opaquePv = _platformView(1);
+      final PlatformViewRenderBox transparentPv = _platformView(
+        2,
+        hitTestBehavior: PlatformViewHitTestBehavior.transparent,
+      );
+      for (final (String label, PlatformViewRenderBox pv) in <(String, PlatformViewRenderBox)>[
+        ('opaque', opaquePv),
+        ('transparent', transparentPv),
+      ]) {
+        registerHitTestRegionChildrenFilter(pv, () {
+          calledHooks.add('$label:childrenFilter');
+          return false;
+        });
+        registerHitTestRegionOutsideBoundsFilter(pv, () {
+          calledHooks.add('$label:outsideBounds');
+          return true;
+        });
+        registerHitTestRegionPaintOrderVisitor(pv, (_) {
+          calledHooks.add('$label:paintOrder');
+        });
+        registerHitTestRegionVisitor(pv, (_) {
+          calledHooks.add('$label:preOrder');
+        });
+        registerPostOrderHitTestRegionVisitor(pv, (_) {
+          calledHooks.add('$label:postOrder');
+        });
+      }
+      const claim = Rect.fromLTWH(10, 10, 50, 50);
+      expect(
+        regionsFor(
+          _stack(<RenderBox>[
+            _at(const Rect.fromLTWH(0, 0, 200, 200), opaquePv),
+            _at(const Rect.fromLTWH(20, 20, 100, 100), transparentPv),
+            _at(claim, _hitTarget()),
+          ]),
+        ),
+        _payload(<(int, List<Rect>)>[
+          (1, <Rect>[claim]),
+        ]),
+      );
+      expect(calledHooks, isEmpty);
     });
 
     test(
