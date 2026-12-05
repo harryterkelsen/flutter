@@ -1809,6 +1809,13 @@ void _debugVerifyHitTestRegions({
     return parent == null ? null : visitOrder[branch];
   }
 
+  bool hitsForegroundPainter(RenderBox box, Offset localPosition) {
+    return box is RenderCustomPaint &&
+        box.foregroundPainter != null &&
+        box.size.contains(localPosition) &&
+        (box.foregroundPainter!.hitTest(localPosition) ?? false);
+  }
+
   bool didOpaqueTargetAbovePlatformViewAccept(
     int platformViewIndex,
     Offset sample,
@@ -1859,6 +1866,11 @@ void _debugVerifyHitTestRegions({
     }
 
     if (lcaLocalPosition != null) {
+      // A RenderCustomPaint ancestor's foregroundPainter hit-tests before its
+      // children (above the platform view), unlike its background painter.
+      if (hitsForegroundPainter(lca, lcaLocalPosition)) {
+        return true;
+      }
       RenderAbsorbPointer? topmostAbsorber;
       RenderObject? branch;
       RenderObject? child = platformViewInfo.box;
@@ -1955,14 +1967,36 @@ void _debugVerifyHitTestRegions({
         }
         continue;
       }
-      if (target is! RenderBox || entry is! BoxHitTestEntry || ancestors.contains(target)) {
+      if (target is! RenderBox || entry is! BoxHitTestEntry) {
+        continue;
+      }
+      if (ancestors.contains(target)) {
+        if (hitsForegroundPainter(target, entry.localPosition)) {
+          return target;
+        }
         continue;
       }
       final int? branchOrder = branchOrderBelowAncestors(target, ancestors);
-      if (branchOrder != null &&
-          branchOrder > platformViewOrder &&
-          target.hitTest(BoxHitTestResult(), position: entry.localPosition)) {
-        return target;
+      if (branchOrder == null || branchOrder <= platformViewOrder) {
+        continue;
+      }
+      // A non-opaque RenderMouseRegion returns false from hitTest even when an
+      // opaque child that omits itself from result.path (such as an absorbing
+      // RenderAbsorbPointer) accepted the hit. Unwrap nested non-opaque mouse
+      // regions (which share entry.localPosition) to test the underlying child.
+      RenderBox? hitCandidate = target;
+      while (hitCandidate is RenderMouseRegion && !hitCandidate.opaque) {
+        final RenderBox? child = hitCandidate.child;
+        if (child == null || !child.hasSize || !hitCandidate.size.contains(entry.localPosition)) {
+          hitCandidate = null;
+          break;
+        }
+        hitCandidate = child;
+      }
+      if (hitCandidate != null &&
+          hitCandidate is! PlatformViewRenderBox &&
+          hitCandidate.hitTest(BoxHitTestResult(), position: entry.localPosition)) {
+        return hitCandidate;
       }
     }
     return null;
@@ -1975,17 +2009,17 @@ void _debugVerifyHitTestRegions({
     required int maxBlockingPlatformViewIndex,
   }) {
     final (bool hit, BoxHitTestResult result) = hitTestAt(point);
-    if (!hit) {
-      return (false, result, null);
+    if (hit &&
+        !resultIncludesPlatformViewInRange(
+          result,
+          platformViewIndex,
+          maxBlockingPlatformViewIndex,
+        ) &&
+        didOpaqueTargetAbovePlatformViewAccept(platformViewIndex, point, result)) {
+      return (true, result, opaqueHitRenderObject(result) ?? root);
     }
-    if (!resultIncludesPlatformViewInRange(
-      result,
-      platformViewIndex,
-      maxBlockingPlatformViewIndex,
-    )) {
-      if (didOpaqueTargetAbovePlatformViewAccept(platformViewIndex, point, result)) {
-        return (true, result, opaqueHitRenderObject(result) ?? root);
-      }
+    if (result.path.isEmpty) {
+      return (false, result, null);
     }
     final RenderObject? fallbackTarget = opaqueTargetBeforePlatformView(
       platformViewIndex,
