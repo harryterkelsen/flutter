@@ -128,13 +128,15 @@ class _PaintOrderFlowDelegate extends FlowDelegate {
 /// [regions] (in its local coordinates, which may extend beyond its own
 /// bounds), and reports those regions via [registerHitTestRegionVisitor].
 class _RegionHitTestBox extends RenderBox {
-  _RegionHitTestBox(this.regions) {
+  _RegionHitTestBox(this.regions, {List<Rect>? claimedRegions})
+    : claimedRegions = claimedRegions ?? regions {
     registerHitTestRegionVisitor(this, (HitTestRegionVisitor visitor) {
-      regions.forEach(visitor);
+      this.claimedRegions.forEach(visitor);
     });
   }
 
   final List<Rect> regions;
+  final List<Rect> claimedRegions;
 
   @override
   bool get sizedByParent => true;
@@ -278,14 +280,71 @@ class _CountingVisitChildrenBox extends RenderProxyBox {
   int visitChildrenCount = 0;
 }
 
-/// A proxy box that reports [clipRect] as its approximate paint clip for [child].
+/// A proxy box that clips hit testing and reports [clipRect] as its
+/// approximate paint clip for [child].
 class _TestClipRectBox extends RenderProxyBox {
   _TestClipRectBox({required this.clipRect, RenderBox? child}) : super(child);
 
   final Rect clipRect;
 
   @override
+  bool hitTest(BoxHitTestResult result, {required Offset position}) {
+    if (!clipRect.contains(position)) {
+      return false;
+    }
+    return super.hitTest(result, position: position);
+  }
+
+  @override
   Rect? describeApproximatePaintClip(RenderObject child) => clipRect;
+}
+
+/// A box that overrides [hitTest] to accept pointer events everywhere within
+/// its bounds, while leaving [hitTestSelf] false and not registering a
+/// hit-test region visitor.
+class _UnclaimedOpaqueHitBox extends RenderBox {
+  @override
+  bool get sizedByParent => true;
+
+  @override
+  Size computeDryLayout(BoxConstraints constraints) => constraints.biggest;
+
+  @override
+  bool hitTest(BoxHitTestResult result, {required Offset position}) {
+    if (size.contains(position)) {
+      result.add(BoxHitTestEntry(this, position));
+      return true;
+    }
+    return false;
+  }
+}
+
+/// A box whose registered visitor claims its full bounds even though its
+/// [hitTest] rejects pointer events everywhere.
+class _OverclaimingHitBox extends RenderBox {
+  _OverclaimingHitBox() {
+    registerHitTestRegionVisitor(this, (HitTestRegionVisitor visitor) {
+      visitor(Offset.zero & size);
+    });
+  }
+
+  @override
+  bool get sizedByParent => true;
+
+  @override
+  Size computeDryLayout(BoxConstraints constraints) => constraints.biggest;
+
+  @override
+  bool hitTest(BoxHitTestResult result, {required Offset position}) => false;
+}
+
+/// An absorbing [RenderAbsorbPointer] (whose [hitTest] returns true without
+/// adding itself to `result.path`) that suppresses its post-order hit-test
+/// region claim.
+class _UnclaimedAbsorbPointer extends RenderAbsorbPointer {
+  _UnclaimedAbsorbPointer({super.child}) {
+    registerPostOrderHitTestRegionVisitor(this, (HitTestRegionVisitor visitor) {});
+  }
 }
 
 /// The payload expected for [groups], given in paint order as
@@ -549,6 +608,7 @@ void main() {
     initialConfiguration = binding.renderView.configuration;
     binding.renderView.configuration = _viewConfiguration();
     debugEnableHitTestRegionsOnAllPlatforms = true;
+    debugCheckHitTestRegions = true;
     isAutomaticPointerInterceptorsEnabled = true;
   });
 
@@ -560,6 +620,7 @@ void main() {
     binding.renderView.child = null;
     flushHitTestRegions(binding.rootPipelineOwner);
     isAutomaticPointerInterceptorsEnabled = initialInterceptorsEnabled;
+    debugCheckHitTestRegions = false;
     debugEnableHitTestRegionsOnAllPlatforms = false;
     debugIsInvisiblePlatformViewOverride = null;
     binding.renderView.configuration = initialConfiguration;
@@ -701,6 +762,7 @@ void main() {
     test(
       'debugAssertAllRenderVarsUnset reports debugEnableHitTestRegionsOnAllPlatforms left on',
       () {
+        debugCheckHitTestRegions = false;
         debugEnableHitTestRegionsOnAllPlatforms = true;
         expect(
           () => debugAssertAllRenderVarsUnset(
@@ -2592,12 +2654,26 @@ void main() {
               const Rect.fromLTWH(0, 0, 100, 40),
               RenderTransform(transform: perspective, child: _hitTarget()),
             ),
-            // Singular and non-finite subtrees over the platform view claim
-            // nothing.
+            // Singular subtree over the platform view claims nothing.
             _at(
               const Rect.fromLTWH(50, 300, 100, 40),
               RenderTransform(transform: Matrix4.diagonal3Values(0, 1, 1), child: _hitTarget()),
             ),
+          ]),
+        ),
+        _payloadCloseTo(<(int, List<Rect>)>[
+          (1, <Rect>[translatedClaim, mirroredClaim, rotatedClaim, perspectiveClaim]),
+        ], scale: 2.0),
+      );
+
+      // Non-finite transforms cannot be inverted for RenderBox.hitTest without
+      // triggering HitTestResult.pushTransform's assertion, so run the
+      // non-finite subtree checks without the debug hit-test cross-check.
+      debugCheckHitTestRegions = false;
+      expect(
+        regionsFor(
+          _stack(<RenderBox>[
+            _at(const Rect.fromLTWH(0, 0, 400, 400), _platformView(1)),
             _at(
               const Rect.fromLTWH(150, 300, 50, 50),
               RenderTransform(
@@ -2614,10 +2690,9 @@ void main() {
             ),
           ]),
         ),
-        _payloadCloseTo(<(int, List<Rect>)>[
-          (1, <Rect>[translatedClaim, mirroredClaim, rotatedClaim, perspectiveClaim]),
-        ], scale: 2.0),
+        _payload(<(int, List<Rect>)>[(1, <Rect>[])], scale: 2.0),
       );
+      debugCheckHitTestRegions = true;
 
       // A platform view mirrored vertically about its center still covers its
       // own slot and starts a group, while one under a non-finite translation
@@ -2635,6 +2710,16 @@ void main() {
               ),
             ),
             _at(claimOverMirroredPv, _hitTarget()),
+          ]),
+        ),
+        _payloadCloseTo(<(int, List<Rect>)>[
+          (2, <Rect>[claimOverMirroredPv]),
+        ], scale: 2.0),
+      );
+      debugCheckHitTestRegions = false;
+      expect(
+        regionsFor(
+          _stack(<RenderBox>[
             _at(
               const Rect.fromLTWH(100, 100, 200, 100),
               RenderTransform(
@@ -2644,10 +2729,9 @@ void main() {
             ),
           ]),
         ),
-        _payloadCloseTo(<(int, List<Rect>)>[
-          (2, <Rect>[claimOverMirroredPv]),
-        ], scale: 2.0),
+        isNull,
       );
+      debugCheckHitTestRegions = true;
     });
 
     test('claims map to their exact bounds under chains of mirrors and non-uniform scales', () {
@@ -2728,23 +2812,31 @@ void main() {
       // together with the device pixel ratio of 2 the product of the x and y
       // scales can underflow to zero or overflow to infinity, which makes the
       // transform singular or non-finite. Expected rects are in logical pixels.
-      final cases = <(String, List<Matrix4>, List<Rect>)>[
-        ('product underflows', <Matrix4>[scale(1e-200, 1e-200)], <Rect>[]),
+      final cases = <(String, List<Matrix4>, List<Rect>, bool)>[
+        ('product underflows', <Matrix4>[scale(1e-200, 1e-200)], <Rect>[], true),
+        // Nested subnormal scales invert to >1e160 and overflow in
+        // BoxHitTestResult.addWithPaintTransform, triggering
+        // HitTestResult.pushTransform's assertion during hitTest.
         (
           'product underflows across nested scales',
           <Matrix4>[scale(1e-160, 1e-160), scale(1e-160, 1e-160)],
           <Rect>[],
+          false,
         ),
-        ('product overflows', <Matrix4>[scale(1e300, 1e10)], <Rect>[]),
+        // Overflowing scale products invert to NaN/Infinity in Matrix4.tryInvert,
+        // which triggers HitTestResult.pushTransform's assertion during hitTest.
+        ('product overflows', <Matrix4>[scale(1e300, 1e10)], <Rect>[], false),
         (
           'product overflows across nested scales',
           <Matrix4>[scale(1e200, 1), scale(1, 1e200)],
           <Rect>[],
+          false,
         ),
         (
           'tiny product',
           <Matrix4>[scale(1e-150, 1e-150)],
           <Rect>[const Rect.fromLTRB(0, 0, 20 * 1e-150, 20 * 1e-150)],
+          true,
         ),
         (
           'huge and tiny scales',
@@ -2752,14 +2844,22 @@ void main() {
           // Clipped on the right to the 800x600 stack, which hit tests within
           // its bounds.
           <Rect>[const Rect.fromLTRB(0, 0, 800, 20 * 1e-300)],
+          false,
         ),
       ];
 
-      for (final (String description, List<Matrix4> scales, List<Rect> expectedRects) in cases) {
+      for (final (
+            String description,
+            List<Matrix4> scales,
+            List<Rect> expectedRects,
+            bool checkHitTest,
+          )
+          in cases) {
         RenderBox claim = _hitTarget();
         for (final Matrix4 transform in scales.reversed) {
           claim = RenderTransform(transform: transform, child: claim);
         }
+        debugCheckHitTestRegions = checkHitTest;
         expect(
           regionsFor(
             _stack(<RenderBox>[
@@ -2771,6 +2871,7 @@ void main() {
           reason: description,
         );
       }
+      debugCheckHitTestRegions = true;
     });
   });
 
@@ -3262,6 +3363,9 @@ void main() {
       final results = <String, Float64List?>{};
       final expected = <String, Float64List>{};
       for (final c in cases) {
+        // _PointHitTestPainter only accepts its single center pixel rather than
+        // its full box bounds, so disable the cross-check on CustomPaint cases.
+        debugCheckHitTestRegions = !c.description.startsWith('CustomPaint');
         for (final underPlatformView in <bool>[true, false]) {
           final RenderBox wrapper = c.wrapper(
             _stack(<RenderBox>[
@@ -3291,11 +3395,14 @@ void main() {
           ]);
         }
       }
+      debugCheckHitTestRegions = true;
       expect(results, expected);
     });
 
     test('nested claims made after a subtree land in paint order in the group of the last '
         'platform view painted before them', () {
+      // _PointHitTestPainter only hits its center pixel (outside PV2).
+      debugCheckHitTestRegions = false;
       const foregroundRect = Rect.fromLTWH(50, 50, 300, 300);
       const siblingRect = Rect.fromLTWH(360, 0, 40, 40);
       final Float64List? regions = regionsFor(
@@ -3454,6 +3561,8 @@ void main() {
       expect(regionsAfterFrame(), _payload(<(int, List<Rect>)>[(1, <Rect>[]), (2, <Rect>[])]));
 
       // Also gates descendants when registered on a non-RenderBox (RenderSliver).
+      // The stock _sliver does not mirror the hook in its hitTest.
+      debugCheckHitTestRegions = false;
       var sliverChildrenHitTestable = false;
       final RenderSliver sliver = _sliver(
         150,
@@ -4174,6 +4283,8 @@ void main() {
 
   test('registerPostOrderHitTestRegionVisitor overrides claim after the subtree, transformed and '
       'clipped like other claims, and only where pointer events can reach the box', () {
+    // _PostOrderRegionBox claims synthetic rects without matching hitTest.
+    debugCheckHitTestRegions = false;
     binding.renderView.configuration = _viewConfiguration(devicePixelRatio: 2.0);
 
     final RenderStack stack = _stack(<RenderBox>[
@@ -4238,6 +4349,8 @@ void main() {
 
   test('claims made after a subtree use the transform and hit-test clip of the box that makes '
       'them, not those of the descendants visited before them', () {
+    // _PointHitTestPainter and _PostOrderRegionBox do not mirror claims in hitTest.
+    debugCheckHitTestRegions = false;
     const foregroundRect = Rect.fromLTWH(20, 20, 160, 160);
     final RenderStack stack = _stack(<RenderBox>[
       _at(const Rect.fromLTWH(0, 0, 400, 400), _platformView(1)),
@@ -4461,6 +4574,8 @@ void main() {
     gate.outsideBounds = true;
     expect(hitTestsChildrenOutsideBoundsFor(gate), isTrue);
 
+    // Stock RenderTransform.hitTest still forwards outside its bounds.
+    debugCheckHitTestRegions = false;
     final overriddenTransform = RenderTransform(
       transform: Matrix4.translationValues(25.0, 25.0, 0.0),
       child: _hitTarget(),
@@ -4542,6 +4657,10 @@ void main() {
           ('pre-order', _RegionHitTestBox(<Rect>[c.region])),
           ('post-order', _PostOrderRegionBox(<Rect>[c.region])),
         ]) {
+          // _PostOrderRegionBox does not mirror claims in hitTest, and
+          // non-finite local rects are intentionally dropped by claimRegion
+          // even though Rect.contains accepts points inside them.
+          debugCheckHitTestRegions = order == 'pre-order' && c.region.isFinite;
           final RenderStack stack = _stack(<RenderBox>[
             _at(const Rect.fromLTWH(0, 0, 400, 400), _platformView(1)),
             _at(
@@ -4639,6 +4758,8 @@ void main() {
   );
 
   test('slivers do not claim hit-test regions themselves, but boxes inside them do', () {
+    // _SelfHitTestSliver intentionally returns hitTestSelf: true to verify slivers are skipped.
+    debugCheckHitTestRegions = false;
     // Scrolled by 30, the second sliver starts at y = 100 - 30 = 70. The first
     // sliver's child does not accept pointer events; the second sliver's
     // child is a 50 pixel tall hit target.
@@ -4709,6 +4830,8 @@ void main() {
 
   test('instance-keyed Expando registration applies to concrete subclasses and combines multiple '
       'hooks on one render object', () {
+    // Hook test doubles register synthetic regions without overriding hitTest.
+    debugCheckHitTestRegions = false;
     const preRect = Rect.fromLTWH(5, 5, 10, 10);
     const postRect = Rect.fromLTWH(15, 15, 10, 10);
     const childRect = Rect.fromLTWH(60, 0, 50, 50);
@@ -5401,6 +5524,9 @@ void main() {
     );
 
     test('a perspective-folded claim does not mark own bounds claimed or skip child targets', () {
+      // The synthetic visitor claims (0, 0, 200, 50) on a RenderProxyBox whose
+      // hitTest only delegates to its child.
+      debugCheckHitTestRegions = false;
       // w = 1 - 0.01 * x: (0, 0, 50, 50) translated by (250, 100) maps to
       // (250, 100, 350, 200), while (0, 0, 200, 50) crosses w = 0 and folds to
       // (50, 50, 250, 150). Both are finite and overlap PV1.
@@ -6398,6 +6524,8 @@ void main() {
     });
 
     test('prunes inter-platform-view subtrees and preserves foregroundPainter and post-order claims in shared-ancestor non-root subtrees', () {
+      // _PointHitTestPainter and _PostOrderRegionBox do not mirror claims in hitTest.
+      debugCheckHitTestRegions = false;
       final beforePv1 = _CountingVisitChildrenBox(child: _hitTarget());
       final prunedUnderFg = _CountingVisitChildrenBox(child: _hitTarget());
       final prunedUnderPostOrder = _CountingVisitChildrenBox(child: _hitTarget());
@@ -6456,6 +6584,290 @@ void main() {
       expect(beforePv1.visitChildrenCount, 1);
       expect(prunedUnderFg.visitChildrenCount, 1);
       expect(prunedUnderPostOrder.visitChildrenCount, 1);
+    });
+  });
+
+  group('debugCheckHitTestRegions', () {
+    List<FlutterErrorDetails> captureFrameErrors(VoidCallback runFrame) {
+      final errors = <FlutterErrorDetails>[];
+      final VoidCallback? previousOnErrors = binding.onErrors;
+      binding.onErrors = () {
+        errors.addAll(binding.takeAllFlutterErrorDetails());
+      };
+      try {
+        runFrame();
+      } finally {
+        binding.onErrors = previousOnErrors;
+      }
+      return errors;
+    }
+
+    test('debugAssertAllRenderVarsUnset throws when debugCheckHitTestRegions is left enabled', () {
+      debugEnableHitTestRegionsOnAllPlatforms = false;
+      expect(
+        () => debugAssertAllRenderVarsUnset(
+          'debugCheckHitTestRegions set',
+          debugCheckIntrinsicSizesOverride: debugCheckIntrinsicSizes,
+        ),
+        throwsFlutterError,
+      );
+
+      debugCheckHitTestRegions = false;
+      expect(
+        debugAssertAllRenderVarsUnset(
+          'all render vars unset',
+          debugCheckIntrinsicSizesOverride: debugCheckIntrinsicSizes,
+        ),
+        isTrue,
+      );
+    });
+
+    test('reports an under-claim once per frame naming the topmost hit entry, and reports nothing when disabled', () {
+      final unclaimedBox = _UnclaimedOpaqueHitBox();
+      final RenderStack root = _stack(<RenderBox>[
+        _at(const Rect.fromLTWH(0, 0, 200, 200), _platformView(1)),
+        _at(const Rect.fromLTWH(0, 0, 200, 200), RenderProxyBox(unclaimedBox)),
+      ]);
+
+      Float64List? payloadWithCheck;
+      final List<FlutterErrorDetails> firstFrameErrors = captureFrameErrors(() {
+        payloadWithCheck = regionsFor(root);
+      });
+      expect(payloadWithCheck, _payload(<(int, List<Rect>)>[(1, <Rect>[])]));
+      expect(firstFrameErrors, hasLength(1));
+      expect(firstFrameErrors.single.toString(), contains(describeIdentity(unclaimedBox)));
+
+      final List<FlutterErrorDetails> secondFrameErrors = captureFrameErrors(regionsAfterFrame);
+      expect(secondFrameErrors, hasLength(1));
+      expect(secondFrameErrors.single.toString(), contains(describeIdentity(unclaimedBox)));
+
+      debugCheckHitTestRegions = false;
+      Float64List? payloadWithoutCheck;
+      final List<FlutterErrorDetails> disabledErrors = captureFrameErrors(() {
+        payloadWithoutCheck = regionsAfterFrame();
+      });
+      expect(disabledErrors, isEmpty);
+      expect(payloadWithoutCheck, equals(payloadWithCheck));
+    });
+
+    test('reports an over-claim once per frame naming the claiming render object, and reports nothing when disabled', () {
+      const overclaimedRect = Rect.fromLTWH(20, 30, 100, 80);
+      final overclaimingBox = _OverclaimingHitBox();
+      final RenderStack root = _stack(<RenderBox>[
+        _at(const Rect.fromLTWH(0, 0, 300, 300), _platformView(1)),
+        _at(overclaimedRect, RenderProxyBox(overclaimingBox)),
+      ]);
+
+      Float64List? payloadWithCheck;
+      final List<FlutterErrorDetails> firstFrameErrors = captureFrameErrors(() {
+        payloadWithCheck = regionsFor(root);
+      });
+      expect(
+        payloadWithCheck,
+        _payload(<(int, List<Rect>)>[
+          (1, <Rect>[overclaimedRect]),
+        ]),
+      );
+      expect(firstFrameErrors, hasLength(1));
+      expect(firstFrameErrors.single.toString(), contains(describeIdentity(overclaimingBox)));
+
+      final List<FlutterErrorDetails> secondFrameErrors = captureFrameErrors(regionsAfterFrame);
+      expect(secondFrameErrors, hasLength(1));
+      expect(secondFrameErrors.single.toString(), contains(describeIdentity(overclaimingBox)));
+
+      debugCheckHitTestRegions = false;
+      Float64List? payloadWithoutCheck;
+      final List<FlutterErrorDetails> disabledErrors = captureFrameErrors(() {
+        payloadWithoutCheck = regionsAfterFrame();
+      });
+      expect(disabledErrors, isEmpty);
+      expect(payloadWithoutCheck, equals(payloadWithCheck));
+    });
+
+    test('reports nothing for matching opaque, translucent and stacked platform view layouts across device pixel ratios', () {
+      binding.renderView.configuration = _viewConfiguration(devicePixelRatio: 2.0);
+      const opaqueOverPv1 = Rect.fromLTWH(20, 30, 80, 60);
+      const translucentOverPv1 = Rect.fromLTWH(120, 30, 80, 60);
+      const pv2Rect = Rect.fromLTWH(220, 200, 150, 150);
+      const opaqueOverPv2 = Rect.fromLTWH(240, 220, 50, 40);
+
+      final RenderStack root = _stack(<RenderBox>[
+        _at(const Rect.fromLTWH(0, 0, 400, 400), _platformView(1)),
+        _at(opaqueOverPv1, _hitTarget()),
+        _at(translucentOverPv1, _hitTarget(behavior: HitTestBehavior.translucent)),
+        _at(pv2Rect, _platformView(2)),
+        _at(opaqueOverPv2, _hitTarget()),
+      ]);
+
+      Float64List? regions;
+      final List<FlutterErrorDetails> errors = captureFrameErrors(() {
+        regions = regionsFor(root);
+      });
+      expect(errors, isEmpty);
+      expect(
+        regions,
+        _payload(<(int, List<Rect>)>[
+          (1, <Rect>[opaqueOverPv1]),
+          (2, <Rect>[opaqueOverPv2]),
+        ], scale: 2.0),
+      );
+    });
+
+    // A fractional device pixel ratio maps sample points from physical pixels
+    // back to logical ones without landing on whole pixels.
+    for (final devicePixelRatio in <double>[1.0, 1.5]) {
+      test(
+        'reports simultaneous over-claims and under-claims once per distinct render object per frame, including across intermediate and translucent platform views, at device pixel ratio $devicePixelRatio',
+        () {
+          binding.renderView.configuration = _viewConfiguration(devicePixelRatio: devicePixelRatio);
+          final overclaimingAboveBoth = _OverclaimingHitBox();
+          final unclaimedAboveBoth = _UnclaimedOpaqueHitBox();
+          final shiftedBox = _RegionHitTestBox(
+            const <Rect>[Rect.fromLTWH(60, 0, 60, 60)],
+            claimedRegions: const <Rect>[Rect.fromLTWH(0, 0, 60, 60)],
+          );
+          final translucentPv = PlatformViewRenderBox(
+            controller: FakePlatformViewController(3),
+            hitTestBehavior: PlatformViewHitTestBehavior.translucent,
+            gestureRecognizers: const <Factory<OneSequenceGestureRecognizer>>{},
+          );
+          final overclaimingOverTranslucentPv = _OverclaimingHitBox();
+          final RenderStack root = _stack(<RenderBox>[
+            _at(const Rect.fromLTWH(0, 0, 300, 300), _platformView(1)),
+            _at(const Rect.fromLTWH(40, 40, 120, 120), _platformView(2)),
+            _at(const Rect.fromLTWH(50, 50, 80, 80), overclaimingAboveBoth),
+            _at(const Rect.fromLTWH(130, 130, 80, 80), unclaimedAboveBoth),
+            _at(const Rect.fromLTWH(20, 220, 120, 60), shiftedBox),
+            _at(const Rect.fromLTWH(320, 0, 80, 80), translucentPv),
+            _at(const Rect.fromLTWH(330, 10, 60, 60), overclaimingOverTranslucentPv),
+          ]);
+
+          final List<FlutterErrorDetails> errors = captureFrameErrors(() => regionsFor(root));
+          expect(
+            <String>[
+              for (final FlutterErrorDetails e in errors) e.exceptionAsString().split('\n').first,
+            ],
+            unorderedMatches(<Matcher>[
+              allOf(contains('over-claim'), contains(describeIdentity(overclaimingAboveBoth))),
+              allOf(contains('over-claim'), contains(describeIdentity(shiftedBox))),
+              allOf(
+                contains('over-claim'),
+                contains(describeIdentity(overclaimingOverTranslucentPv)),
+              ),
+              allOf(contains('under-claim'), contains(describeIdentity(unclaimedAboveBoth))),
+              allOf(contains('under-claim'), contains(describeIdentity(shiftedBox))),
+            ]),
+          );
+        },
+      );
+    }
+
+    test('does not false-positive when a group 1 barrier center is covered by a later platform view, and resumes reporting after toggling or reattaching', () {
+      const barrier = Rect.fromLTWH(0, 0, 300, 300);
+      final RenderBox pv1 = _at(barrier, _platformView(1));
+      final RenderBox barrierBox = _at(barrier, _hitTarget());
+      // Covers both (0.5, 0.5) = (150, 150) and (0.25, 0.25) = (75, 75) of barrier.
+      final RenderBox pv2 = _at(const Rect.fromLTWH(70, 70, 160, 160), _platformView(2));
+      final RenderStack root = _stack(<RenderBox>[pv1, barrierBox, pv2]);
+      expect(captureFrameErrors(() => regionsFor(root)), isEmpty);
+
+      final unclaimed = _UnclaimedOpaqueHitBox();
+      root
+        ..remove(pv1)
+        ..remove(barrierBox)
+        ..remove(pv2)
+        ..add(_at(const Rect.fromLTWH(10, 10, 80, 80), unclaimed));
+      expect(captureFrameErrors(regionsAfterFrame), isEmpty);
+
+      debugCheckHitTestRegions = false;
+      root.insert(_at(const Rect.fromLTWH(0, 0, 200, 200), _platformView(4)));
+      final Float64List? uncheckedPayload = regionsAfterFrame();
+      expect(uncheckedPayload, isNotNull);
+
+      debugCheckHitTestRegions = true;
+      Float64List? checkedPayload;
+      final List<FlutterErrorDetails> errors = captureFrameErrors(() {
+        checkedPayload = regionsAfterFrame();
+      });
+      expect(checkedPayload, equals(uncheckedPayload));
+      expect(errors, hasLength(1));
+      expect(errors.single.toString(), contains(describeIdentity(unclaimed)));
+    });
+
+    test('reports nothing for opaque ancestors and earlier absorbers under translucent or ignored platform views, while catching unclaimed absorbers painted above them', () {
+      PlatformViewRenderBox translucentPlatformView(int viewId) {
+        return PlatformViewRenderBox(
+          controller: FakePlatformViewController(viewId),
+          hitTestBehavior: PlatformViewHitTestBehavior.translucent,
+          gestureRecognizers: const <Factory<OneSequenceGestureRecognizer>>{},
+        );
+      }
+
+      // 1. Opaque ancestor wrapping a translucent platform view (with an
+      // absorbing RenderAbsorbPointer painted *below* it) and an ignored
+      // platform view, plus an invisible platform view painted over a visible
+      // one: neither the opaque ancestor, the absorber below, nor the invisible
+      // platform view is a Flutter target claiming over a visible platform view,
+      // so zero errors are reported.
+      _setInvisiblePlatformViews(const <int>{4});
+      final RenderBox validRoot = RenderPointerListener(
+        behavior: HitTestBehavior.opaque,
+        child: _stack(<RenderBox>[
+          _at(const Rect.fromLTWH(0, 0, 100, 100), RenderAbsorbPointer(child: _hitTarget())),
+          _at(const Rect.fromLTWH(0, 0, 200, 200), translucentPlatformView(1)),
+          _at(const Rect.fromLTWH(20, 20, 80, 80), _platformView(4)),
+          _at(const Rect.fromLTWH(220, 0, 200, 200), RenderIgnorePointer(child: _platformView(2))),
+        ]),
+      );
+      Float64List? validPayload;
+      final List<FlutterErrorDetails> validErrors = captureFrameErrors(() {
+        validPayload = regionsFor(validRoot);
+      });
+      expect(validErrors, isEmpty);
+      expect(validPayload, _payload(<(int, List<Rect>)>[(1, <Rect>[]), (2, <Rect>[])]));
+
+      // 2. An unclaimed absorbing box painted *above* a translucent platform
+      // view inside an opaque ancestor still reports an under-claim.
+      final RenderStack innerStack = _stack(<RenderBox>[
+        _at(const Rect.fromLTWH(0, 0, 200, 200), translucentPlatformView(3)),
+        _at(const Rect.fromLTWH(20, 20, 80, 80), _UnclaimedAbsorbPointer(child: _hitTarget())),
+      ]);
+      final RenderBox underclaimedRoot = RenderPointerListener(
+        behavior: HitTestBehavior.opaque,
+        child: innerStack,
+      );
+      final List<FlutterErrorDetails> underclaimErrors = captureFrameErrors(() {
+        regionsFor(underclaimedRoot);
+      });
+      expect(underclaimErrors, hasLength(1));
+      expect(underclaimErrors.single.toString(), contains(describeIdentity(innerStack)));
+    });
+
+    test('verifies opaque and translucent children inside a non-opaque RenderMouseRegion', () {
+      final unclaimed = _UnclaimedOpaqueHitBox();
+      final RenderStack root = _stack(<RenderBox>[
+        _at(const Rect.fromLTWH(0, 0, 300, 300), _platformView(1)),
+        _at(
+          const Rect.fromLTWH(20, 20, 60, 60),
+          RenderMouseRegion(opaque: false, child: _hitTarget()),
+        ),
+        _at(
+          const Rect.fromLTWH(100, 20, 60, 60),
+          RenderMouseRegion(
+            opaque: false,
+            child: _hitTarget(behavior: HitTestBehavior.translucent),
+          ),
+        ),
+        _at(
+          const Rect.fromLTWH(180, 20, 60, 60),
+          RenderMouseRegion(opaque: false, child: unclaimed),
+        ),
+      ]);
+
+      final List<FlutterErrorDetails> errors = captureFrameErrors(() => regionsFor(root));
+      expect(errors, hasLength(1));
+      expect(errors.single.toString(), contains('under-claim'));
+      expect(errors.single.toString(), contains(describeIdentity(unclaimed)));
     });
   });
 }

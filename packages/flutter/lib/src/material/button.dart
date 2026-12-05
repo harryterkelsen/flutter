@@ -16,6 +16,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/widgets.dart';
 
+import '../rendering/hit_test_regions.dart';
 import 'button_theme.dart';
 import 'constants.dart';
 import 'ink_well.dart';
@@ -461,7 +462,9 @@ class _InputPadding extends SingleChildRenderObjectWidget {
 }
 
 class _RenderInputPadding extends RenderShiftedBox {
-  _RenderInputPadding(this._minSize, [RenderBox? child]) : super(child);
+  _RenderInputPadding(this._minSize, [RenderBox? child]) : super(child) {
+    registerHitTestRegionVisitor(this, _visitHitTestRegions);
+  }
 
   Size get minSize => _minSize;
   Size _minSize;
@@ -558,5 +561,19 @@ class _RenderInputPadding extends RenderShiftedBox {
         return child!.hitTest(result, position: center);
       },
     );
+  }
+
+  void _visitHitTestRegions(HitTestRegionVisitor visitor) {
+    // [hitTest] redirects positions where `super.hitTest` fails to `child`'s
+    // center without checking `size.contains`, so in layouts where an ancestor
+    // hit tests children outside its bounds it can accept positions outside
+    // `size`; `_visitHitTestRegions` intentionally claims only `Offset.zero & size`.
+    final RenderBox? child = this.child;
+    if (!hasSize || size.isEmpty || child == null || !child.hasSize) {
+      return;
+    }
+    if (child.hitTest(BoxHitTestResult(), position: child.size.center(Offset.zero))) {
+      visitor(Offset.zero & size);
+    }
   }
 }
