@@ -1809,11 +1809,91 @@ void _debugVerifyHitTestRegions({
     return parent == null ? null : visitOrder[branch];
   }
 
-  bool hitsForegroundPainter(RenderBox box, Offset localPosition) {
-    return box is RenderCustomPaint &&
-        box.foregroundPainter != null &&
-        box.size.contains(localPosition) &&
-        (box.foregroundPainter!.hitTest(localPosition) ?? false);
+  // Returns whether an ancestor [lca] of [platformViewIndex] accepted a hit at
+  // [lcaLocalPosition] via a target painted above that platform view (a
+  // foreground painter on [lca], an absorbing RenderAbsorbPointer along the
+  // path to the platform view, or a later sibling branch under [lca]).
+  bool ancestorAcceptedAbovePlatformView(
+    RenderBox lca,
+    Offset lcaLocalPosition,
+    int platformViewIndex,
+  ) {
+    final _DebugPlatformViewInfo platformViewInfo = platformViews[platformViewIndex];
+    // A RenderCustomPaint ancestor's foregroundPainter hit-tests before its
+    // children (above the platform view), unlike its background painter.
+    if (lca is RenderCustomPaint &&
+        lca.foregroundPainter != null &&
+        lca.size.contains(lcaLocalPosition) &&
+        (lca.foregroundPainter!.hitTest(lcaLocalPosition) ?? false)) {
+      return true;
+    }
+    RenderAbsorbPointer? topmostAbsorber;
+    RenderObject? branch;
+    RenderObject? child = platformViewInfo.box;
+    RenderObject? parent = child.parent;
+    while (parent != null) {
+      if (parent is RenderAbsorbPointer && parent.absorbing) {
+        topmostAbsorber = parent;
+      } else if (!_hitTestsChildrenFor(
+        parent,
+        hooks: _hasHitTestRegionHooks ? _hitTestRegionHooks[parent] : null,
+      )) {
+        topmostAbsorber = null;
+      }
+      if (identical(parent, lca)) {
+        branch = child;
+        break;
+      }
+      child = parent;
+      parent = child.parent;
+    }
+    if (topmostAbsorber != null) {
+      if (identical(topmostAbsorber, lca)) {
+        return lca.size.contains(lcaLocalPosition);
+      }
+      if (branch is! RenderBox || !branch.hasSize) {
+        return true;
+      }
+      final RenderBox branchBox = branch;
+      final branchTransform = Matrix4.identity();
+      lca.applyPaintTransform(branchBox, branchTransform);
+      if (BoxHitTestResult().addWithPaintTransform(
+        transform: branchTransform,
+        position: lcaLocalPosition,
+        hitTest: (BoxHitTestResult r, Offset pos) => branchBox.hitTest(r, position: pos),
+      )) {
+        return true;
+      }
+    }
+
+    // Re-test only sibling branches of [lca] painted after the platform view so
+    // opaque ancestors or siblings painted behind it do not trigger false
+    // under-claims.
+    final int? platformViewOrder = visitOrder[platformViewInfo.box];
+    if (platformViewOrder == null) {
+      return false;
+    }
+    final childTransform = Matrix4.identity();
+    for (final MapEntry<RenderObject, int> visited in visitOrder.entries) {
+      final RenderObject sibling = visited.key;
+      if (visited.value > platformViewOrder &&
+          identical(sibling.parent, lca) &&
+          sibling is RenderBox &&
+          sibling.hasSize &&
+          sibling is! PlatformViewRenderBox) {
+        childTransform.setIdentity();
+        lca.applyPaintTransform(sibling, childTransform);
+        final bool siblingAccepted = BoxHitTestResult().addWithPaintTransform(
+          transform: childTransform,
+          position: lcaLocalPosition,
+          hitTest: (BoxHitTestResult r, Offset pos) => sibling.hitTest(r, position: pos),
+        );
+        if (siblingAccepted) {
+          return true;
+        }
+      }
+    }
+    return false;
   }
 
   bool didOpaqueTargetAbovePlatformViewAccept(
@@ -1865,79 +1945,8 @@ void _debugVerifyHitTestRegions({
       lcaLocalPosition = toRootBoxLocal(sample);
     }
 
-    if (lcaLocalPosition != null) {
-      // A RenderCustomPaint ancestor's foregroundPainter hit-tests before its
-      // children (above the platform view), unlike its background painter.
-      if (hitsForegroundPainter(lca, lcaLocalPosition)) {
-        return true;
-      }
-      RenderAbsorbPointer? topmostAbsorber;
-      RenderObject? branch;
-      RenderObject? child = platformViewInfo.box;
-      RenderObject? parent = child.parent;
-      while (parent != null) {
-        if (parent is RenderAbsorbPointer && parent.absorbing) {
-          topmostAbsorber = parent;
-        } else if (!_hitTestsChildrenFor(
-          parent,
-          hooks: _hasHitTestRegionHooks ? _hitTestRegionHooks[parent] : null,
-        )) {
-          topmostAbsorber = null;
-        }
-        if (identical(parent, lca)) {
-          branch = child;
-          break;
-        }
-        child = parent;
-        parent = child.parent;
-      }
-      if (hitObject == null && lca is RenderAbsorbPointer && lca.absorbing) {
-        return true;
-      }
-      if (topmostAbsorber != null) {
-        if (branch is! RenderBox || !branch.hasSize) {
-          return true;
-        }
-        final RenderBox branchBox = branch;
-        final branchTransform = Matrix4.identity();
-        lca.applyPaintTransform(branchBox, branchTransform);
-        if (BoxHitTestResult().addWithPaintTransform(
-          transform: branchTransform,
-          position: lcaLocalPosition,
-          hitTest: (BoxHitTestResult r, Offset pos) => branchBox.hitTest(r, position: pos),
-        )) {
-          return true;
-        }
-      }
-    }
-
-    // When the platform view itself ignores hits, re-test only sibling branches
-    // of the lowest common ancestor painted after the platform view so opaque
-    // ancestors painted behind it do not trigger false under-claims.
-    final int? platformViewOrder = visitOrder[platformViewInfo.box];
-    if (lcaLocalPosition == null || platformViewOrder == null) {
-      return false;
-    }
-    final childTransform = Matrix4.identity();
-    for (final MapEntry<RenderObject, int> visited in visitOrder.entries) {
-      final RenderObject child = visited.key;
-      if (visited.value > platformViewOrder &&
-          identical(child.parent, lca) &&
-          child is RenderBox &&
-          child.hasSize) {
-        childTransform.setIdentity();
-        lca.applyPaintTransform(child, childTransform);
-        final bool childAccepted = BoxHitTestResult().addWithPaintTransform(
-          transform: childTransform,
-          position: lcaLocalPosition,
-          hitTest: (BoxHitTestResult r, Offset pos) => child.hitTest(r, position: pos),
-        );
-        if (childAccepted) {
-          return true;
-        }
-      }
-    }
-    return false;
+    return lcaLocalPosition != null &&
+        ancestorAcceptedAbovePlatformView(lca, lcaLocalPosition, platformViewIndex);
   }
 
   // Finds an opaque non-platform-view target in [result.path] painted above
@@ -1967,14 +1976,16 @@ void _debugVerifyHitTestRegions({
         }
         continue;
       }
-      if (target is! RenderBox || entry is! BoxHitTestEntry) {
+      if (target is! RenderBox || !target.hasSize || entry is! BoxHitTestEntry) {
         continue;
       }
       if (ancestors.contains(target)) {
-        if (hitsForegroundPainter(target, entry.localPosition)) {
-          return target;
-        }
-        continue;
+        // Entries in result.path are leaf-to-root, so the first ancestor of the
+        // platform view is the lowest one reached; anything after it is either
+        // a higher ancestor or an earlier sibling branch painted behind it.
+        return ancestorAcceptedAbovePlatformView(target, entry.localPosition, platformViewIndex)
+            ? target
+            : null;
       }
       final int? branchOrder = branchOrderBelowAncestors(target, ancestors);
       if (branchOrder == null || branchOrder <= platformViewOrder) {
