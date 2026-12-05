@@ -149,7 +149,8 @@ bool hasAttachedPlatformViews(PipelineOwner? owner) {
 ///
 /// Does nothing if the internal `isAutomaticPointerInterceptorsEnabled` feature
 /// flag is off, if the hit-test region pass is not supported on the current
-/// platform, or if no interceptable platform view is attached to [owner].
+/// platform, or if no visible, interceptable platform view is attached to
+/// [owner].
 @internal
 void requestHitTestRegionsUpdate(PipelineOwner? owner) {
   if (hitTestRegionsSupportedOnPlatform &&
@@ -170,6 +171,16 @@ Iterable<PlatformViewRenderBox> attachedPlatformViewsFor(PipelineOwner owner) {
   return UnmodifiableSetView<PlatformViewRenderBox>(platformViews);
 }
 
+int _countVisiblePlatformViews(Set<PlatformViewRenderBox> platformViews) {
+  var visibleCount = 0;
+  for (final view in platformViews) {
+    if (!isInvisiblePlatformView(view.controller.viewId)) {
+      visibleCount += 1;
+    }
+  }
+  return visibleCount;
+}
+
 // Recomputes (or clears) the cached payload for [root], which belongs to
 // [owner], and returns the resulting payload.
 Float64List? _flushHitTestRegionsForRoot(PipelineOwner owner, RenderObject? root) {
@@ -181,11 +192,7 @@ Float64List? _flushHitTestRegionsForRoot(PipelineOwner owner, RenderObject? root
   if (isAutomaticPointerInterceptorsEnabled && _attachedPlatformViewCount > 0) {
     final Set<PlatformViewRenderBox>? attached = _attachedPlatformViews[owner];
     if (attached != null && attached.isNotEmpty) {
-      for (final PlatformViewRenderBox view in attached) {
-        if (!isInvisiblePlatformView(view.controller.viewId)) {
-          visiblePlatformViews += 1;
-        }
-      }
+      visiblePlatformViews = _countVisiblePlatformViews(attached);
     }
   }
   if (visiblePlatformViews > 0) {
@@ -218,6 +225,20 @@ Float64List? _flushHitTestRegionsForRoot(PipelineOwner owner, RenderObject? root
   return regions;
 }
 
+// Monomorphic equality check to avoid generic List<T> double boxing under
+// dart2wasm.
+bool _float64ListEquals(Float64List a, Float64List? b) {
+  if (b == null || a.length != b.length) {
+    return false;
+  }
+  for (var i = 0; i < a.length; i++) {
+    if (a[i] != b[i]) {
+      return false;
+    }
+  }
+  return true;
+}
+
 /// Computes the hit-test regions that overlap the visible, interceptable
 /// platform views attached to [owner] in [view], caches the encoded payload for
 /// [view] (reusing the previous [Float64List] reference when values are
@@ -244,20 +265,6 @@ void flushViewHitTestRegions(PipelineOwner? owner, RenderView view, ui.Scene sce
   assert(view.owner == owner);
   final Float64List? regions = _flushHitTestRegionsForRoot(owner, view);
   attachHitTestRegionsToScene(scene, regions);
-}
-
-// Monomorphic equality check to avoid generic List<T> double boxing under
-// dart2wasm.
-bool _float64ListEquals(Float64List a, Float64List? b) {
-  if (b == null || a.length != b.length) {
-    return false;
-  }
-  for (var i = 0; i < a.length; i++) {
-    if (a[i] != b[i]) {
-      return false;
-    }
-  }
-  return true;
 }
 
 /// Computes (or clears, as described in [flushViewHitTestRegions]) the cached
@@ -910,6 +917,10 @@ Rect _toGlobal(Rect localRect, Matrix4 transform, {required bool isSimple}) {
 ///   own bounds and has already claimed those bounds are likewise skipped in
 ///   the current group; and once all attached visible platform views have been
 ///   visited, covered or clip-missed subtrees are pruned without descending.
+///   Callers that have already counted the visible, interceptable platform
+///   views attached to `root.owner` may pass [totalVisiblePlatformViews] to
+///   avoid recounting them; when omitted, the count is derived from
+///   `root.owner`'s attached views (returning `null` immediately when `0`).
 /// * Platform views whose [PlatformViewRenderBox.hitTestSelf] returns false
 ///   (such as [PlatformViewHitTestBehavior.transparent] platform views), or
 ///   which are marked invisible (`isVisible: false`) on the web, do not receive
@@ -947,13 +958,7 @@ Float64List? computeHitTestRegions(
       ? null
       : _attachedPlatformViews[owner];
   if (totalVisiblePlatformViews == null && attachedPlatformViews != null) {
-    var visibleCount = 0;
-    for (final PlatformViewRenderBox view in attachedPlatformViews) {
-      if (!isInvisiblePlatformView(view.controller.viewId)) {
-        visibleCount += 1;
-      }
-    }
-    totalVisiblePlatformViews = visibleCount;
+    totalVisiblePlatformViews = _countVisiblePlatformViews(attachedPlatformViews);
   }
   if (enableEarlyStop && totalVisiblePlatformViews == 0) {
     return null;
