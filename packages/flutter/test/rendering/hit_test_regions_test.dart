@@ -702,14 +702,24 @@ void main() {
       expect((parentUpdates, childUpdates), (0, 0));
     });
 
-    test('changing IgnorePointer.ignoring or AbsorbPointer.absorbing requests a visual update '
-        'only while the pass can run', () {
+    test('changing IgnorePointer.ignoring, SliverIgnorePointer.ignoring or '
+        'AbsorbPointer.absorbing requests a visual update only while the pass can run', () {
       var visualUpdates = 0;
       final owner = PipelineOwner(onNeedVisualUpdate: () => visualUpdates += 1);
       final ignorer = RenderIgnorePointer(ignoring: false);
       final absorber = RenderAbsorbPointer(absorbing: false);
+      final sliverIgnorer = RenderSliverIgnorePointer(ignoring: false);
       final PlatformViewRenderBox platformView = _platformView(1);
-      final RenderStack root = _stack(<RenderBox>[platformView, ignorer, absorber]);
+      final RenderStack root = _stack(<RenderBox>[
+        platformView,
+        ignorer,
+        absorber,
+        RenderViewport(
+          crossAxisDirection: AxisDirection.right,
+          offset: ViewportOffset.zero(),
+          children: <RenderSliver>[sliverIgnorer],
+        ),
+      ]);
       owner.rootNode = root;
       addTearDown(() {
         owner.rootNode = null;
@@ -719,35 +729,38 @@ void main() {
       expect(owner.semanticsOwner, isNull);
       expect(hasAttachedPlatformViews(owner), isTrue);
 
-      void toggleBoth() {
+      void toggleAll() {
         ignorer.ignoring = !ignorer.ignoring;
         absorber.absorbing = !absorber.absorbing;
+        sliverIgnorer.ignoring = !sliverIgnorer.ignoring;
       }
 
       visualUpdates = 0;
-      toggleBoth();
-      expect(visualUpdates, 2);
-      toggleBoth();
-      expect(visualUpdates, 4);
+      toggleAll();
+      expect(visualUpdates, 3);
+      toggleAll();
+      expect(visualUpdates, 6);
 
       // Setting the current values again requests nothing.
       visualUpdates = 0;
       expect(ignorer.ignoring, isFalse);
       expect(absorber.absorbing, isFalse);
+      expect(sliverIgnorer.ignoring, isFalse);
       ignorer.ignoring = false;
       absorber.absorbing = false;
+      sliverIgnorer.ignoring = false;
       expect(visualUpdates, 0);
 
       // Not while the flag is off.
       isAutomaticPointerInterceptorsEnabled = false;
-      toggleBoth();
+      toggleAll();
       expect(visualUpdates, 0);
       isAutomaticPointerInterceptorsEnabled = true;
 
       // Not off the web without the debug flag.
       if (!kIsWeb) {
         debugEnableHitTestRegionsOnAllPlatforms = false;
-        toggleBoth();
+        toggleAll();
         expect(visualUpdates, 0);
         debugEnableHitTestRegionsOnAllPlatforms = true;
       }
@@ -756,13 +769,13 @@ void main() {
       platformView.hitTestBehavior = PlatformViewHitTestBehavior.transparent;
       expect(hasAttachedPlatformViews(owner), isFalse);
       visualUpdates = 0;
-      toggleBoth();
+      toggleAll();
       expect(visualUpdates, 0);
 
       platformView.hitTestBehavior = PlatformViewHitTestBehavior.opaque;
       visualUpdates = 0;
-      toggleBoth();
-      expect(visualUpdates, 2);
+      toggleAll();
+      expect(visualUpdates, 3);
     });
 
     test('requestHitTestRegionsUpdate requests a visual update only when enabled, supported, '

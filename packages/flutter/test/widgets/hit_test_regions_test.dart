@@ -703,7 +703,7 @@ void main() {
     semanticsEnabled: false,
   );
 
-  group('when the flag is already on before enablePass', () {
+  group('when the flag is already on before enablePass or configureTestView', () {
     late bool initialGroupInterceptorsEnabled;
 
     setUpAll(() {
@@ -714,61 +714,74 @@ void main() {
     tearDownAll(() {
       final bool restored = isAutomaticPointerInterceptorsEnabled;
       isAutomaticPointerInterceptorsEnabled = initialGroupInterceptorsEnabled;
-      // enablePass restored the value the test started with, not a hardcoded
-      // false.
+      // enablePass and configureTestView restored the value each test started
+      // with, not a hardcoded false.
       expect(restored, isTrue);
     });
 
-    testWidgets(
-      'turning the flag off clears the regions on the next frame and turning it back on restores them',
-      (WidgetTester tester) async {
-        enablePass(tester);
-        const button = Rect.fromLTWH(20, 30, 80, 40);
-        final expected = <int, Set<Rect>>{
-          1: <Rect>{button},
-        };
+    for (final (String helper, void Function(WidgetTester) enable)
+        in <(String, void Function(WidgetTester))>[
+          ('enablePass', enablePass),
+          ('configureTestView', configureTestView),
+        ]) {
+      testWidgets(
+        'turning the flag off clears the regions on the next frame and turning it back on '
+        'restores them, after $helper',
+        (WidgetTester tester) async {
+          enable(tester);
+          const button = Rect.fromLTWH(20, 30, 80, 40);
+          final double ratio = tester.view.devicePixelRatio;
+          final expected = Float64List.fromList(<double>[
+            1.0,
+            1.0,
+            button.left * ratio,
+            button.top * ratio,
+            button.right * ratio,
+            button.bottom * ratio,
+          ]);
 
-        await tester.pumpWidget(
-          Directionality(
-            textDirection: TextDirection.ltr,
-            child: Stack(
-              children: <Widget>[
-                Positioned.fromRect(
-                  rect: const Rect.fromLTWH(0, 0, 500, 500),
-                  child: _platformView(1),
-                ),
-                Positioned.fromRect(
-                  rect: button,
-                  child: const Listener(behavior: HitTestBehavior.opaque),
-                ),
-              ],
+          await tester.pumpWidget(
+            Directionality(
+              textDirection: TextDirection.ltr,
+              child: Stack(
+                children: <Widget>[
+                  Positioned.fromRect(
+                    rect: const Rect.fromLTWH(0, 0, 500, 500),
+                    child: _platformView(1),
+                  ),
+                  Positioned.fromRect(
+                    rect: button,
+                    child: const Listener(behavior: HitTestBehavior.opaque),
+                  ),
+                ],
+              ),
             ),
-          ),
-        );
-        expect(_lastRegions(), expected);
+          );
+          expect(_lastPayload(), expected);
 
-        // true -> false: nothing changes until the next frame.
-        isAutomaticPointerInterceptorsEnabled = false;
-        expect(tester.binding.hasScheduledFrame, isFalse);
-        expect(_lastRegions(), expected);
-        tester.binding.scheduleFrame();
-        await tester.pump();
-        expect(_lastPayload(), isNull);
+          // true -> false: nothing changes until the next frame.
+          isAutomaticPointerInterceptorsEnabled = false;
+          expect(tester.binding.hasScheduledFrame, isFalse);
+          expect(_lastPayload(), expected);
+          tester.binding.scheduleFrame();
+          await tester.pump();
+          expect(_lastPayload(), isNull);
 
-        // false -> true: the next frame computes the regions again.
-        isAutomaticPointerInterceptorsEnabled = true;
-        expect(_lastPayload(), isNull);
-        tester.binding.scheduleFrame();
-        await tester.pump();
-        expect(_lastRegions(), expected);
+          // false -> true: the next frame computes the regions again.
+          isAutomaticPointerInterceptorsEnabled = true;
+          expect(_lastPayload(), isNull);
+          tester.binding.scheduleFrame();
+          await tester.pump();
+          expect(_lastPayload(), expected);
 
-        // Leave the flag off so that enablePass has something to restore.
-        isAutomaticPointerInterceptorsEnabled = false;
-        tester.binding.scheduleFrame();
-        await tester.pump();
-        expect(_lastPayload(), isNull);
-      },
-    );
+          // Leave the flag off so that the helper has something to restore.
+          isAutomaticPointerInterceptorsEnabled = false;
+          tester.binding.scheduleFrame();
+          await tester.pump();
+          expect(_lastPayload(), isNull);
+        },
+      );
+    }
   });
 
   testWidgets('platform view in a sliver scrolled out of view starts no group', (
@@ -779,7 +792,10 @@ void main() {
     final controller = ScrollController(initialScrollOffset: 300);
     addTearDown(controller.dispose);
 
-    Widget build({required bool grouped}) {
+    Widget build({
+      required bool grouped,
+      SliverPaintOrder paintOrder = SliverPaintOrder.firstIsTop,
+    }) {
       final slivers = <Widget>[
         // Occupies scroll offsets 0 to 200, entirely above the viewport.
         SliverToBoxAdapter(child: SizedBox(height: 200, child: _platformView(1))),
@@ -790,14 +806,18 @@ void main() {
         child: CustomScrollView(
           controller: controller,
           cacheExtent: 0,
+          paintOrder: paintOrder,
           slivers: grouped ? <Widget>[SliverMainAxisGroup(slivers: slivers)] : slivers,
         ),
       );
     }
 
     // The first sliver is laid out but not visible, so the viewport does not
-    // paint it.
+    // paint it, whichever sliver it paints on top.
     await tester.pumpWidget(build(grouped: false));
+    expect(_lastPayload(), equals(Float64List.fromList(<double>[2.0, 0.0])));
+    await tester.pumpWidget(build(grouped: false, paintOrder: SliverPaintOrder.lastIsTop));
+    expect(controller.offset, 300);
     expect(_lastPayload(), equals(Float64List.fromList(<double>[2.0, 0.0])));
 
     // Likewise, a SliverMainAxisGroup does not paint the slivers in it that
@@ -1230,7 +1250,7 @@ void main() {
     });
   });
 
-  testWidgets('platform view laid out in the cache extent of a reversed list starts no group', (
+  testWidgets('platform views laid out in the cache extent of a reversed list start no group', (
     WidgetTester tester,
   ) async {
     configureTestView(tester);
@@ -1284,6 +1304,37 @@ void main() {
           3.0,
           0.0,
           4.0,
+          1.0,
+          10.0,
+          20.0,
+          110.0,
+          70.0,
+        ]),
+      ),
+    );
+
+    // Scrolled by 300, platform views 2 to 5 are (partially) visible.
+    // Platform view 1 (at 700 to 900, below the viewport) is laid out in the
+    // cache extent before the visible items, and platform view 6 in the one
+    // after them, but neither is painted.
+    controller.jumpTo(300);
+    await tester.pump();
+    expect(find.byType(PlatformViewSurface, skipOffstage: false), findsNWidgets(6));
+    expect(
+      tester.getRect(find.byType(PlatformViewSurface, skipOffstage: false).first),
+      const Rect.fromLTWH(0, 700, 800, 200),
+    );
+    expect(
+      _lastPayload(),
+      equals(
+        Float64List.fromList(<double>[
+          2.0,
+          0.0,
+          3.0,
+          0.0,
+          4.0,
+          0.0,
+          5.0,
           1.0,
           10.0,
           20.0,
