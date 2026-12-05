@@ -40,6 +40,11 @@ PlatformViewRenderBox _platformView(
   );
 }
 
+void _setInvisiblePlatformViews(Set<int> invisibleIds) {
+  debugIsInvisiblePlatformViewOverride = invisibleIds.contains;
+  addTearDown(() => debugIsInvisiblePlatformViewOverride = null);
+}
+
 /// A box that fills its (tight) constraints and, when opaque, accepts pointer
 /// events everywhere, so it claims its bounds wherever it covers a platform
 /// view.
@@ -258,6 +263,19 @@ class _CountingHitTestBox extends RenderBox {
 
   @override
   bool hitTestSelf(Offset position) => true;
+}
+
+/// A proxy box that counts how many times its paint-order child visitor is
+/// called.
+class _CountingVisitChildrenBox extends RenderProxyBox {
+  _CountingVisitChildrenBox({RenderBox? child}) : super(child) {
+    registerHitTestRegionPaintOrderVisitor(this, (RenderObjectVisitor visitor) {
+      visitChildrenCount += 1;
+      visitChildren(visitor);
+    });
+  }
+
+  int visitChildrenCount = 0;
 }
 
 /// A proxy box that reports [clipRect] as its approximate paint clip for [child].
@@ -517,6 +535,7 @@ void main() {
     flushHitTestRegions(binding.rootPipelineOwner);
     isAutomaticPointerInterceptorsEnabled = initialInterceptorsEnabled;
     debugEnableHitTestRegionsOnAllPlatforms = false;
+    debugIsInvisiblePlatformViewOverride = null;
     binding.renderView.configuration = initialConfiguration;
   });
 
@@ -1924,6 +1943,260 @@ void main() {
       expect(attached2, <Float64List?>[null, expected2]);
       expect(debugLastHitTestRegionsFor(owner1), isNull);
       expect(debugLastHitTestRegionsFor(owner2), expected2);
+    });
+
+    test('invisible platform views skip the hit-test region walk and clear previously reported regions', () {
+      enableTimelineCollection();
+
+      expect(debugIsInvisiblePlatformViewOverride, isNull);
+      expect(isInvisiblePlatformView(999999), isFalse);
+
+      final invisibleIds = <int>{1};
+      _setInvisiblePlatformViews(invisibleIds);
+      expect(isInvisiblePlatformView(1), isTrue);
+      expect(isInvisiblePlatformView(2), isFalse);
+
+      final attached = <(ui.Scene, Float64List?)>[];
+      debugAttachHitTestRegionsToSceneOverride = (ui.Scene scene, Float64List? regions) {
+        attached.add((scene, regions));
+      };
+      addTearDown(() => debugAttachHitTestRegionsToSceneOverride = null);
+
+      const claim = Rect.fromLTWH(10, 20, 100, 50);
+      final PlatformViewRenderBox pv1 = _platformView(1);
+      final ignorer = RenderIgnorePointer(ignoring: false, child: _hitTarget());
+      final absorber = RenderAbsorbPointer(absorbing: false, child: ignorer);
+      var visualUpdates = 0;
+      final updateOwner = PipelineOwner(onNeedVisualUpdate: () => visualUpdates += 1);
+      final RenderStack updateRoot = _stack(<RenderBox>[
+        _at(const Rect.fromLTWH(0, 0, 300, 300), _platformView(1)),
+        _at(claim, absorber),
+      ]);
+      updateOwner.rootNode = updateRoot;
+      addTearDown(() {
+        updateOwner.rootNode = null;
+        updateOwner.dispose();
+      });
+      expect(hasAttachedPlatformViews(updateOwner), isFalse);
+      visualUpdates = 0;
+      ignorer.ignoring = true;
+      absorber.absorbing = true;
+      expect(visualUpdates, 0);
+
+      final RenderStack root = _stack(<RenderBox>[
+        _at(const Rect.fromLTWH(0, 0, 300, 300), pv1),
+        _at(claim, _hitTarget()),
+      ]);
+      final PipelineOwner owner = createViewOwner(root);
+
+      final Float64List expected = _payload(<(int, List<Rect>)>[
+        (1, <Rect>[claim]),
+      ]);
+      final Float64List expectedSwapped = _payload(<(int, List<Rect>)>[
+        (2, <Rect>[claim]),
+      ]);
+
+      // The platform view is opaque and attached, but marked invisible, so
+      // hasAttachedPlatformViews returns false, hit-test mutators do not
+      // request visual updates, and flushHitTestRegions / compositeFrame pay
+      // zero walk cost and attach null.
+      expect(attachedPlatformViewsFor(owner), <PlatformViewRenderBox>[pv1]);
+      expect(hasAttachedPlatformViews(owner), isFalse);
+
+      FlutterTimeline.debugReset();
+      flushOwner(owner);
+      expect(debugLastHitTestRegionsFor(owner), isNull);
+      expect(hitTestRegionTimelineCount(), 0);
+
+      attached.clear();
+      FlutterTimeline.debugReset();
+      compositeOwner(owner);
+      expect(debugLastHitTestRegionsFor(owner), isNull);
+      expect(attached.single.$2, isNull);
+      expect(hitTestRegionTimelineCount(), 0);
+
+      // Swapping the attached render box's controller to a visible viewId
+      // starts walking without detaching, and swapping back clears with zero
+      // walk cost.
+      pv1.controller = FakePlatformViewController(2);
+      expect(hasAttachedPlatformViews(owner), isTrue);
+      FlutterTimeline.debugReset();
+      flushOwner(owner);
+      expect(debugLastHitTestRegionsFor(owner), expectedSwapped);
+      expect(hitTestRegionTimelineCount(), 1);
+
+      pv1.controller = FakePlatformViewController(1);
+      expect(hasAttachedPlatformViews(owner), isFalse);
+      FlutterTimeline.debugReset();
+      flushOwner(owner);
+      expect(debugLastHitTestRegionsFor(owner), isNull);
+      expect(hitTestRegionTimelineCount(), 0);
+
+      // Once viewId 1 becomes visible, the pass walks and reports regions.
+      invisibleIds.remove(1);
+      expect(hasAttachedPlatformViews(owner), isTrue);
+      FlutterTimeline.debugReset();
+      flushOwner(owner);
+      expect(debugLastHitTestRegionsFor(owner), expected);
+      expect(hitTestRegionTimelineCount(), 1);
+
+      // Becoming invisible again clears with zero walk cost.
+      invisibleIds.add(1);
+      expect(hasAttachedPlatformViews(owner), isFalse);
+      FlutterTimeline.debugReset();
+      flushOwner(owner);
+      flushOwner(owner);
+      expect(debugLastHitTestRegionsFor(owner), isNull);
+      expect(hitTestRegionTimelineCount(), 0);
+
+      // The same zero-walk-cost short-circuit and clearing apply through
+      // flushViewHitTestRegions inside RenderView.compositeFrame.
+      invisibleIds.remove(1);
+      attached.clear();
+      FlutterTimeline.debugReset();
+      compositeOwner(owner);
+      expect(debugLastHitTestRegionsFor(owner), expected);
+      expect(attached.single.$2, expected);
+      expect(hitTestRegionTimelineCount(), 1);
+
+      invisibleIds.add(1);
+      attached.clear();
+      FlutterTimeline.debugReset();
+      compositeOwner(owner);
+      expect(debugLastHitTestRegionsFor(owner), isNull);
+      expect(attached.single.$2, isNull);
+      expect(hitTestRegionTimelineCount(), 0);
+    });
+
+    test('detaching the last visible platform view while an invisible view remains clears with zero walk cost', () {
+      enableTimelineCollection();
+      _setInvisiblePlatformViews(const <int>{1});
+
+      final events = <String>[];
+      final attached = <(ui.Scene, Float64List?)>[];
+      debugAttachHitTestRegionsToSceneOverride = (ui.Scene scene, Float64List? regions) {
+        events.add('attach');
+        attached.add((scene, regions));
+      };
+      addTearDown(() => debugAttachHitTestRegionsToSceneOverride = null);
+
+      const claimOverPv1 = Rect.fromLTWH(10, 10, 50, 50);
+      const claimOverPv2 = Rect.fromLTWH(10, 220, 80, 40);
+      final PlatformViewRenderBox pv1 = _platformView(1);
+      final PlatformViewRenderBox pv2 = _platformView(2);
+      final RenderStack root = _stack(<RenderBox>[
+        _at(const Rect.fromLTWH(0, 0, 200, 200), pv1),
+        _at(claimOverPv1, _hitTarget()),
+        _at(const Rect.fromLTWH(0, 200, 200, 200), pv2),
+        _at(claimOverPv2, _hitTarget()),
+      ]);
+      final PipelineOwner owner = createViewOwner(root, onRender: (_) => events.add('render'));
+      final Float64List expectedPv2 = _payload(<(int, List<Rect>)>[
+        (2, <Rect>[claimOverPv2]),
+      ]);
+
+      // Both views are attached, but only pv2 is visible, so the pass walks
+      // and attaches only pv2's group.
+      expect(attachedPlatformViewsFor(owner).toSet(), <PlatformViewRenderBox>{pv1, pv2});
+      expect(hasAttachedPlatformViews(owner), isTrue);
+      FlutterTimeline.debugReset();
+      compositeOwner(owner);
+      expect(events, <String>['attach', 'render']);
+      expect(debugLastHitTestRegionsFor(owner), expectedPv2);
+      expect(attached.single.$2, expectedPv2);
+      expect(hitTestRegionTimelineCount(), 1);
+
+      // Detaching pv2 leaves only invisible pv1 attached; compositeFrame()
+      // short-circuits with zero walk cost, clears cached regions, and
+      // attaches null to the rendered Scene.
+      root.remove(pv2);
+      expect(attachedPlatformViewsFor(owner), <PlatformViewRenderBox>[pv1]);
+      expect(hasAttachedPlatformViews(owner), isFalse);
+      events.clear();
+      attached.clear();
+      FlutterTimeline.debugReset();
+      compositeOwner(owner);
+      expect(events, <String>['attach', 'render']);
+      expect(debugLastHitTestRegionsFor(owner), isNull);
+      expect(attached.single.$2, isNull);
+      expect(hitTestRegionTimelineCount(), 0);
+
+      // A second compositeFrame() with only invisible pv1 still attached keeps
+      // zero walk cost and continues attaching null.
+      attached.clear();
+      FlutterTimeline.debugReset();
+      compositeOwner(owner);
+      expect(attached.single.$2, isNull);
+      expect(hitTestRegionTimelineCount(), 0);
+    });
+
+    test('multi-view compositeFrame skips views with only invisible platform views and keeps zero walk cost across hitTestBehavior toggles', () {
+      enableTimelineCollection();
+      _setInvisiblePlatformViews(const <int>{1});
+
+      const claim1 = Rect.fromLTWH(10, 20, 60, 40);
+      const claim2 = Rect.fromLTWH(30, 50, 70, 50);
+      final PlatformViewRenderBox pv1 = _platformView(1);
+      final PlatformViewRenderBox pv2 = _platformView(2);
+      final PipelineOwner owner1 = createViewOwner(
+        _stack(<RenderBox>[
+          _at(const Rect.fromLTWH(0, 0, 300, 300), pv1),
+          _at(claim1, _hitTarget()),
+        ]),
+        parent: binding.rootPipelineOwner,
+      );
+      final PipelineOwner owner2 = createViewOwner(
+        _stack(<RenderBox>[
+          _at(const Rect.fromLTWH(0, 0, 300, 300), pv2),
+          _at(claim2, _hitTarget()),
+        ]),
+        parent: binding.rootPipelineOwner,
+      );
+      final Float64List expected2 = _payload(<(int, List<Rect>)>[
+        (2, <Rect>[claim2]),
+      ]);
+
+      // Frame 1: only owner2 walks; owner1 has an attached invisible view and
+      // pays zero walk cost.
+      expect(attachedPlatformViewsFor(owner1), <PlatformViewRenderBox>[pv1]);
+      expect(hasAttachedPlatformViews(owner1), isFalse);
+      expect(attachedPlatformViewsFor(owner2), <PlatformViewRenderBox>[pv2]);
+      expect(hasAttachedPlatformViews(owner2), isTrue);
+      FlutterTimeline.debugReset();
+      binding.pumpCompleteFrame();
+      expect(hitTestRegionTimelineCount(), 1);
+      expect(debugLastHitTestRegionsFor(owner1), isNull);
+      expect(debugLastHitTestRegionsFor(owner2), expected2);
+
+      // Toggling hitTestBehavior on invisible pv1 updates attachedPlatformViews
+      // but keeps owner1 at zero walk cost on every flush and composite.
+      for (final (PlatformViewHitTestBehavior behavior, bool isAttached)
+          in const <(PlatformViewHitTestBehavior, bool)>[
+            (PlatformViewHitTestBehavior.transparent, false),
+            (PlatformViewHitTestBehavior.translucent, true),
+            (PlatformViewHitTestBehavior.opaque, true),
+          ]) {
+        pv1.hitTestBehavior = behavior;
+        expect(
+          attachedPlatformViewsFor(owner1),
+          isAttached ? <PlatformViewRenderBox>[pv1] : isEmpty,
+        );
+        expect(hasAttachedPlatformViews(owner1), isFalse);
+        FlutterTimeline.debugReset();
+        flushOwner(owner1);
+        compositeOwner(owner1);
+        expect(hitTestRegionTimelineCount(), 0);
+        expect(debugLastHitTestRegionsFor(owner1), isNull);
+      }
+
+      // Once owner2's visible view becomes transparent, a full multi-view frame
+      // runs zero walks while owner2 clears and owner1 stays silent.
+      pv2.hitTestBehavior = PlatformViewHitTestBehavior.transparent;
+      FlutterTimeline.debugReset();
+      binding.pumpCompleteFrame();
+      expect(hitTestRegionTimelineCount(), 0);
+      expect(debugLastHitTestRegionsFor(owner1), isNull);
+      expect(debugLastHitTestRegionsFor(owner2), isNull);
     });
   });
 
@@ -3584,6 +3857,110 @@ void main() {
         _payload(<(int, List<Rect>)>[
           (1, <Rect>[overlappingAbsorber]),
         ]),
+      );
+    });
+
+    test('computeHitTestRegions skips invisible platform views while keeping visible siblings', () {
+      _setInvisiblePlatformViews(const <int>{2, 4});
+
+      // A tree containing only invisible platform views produces null.
+      final RenderStack onlyInvisible = _stack(<RenderBox>[
+        _at(const Rect.fromLTWH(0, 0, 300, 300), _platformView(2)),
+        _at(const Rect.fromLTWH(20, 20, 80, 40), _hitTarget()),
+      ]);
+      layout(onlyInvisible);
+      expect(computeHitTestRegions(onlyInvisible), isNull);
+      expect(computeHitTestRegions(onlyInvisible, enableEarlyStop: false), isNull);
+
+      // Invisible platform views do not start a group or absorb claims meant
+      // for earlier visible platform views, and claims that only cover an
+      // invisible view are dropped.
+      const claimOverPv1AndPv2 = Rect.fromLTWH(120, 10, 50, 50);
+      const claimOnlyOverPv2 = Rect.fromLTWH(250, 10, 50, 50);
+      const claimOverPv3 = Rect.fromLTWH(10, 310, 50, 50);
+      final RenderStack mixed = _stack(<RenderBox>[
+        _at(const Rect.fromLTWH(0, 0, 200, 200), _platformView(1)),
+        _at(const Rect.fromLTWH(100, 0, 300, 200), _platformView(2)),
+        _at(claimOverPv1AndPv2, _hitTarget()),
+        _at(claimOnlyOverPv2, _hitTarget()),
+        _at(
+          const Rect.fromLTWH(0, 0, 200, 200),
+          RenderIgnorePointer(
+            child: _stack(<RenderBox>[_at(const Rect.fromLTWH(0, 0, 200, 200), _platformView(4))]),
+          ),
+        ),
+        _at(const Rect.fromLTWH(0, 300, 200, 200), _platformView(3)),
+        _at(claimOverPv3, _hitTarget()),
+      ]);
+      layout(mixed);
+      expect(
+        computeHitTestRegions(mixed),
+        _payload(<(int, List<Rect>)>[
+          (1, <Rect>[claimOverPv1AndPv2]),
+          (3, <Rect>[claimOverPv3]),
+        ]),
+      );
+    });
+
+    test('computeHitTestRegions handles invisible platform views as root, in detached subtrees, and alongside zero-size views', () {
+      _setInvisiblePlatformViews(const <int>{2, 5});
+
+      // Direct call with an invisible platform view as root returns null.
+      final PlatformViewRenderBox invisibleRoot = _platformView(2);
+      layout(invisibleRoot);
+      expect(computeHitTestRegions(invisibleRoot), isNull);
+
+      // Detached subtree (root.owner == null, so totalVisiblePlatformViews is null)
+      // still skips invisible platform views and reports visible siblings.
+      const detachedClaim = Rect.fromLTWH(20, 20, 60, 40);
+      final RenderStack detached = _stack(<RenderBox>[
+        _at(const Rect.fromLTWH(0, 0, 200, 200), _platformView(2)),
+        _at(const Rect.fromLTWH(0, 0, 200, 200), _platformView(1)),
+        _at(detachedClaim, _hitTarget()),
+      ]);
+      detached.layout(BoxConstraints.tight(const Size(400, 400)));
+      expect(detached.owner, isNull);
+      final Float64List? detachedRegions = computeHitTestRegions(detached);
+      expect(
+        detachedRegions,
+        _payload(<(int, List<Rect>)>[
+          (1, <Rect>[detachedClaim]),
+        ]),
+      );
+      expect(detachedRegions, equals(computeHitTestRegions(detached, enableEarlyStop: false)));
+
+      // A zero-size visible platform view alongside an invisible platform view
+      // produces null without asserting.
+      final RenderStack zeroVisibleWithInvisible = _stack(<RenderBox>[
+        _at(Rect.zero, _platformView(1)),
+        _at(const Rect.fromLTWH(0, 0, 200, 200), _platformView(2)),
+        _at(const Rect.fromLTWH(10, 10, 50, 50), _hitTarget()),
+      ]);
+      layout(zeroVisibleWithInvisible, phase: EnginePhase.composite);
+      expect(computeHitTestRegions(zeroVisibleWithInvisible), isNull);
+
+      // Zero-size invisible and zero-size visible platform views before a
+      // non-empty visible platform view do not drop or prematurely prune the
+      // later visible platform view.
+      const claimOverPv3 = Rect.fromLTWH(120, 120, 50, 50);
+      final RenderStack zeroViewsBeforeVisible = _stack(<RenderBox>[
+        _at(Rect.zero, _platformView(5)),
+        _at(Rect.zero, _platformView(1)),
+        _at(const Rect.fromLTWH(0, 0, 200, 200), _platformView(2)),
+        _at(const Rect.fromLTWH(100, 100, 200, 200), _platformView(3)),
+        _at(claimOverPv3, _hitTarget()),
+      ]);
+      layout(zeroViewsBeforeVisible, phase: EnginePhase.composite);
+      final Float64List? regions = computeHitTestRegions(zeroViewsBeforeVisible);
+      expect(
+        regions,
+        _payload(<(int, List<Rect>)>[
+          (3, <Rect>[claimOverPv3]),
+        ]),
+      );
+      expect(
+        regions,
+        equals(computeHitTestRegions(zeroViewsBeforeVisible, enableEarlyStop: false)),
       );
     });
   });
@@ -5267,6 +5644,118 @@ void main() {
       ], scale: 2.0);
       expect(regionsFor(root), expected);
       expect(computeHitTestRegions(binding.renderView, enableEarlyStop: false), expected);
+    });
+
+    test('early-stop pruning counts only visible attached platform views', () {
+      _setInvisiblePlatformViews(const <int>{2});
+
+      // Visible PV1 is followed by a clip-missed subtree, a full-cover box, a
+      // covered subtree, and an invisible attached PV2. Because
+      // totalVisiblePlatformViews counts only visible attached platform views
+      // (1), allPlatformViewsVisited() becomes true right after PV1 and prunes
+      // both subtrees without descending.
+      final inClippedSubtree = _CountingVisitChildrenBox(child: _hitTarget());
+      final afterFullCover = _CountingVisitChildrenBox(child: _hitTarget());
+      const fullCoverRect = Rect.fromLTWH(0, 0, 120, 120);
+      final RenderStack singleVisibleWithInvisible = _stack(<RenderBox>[
+        _at(const Rect.fromLTWH(0, 0, 100, 100), _platformView(1)),
+        _at(
+          const Rect.fromLTWH(0, 0, 400, 400),
+          _TestClipRectBox(
+            clipRect: const Rect.fromLTWH(200, 200, 100, 100),
+            child: inClippedSubtree,
+          ),
+        ),
+        _at(fullCoverRect, _hitTarget()),
+        _at(const Rect.fromLTWH(10, 10, 50, 50), afterFullCover),
+        _at(const Rect.fromLTWH(300, 0, 100, 100), _platformView(2)),
+      ]);
+
+      layout(singleVisibleWithInvisible, phase: EnginePhase.composite);
+      expect(attachedPlatformViewsFor(binding.rootPipelineOwner), hasLength(2));
+
+      inClippedSubtree.visitChildrenCount = 0;
+      afterFullCover.visitChildrenCount = 0;
+      final Float64List? withEarlyStop = computeHitTestRegions(singleVisibleWithInvisible);
+      expect(
+        withEarlyStop,
+        _payload(<(int, List<Rect>)>[
+          (1, <Rect>[fullCoverRect]),
+        ]),
+      );
+      expect(inClippedSubtree.visitChildrenCount, 0);
+      expect(afterFullCover.visitChildrenCount, 0);
+
+      // With early-stop disabled, both subtrees are traversed while yielding
+      // the exact same payload.
+      expect(
+        computeHitTestRegions(singleVisibleWithInvisible, enableEarlyStop: false),
+        equals(withEarlyStop),
+      );
+      expect(inClippedSubtree.visitChildrenCount, 1);
+      expect(afterFullCover.visitChildrenCount, 1);
+
+      // An invisible platform view painted before a visible view must not
+      // increment visitedVisiblePlatformViews and prematurely prune a later
+      // visible platform view.
+      const claimOverPv3 = Rect.fromLTWH(210, 210, 40, 40);
+      final RenderStack invisibleBeforeTwoVisible = _stack(<RenderBox>[
+        _at(const Rect.fromLTWH(300, 0, 100, 100), _platformView(2)),
+        _at(const Rect.fromLTWH(0, 0, 100, 100), _platformView(1)),
+        _at(fullCoverRect, _hitTarget()),
+        _at(
+          const Rect.fromLTWH(0, 0, 400, 400),
+          _stack(<RenderBox>[
+            _at(const Rect.fromLTWH(200, 200, 100, 100), _platformView(3)),
+            _at(claimOverPv3, _hitTarget()),
+          ]),
+        ),
+      ]);
+
+      layout(invisibleBeforeTwoVisible, phase: EnginePhase.composite);
+      expect(attachedPlatformViewsFor(binding.rootPipelineOwner), hasLength(3));
+      final Float64List? twoVisibleRegions = computeHitTestRegions(invisibleBeforeTwoVisible);
+      expect(
+        twoVisibleRegions,
+        _payload(<(int, List<Rect>)>[
+          (1, <Rect>[fullCoverRect]),
+          (3, <Rect>[claimOverPv3]),
+        ]),
+      );
+      expect(
+        twoVisibleRegions,
+        equals(computeHitTestRegions(invisibleBeforeTwoVisible, enableEarlyStop: false)),
+      );
+    });
+
+    test('explicit totalVisiblePlatformViews: 0 short-circuits without recounting when enableEarlyStop is true', () {
+      var visibilityChecks = 0;
+      debugIsInvisiblePlatformViewOverride = (int viewId) {
+        visibilityChecks += 1;
+        return viewId == 1;
+      };
+      addTearDown(() => debugIsInvisiblePlatformViewOverride = null);
+
+      final countedChild = _CountingVisitChildrenBox(child: _hitTarget());
+      final RenderStack root = _stack(<RenderBox>[
+        _at(const Rect.fromLTWH(0, 0, 100, 100), _platformView(1)),
+        _at(const Rect.fromLTWH(10, 10, 50, 50), countedChild),
+      ]);
+      layout(root, phase: EnginePhase.composite);
+      expect(attachedPlatformViewsFor(binding.rootPipelineOwner), hasLength(1));
+
+      countedChild.visitChildrenCount = 0;
+      visibilityChecks = 0;
+      expect(computeHitTestRegions(root, totalVisiblePlatformViews: 0), isNull);
+      expect(countedChild.visitChildrenCount, 0);
+      expect(visibilityChecks, 0);
+
+      expect(
+        computeHitTestRegions(root, enableEarlyStop: false, totalVisiblePlatformViews: 0),
+        isNull,
+      );
+      expect(countedChild.visitChildrenCount, 1);
+      expect(visibilityChecks, 1);
     });
   });
 }

@@ -25,10 +25,12 @@ void main() {
 }
 
 const String _platformViewType = 'test-hit-test-proxy-platform-view';
+const String _invisiblePlatformViewType = 'test-hit-test-proxy-invisible-platform-view';
 
 // Platform view ids used throughout the tests.
 const int _pv1 = 1;
 const int _pv2 = 2;
+const int _pv3 = 3;
 const int _unknownViewId = 99;
 
 // Geometry in CSS (logical) pixels. Each test multiplies these by the device
@@ -54,13 +56,20 @@ const ui.Offset _cornerPoint = ui.Offset(350, 250);
 Future<void> testMain() async {
   setUpUnitTests(withImplicitView: true, setUpTestViewDimensions: false);
 
+  DomElement createPlatformViewDiv(int viewId) {
+    return createDomHTMLDivElement()
+      ..id = 'view-$viewId'
+      ..style.width = '100%'
+      ..style.height = '100%';
+  }
+
   setUp(() {
-    ui_web.platformViewRegistry.registerViewFactory(_platformViewType, (int viewId) {
-      return createDomHTMLDivElement()
-        ..id = 'view-$viewId'
-        ..style.width = '100%'
-        ..style.height = '100%';
-    });
+    ui_web.platformViewRegistry.registerViewFactory(_platformViewType, createPlatformViewDiv);
+    ui_web.platformViewRegistry.registerViewFactory(
+      _invisiblePlatformViewType,
+      createPlatformViewDiv,
+      isVisible: false,
+    );
   });
 
   tearDown(() {
@@ -1004,6 +1013,614 @@ Future<void> testMain() async {
     },
   );
 
+  ui.Scene buildUniformPlatformViewsScene(List<int> viewIds) {
+    return _buildPlatformViewsScene(<(int, ui.Rect)>[for (final id in viewIds) (id, _pv1Rect)], 1);
+  }
+
+  test('does not emit hit-test proxies for isVisible: false platform views', () async {
+    EngineFlutterDisplay.instance.debugOverrideDevicePixelRatio(1);
+    await createPlatformView(_pv1, _platformViewType);
+    await createPlatformView(_pv3, _invisiblePlatformViewType);
+
+    expect(ui_web.isPlatformViewInvisible(_pv1), isFalse);
+    expect(ui_web.isPlatformViewInvisible(_pv3), isTrue);
+    expect(ui_web.isPlatformViewInvisible(_unknownViewId), isFalse);
+
+    // A scene containing only an invisible platform view emits no proxy even
+    // when hit-test regions target its viewId.
+    await _renderWithHitTestRegions(
+      buildUniformPlatformViewsScene(<int>[_pv3]),
+      _payload(<(int, List<ui.Rect>)>[
+        (_pv3, <ui.Rect>[_barrierRect]),
+      ], 1),
+    );
+    expect(_proxies(), isEmpty);
+    expect(_sceneChildren(), <String>['pv-$_pv3']);
+
+    // In a scene with an invisible platform view followed by a visible sibling,
+    // only the visible platform view receives a proxy (and the leading
+    // invisible view's rects are dropped because no visible view precedes it).
+    await _renderWithHitTestRegions(
+      buildUniformPlatformViewsScene(<int>[_pv3, _pv1]),
+      _payload(<(int, List<ui.Rect>)>[
+        (_pv3, <ui.Rect>[_barrierRect]),
+        (_pv1, <ui.Rect>[_dialogRect]),
+      ], 1),
+    );
+    expect(_sceneChildren(), <String>['pv-$_pv3', 'pv-$_pv1', 'proxy']);
+    _expectSingleProxyRects(<ui.Rect>[_dialogRect]);
+  });
+
+  test('merges hit-test regions of skipped isVisible: false platform views into the preceding visible platform view', () async {
+    EngineFlutterDisplay.instance.debugOverrideDevicePixelRatio(1);
+    await createPlatformView(_pv1, _platformViewType);
+    await createPlatformView(_pv2, _invisiblePlatformViewType);
+    await createPlatformView(_pv3, _invisiblePlatformViewType);
+
+    // When a visible platform view has rects and is followed by an invisible
+    // platform view whose group also has rects (for example if async 'create'
+    // completed after the framework walk), the skipped view's rects merge
+    // into the preceding visible platform view's proxy.
+    await _renderWithHitTestRegions(
+      buildUniformPlatformViewsScene(<int>[_pv1, _pv2, _pv3]),
+      _payload(<(int, List<ui.Rect>)>[
+        (_pv1, <ui.Rect>[_barrierRect]),
+        (_pv2, <ui.Rect>[_dialogRect]),
+        (_pv3, <ui.Rect>[_pv2Rect]),
+      ], 1),
+    );
+    expect(_sceneChildren(), <String>['pv-$_pv1', 'proxy', 'pv-$_pv2', 'pv-$_pv3']);
+    _expectSingleProxyRects(<ui.Rect>[_barrierRect, _dialogRect, _pv2Rect]);
+
+    // Even when the preceding visible platform view had no rects of its own,
+    // rects from a following skipped invisible view create a proxy right
+    // after that visible platform view.
+    await _renderWithHitTestRegions(
+      buildUniformPlatformViewsScene(<int>[_pv1, _pv2]),
+      _payload(<(int, List<ui.Rect>)>[
+        (_pv1, <ui.Rect>[]),
+        (_pv2, <ui.Rect>[_dialogRect]),
+      ], 1),
+    );
+    expect(_sceneChildren(), <String>['pv-$_pv1', 'proxy', 'pv-$_pv2']);
+    _expectSingleProxyRects(<ui.Rect>[_dialogRect]);
+  });
+
+  test(
+    'disposing and recreating platform views with flipped isVisible updates hit-test proxies',
+    () async {
+      EngineFlutterDisplay.instance.debugOverrideDevicePixelRatio(1);
+      await createPlatformView(_pv1, _platformViewType);
+      await createPlatformView(_pv3, _invisiblePlatformViewType);
+
+      await _renderWithHitTestRegions(
+        buildUniformPlatformViewsScene(<int>[_pv3, _pv1]),
+        _payload(<(int, List<ui.Rect>)>[
+          (_pv3, <ui.Rect>[_barrierRect]),
+          (_pv1, <ui.Rect>[_dialogRect]),
+        ], 1),
+      );
+      expect(_sceneChildren(), <String>['pv-$_pv3', 'pv-$_pv1', 'proxy']);
+      _expectSingleProxyRects(<ui.Rect>[_dialogRect]);
+
+      // Disposing the invisible view and rendering without it keeps _pv1's proxy
+      // intact even when stale regions still reference _pv3.
+      await disposePlatformView(_pv3);
+      await _renderWithHitTestRegions(
+        buildUniformPlatformViewsScene(<int>[_pv1]),
+        _payload(<(int, List<ui.Rect>)>[
+          (_pv3, <ui.Rect>[_barrierRect]),
+          (_pv1, <ui.Rect>[_dialogRect]),
+        ], 1),
+      );
+      expect(_sceneChildren(), <String>['pv-$_pv1', 'proxy']);
+      _expectSingleProxyRects(<ui.Rect>[_dialogRect]);
+
+      // Recreating _pv3 with a visible factory allows proxies for it, while
+      // recreating _pv1 with an invisible factory removes its own proxy and
+      // merges its rects into the preceding visible _pv3 proxy.
+      await createPlatformView(_pv3, _platformViewType);
+      expect(ui_web.isPlatformViewInvisible(_pv3), isFalse);
+
+      await disposePlatformView(_pv1);
+      await createPlatformView(_pv1, _invisiblePlatformViewType);
+      expect(ui_web.isPlatformViewInvisible(_pv1), isTrue);
+
+      await _renderWithHitTestRegions(
+        buildUniformPlatformViewsScene(<int>[_pv3, _pv1]),
+        _payload(<(int, List<ui.Rect>)>[
+          (_pv3, <ui.Rect>[_pv2Rect]),
+          (_pv1, <ui.Rect>[_barrierRect]),
+        ], 1),
+      );
+      expect(_sceneChildren(), <String>['pv-$_pv3', 'proxy', 'pv-$_pv1']);
+      _expectSingleProxyRects(<ui.Rect>[_pv2Rect, _barrierRect]);
+    },
+  );
+
+  test('reordered scenes, omitted visible views, and unchanged-payload visibility flips preserve hit-test proxy order', () async {
+    EngineFlutterDisplay.instance.debugOverrideDevicePixelRatio(1);
+    await createPlatformView(_pv1, _platformViewType);
+    await createPlatformView(_pv2, _invisiblePlatformViewType);
+    await createPlatformView(_pv3, _platformViewType);
+
+    // Reordered scene with both visible views in the payload: _pv3 keeps its
+    // own proxy in scene order while invisible _pv2 merges into _pv1.
+    await _renderWithHitTestRegions(
+      buildUniformPlatformViewsScene(<int>[_pv3, _pv1, _pv2]),
+      _payload(<(int, List<ui.Rect>)>[
+        (_pv1, <ui.Rect>[_barrierRect]),
+        (_pv2, <ui.Rect>[_dialogRect]),
+        (_pv3, <ui.Rect>[_pv2Rect]),
+      ], 1),
+    );
+    expect(_sceneChildren(), <String>['pv-$_pv3', 'proxy', 'pv-$_pv1', 'proxy', 'pv-$_pv2']);
+    List<DomElement> proxies = _proxies();
+    _expectProxyRects(proxies[0], <ui.Rect>[_pv2Rect]);
+    _expectProxyRects(proxies[1], <ui.Rect>[_barrierRect, _dialogRect]);
+
+    // When invisible _pv2 follows _pv3 in scene order ([_pv3, _pv2, _pv1]) but
+    // follows _pv1 in payload order, pre-rasterize skipping merges _pv2 into
+    // _pv1 rather than post-rasterize scene predecessor _pv3.
+    await _renderWithHitTestRegions(
+      buildUniformPlatformViewsScene(<int>[_pv3, _pv2, _pv1]),
+      _payload(<(int, List<ui.Rect>)>[
+        (_pv1, <ui.Rect>[_barrierRect]),
+        (_pv2, <ui.Rect>[_dialogRect]),
+        (_pv3, <ui.Rect>[_pv2Rect]),
+      ], 1),
+    );
+    expect(_sceneChildren(), <String>['pv-$_pv3', 'proxy', 'pv-$_pv2', 'pv-$_pv1', 'proxy']);
+    proxies = _proxies();
+    _expectProxyRects(proxies[0], <ui.Rect>[_pv2Rect]);
+    _expectProxyRects(proxies[1], <ui.Rect>[_barrierRect, _dialogRect]);
+
+    // Scene order has visible _pv3 (omitted from payload) before visible
+    // _pv1 and invisible _pv2. Payload order merges _pv2 into _pv1, places
+    // the merged proxy after _pv1, and creates no proxy for _pv3 or _pv2.
+    final Float64List payload = _payload(<(int, List<ui.Rect>)>[
+      (_pv1, <ui.Rect>[_barrierRect]),
+      (_pv2, <ui.Rect>[_dialogRect]),
+    ], 1);
+    await _renderWithHitTestRegions(
+      buildUniformPlatformViewsScene(<int>[_pv3, _pv1, _pv2]),
+      payload,
+    );
+    expect(_sceneChildren(), <String>['pv-$_pv3', 'pv-$_pv1', 'proxy', 'pv-$_pv2']);
+    _expectSingleProxyRects(<ui.Rect>[_barrierRect, _dialogRect]);
+
+    // Flipping _pv2 to visible and re-submitting the exact same Float64List
+    // payload instance invalidates _mergedHitTestRectsCache and emits
+    // separate proxies for _pv1 and _pv2.
+    await disposePlatformView(_pv2);
+    await createPlatformView(_pv2, _platformViewType);
+    await _renderWithHitTestRegions(
+      buildUniformPlatformViewsScene(<int>[_pv3, _pv1, _pv2]),
+      payload,
+    );
+    expect(_sceneChildren(), <String>['pv-$_pv3', 'pv-$_pv1', 'proxy', 'pv-$_pv2', 'proxy']);
+    proxies = _proxies();
+    _expectProxyRects(proxies[0], <ui.Rect>[_barrierRect]);
+    _expectProxyRects(proxies[1], <ui.Rect>[_dialogRect]);
+  });
+
+  for (final (String description, void Function(int viewId) pruneView)
+      in <(String, void Function(int viewId))>[
+        ('cleared from the PlatformViewManager', PlatformViewManager.instance.clearPlatformView),
+        (
+          'disposed by the embedder',
+          (int viewId) =>
+              renderer.rasterizers[implicitView.viewId]!.viewEmbedder.disposeView(viewId),
+        ),
+      ]) {
+    test('pruning a visible view $description mid-composition skips surviving isVisible: false '
+        'views when re-merging rects', () async {
+      EngineFlutterDisplay.instance.debugOverrideDevicePixelRatio(1);
+
+      // Case 1: only an invisible view (_pv2) precedes pruned visible _pv3.
+      // _pv2 must never receive _pv3's re-merged rects.
+      await createPlatformView(_pv2, _invisiblePlatformViewType);
+      await createPlatformView(_pv3, _platformViewType);
+
+      final _HoldingViewRasterizer holdingRasterizer = _installHoldingRasterizer();
+      final ui.Scene scene1 = buildUniformPlatformViewsScene(<int>[_pv2, _pv3]);
+      addTearDown(scene1.dispose);
+      await _renderDuringRasterize(
+        holdingRasterizer,
+        scene1,
+        _payload(<(int, List<ui.Rect>)>[
+          (_pv3, <ui.Rect>[_cornerRect]),
+        ], 1),
+        () async => pruneView(_pv3),
+      );
+
+      expect(_sceneChildren(), <String>['pv-$_pv2']);
+      expect(_proxies(), isEmpty);
+
+      // Case 2: visible _pv1 -> surviving invisible _pv2 -> pruned visible _pv3.
+      // _pv3's rects must skip _pv2 and merge into _pv1.
+      await disposePlatformView(_pv3);
+      await createPlatformView(_pv1, _platformViewType);
+      await createPlatformView(_pv3, _platformViewType);
+
+      final ui.Scene scene2 = _buildPlatformViewsScene(<(int, ui.Rect)>[
+        (_pv1, _pv1Rect),
+        (_pv2, _pv2Rect),
+        (_pv3, _pv2Rect),
+      ], 1);
+      addTearDown(scene2.dispose);
+      await _renderDuringRasterize(
+        holdingRasterizer,
+        scene2,
+        _payload(<(int, List<ui.Rect>)>[
+          (_pv1, <ui.Rect>[_dialogRect]),
+          (_pv3, <ui.Rect>[_cornerRect]),
+        ], 1),
+        () async => pruneView(_pv3),
+      );
+
+      expect(_sceneChildren(), <String>['pv-$_pv1', 'proxy', 'pv-$_pv2']);
+      _expectSingleProxyRects(<ui.Rect>[_dialogRect, _cornerRect]);
+      expect(_elementAt(_cornerPoint), _singleProxy().children.toList().last);
+    });
+  }
+
+  test('flipping a view to isVisible: false during async rasterize() prunes its proxy without '
+      'disposing the platform view', () async {
+    EngineFlutterDisplay.instance.debugOverrideDevicePixelRatio(1);
+    await createPlatformView(_pv1, _platformViewType);
+    await createPlatformView(_pv2, _platformViewType);
+    const frameSize = ui.Size(400, 300);
+
+    final Float64List regions = _payload(<(int, List<ui.Rect>)>[
+      (_pv1, <ui.Rect>[_dialogRect]),
+      (_pv2, <ui.Rect>[_cornerRect]),
+    ], 1);
+
+    final _HoldingViewRasterizer holdingRasterizer = _installHoldingRasterizer();
+    final ui.Scene initialScene = _buildPlatformViewsScene(<(int, ui.Rect)>[
+      (_pv1, _pv1Rect),
+      (_pv2, _pv2Rect),
+    ], 1);
+    addTearDown(initialScene.dispose);
+    ui_web.setSceneHitTestRegions(initialScene, regions);
+    await renderer.renderScene(initialScene, implicitView, size: frameSize);
+    expect(_sceneChildren(), <String>['pv-$_pv1', 'proxy', 'pv-$_pv2', 'proxy']);
+    final DomElement oldPv2Proxy = _proxies()[1];
+
+    // Frame 2 starts with _pv2 visible, then _pv2 is disposed and recreated as
+    // isVisible: false while rasterize() awaits (so knowsViewId(_pv2) stays true).
+    final ui.Scene nextScene = _buildPlatformViewsScene(<(int, ui.Rect)>[
+      (_pv1, _pv1Rect),
+      (_pv2, _pv2Rect),
+    ], 1);
+    addTearDown(nextScene.dispose);
+    await _renderDuringRasterize(holdingRasterizer, nextScene, regions, () async {
+      await disposePlatformView(_pv2);
+      await createPlatformView(_pv2, _invisiblePlatformViewType);
+      expect(PlatformViewManager.instance.knowsViewId(_pv2), isTrue);
+      expect(PlatformViewManager.instance.isInvisible(_pv2), isTrue);
+    });
+
+    // _pv2 remains mounted, its old DOM proxy is removed, and its rects merge
+    // into _pv1's proxy.
+    expect(_sceneChildren(), <String>['pv-$_pv1', 'proxy', 'pv-$_pv2']);
+    _expectSingleProxyRects(<ui.Rect>[_dialogRect, _cornerRect]);
+    expect(oldPv2Proxy.isConnected, isFalse);
+    expect(_elementAt(_cornerPoint), _singleProxy().children.toList().last);
+  });
+
+  for (final (
+        String description,
+        Future<void> Function() mutatePv2,
+        List<String> expectedSceneChildren,
+      )
+      in <(String, Future<void> Function(), List<String>)>[
+        (
+          'cleared from the PlatformViewManager',
+          () async => PlatformViewManager.instance.clearPlatformView(_pv2),
+          <String>['pv-$_pv1', 'proxy'],
+        ),
+        (
+          'flipped to isVisible: false',
+          () async {
+            await disposePlatformView(_pv2);
+            await createPlatformView(_pv2, _invisiblePlatformViewType);
+          },
+          <String>['pv-$_pv1', 'proxy', 'pv-$_pv2'],
+        ),
+      ]) {
+    test('reuses unclaimed preceding proxy without reinserting it when a view is $description '
+        'during async rasterize()', () async {
+      EngineFlutterDisplay.instance.debugOverrideDevicePixelRatio(1);
+      await createPlatformView(_pv1, _platformViewType);
+      await createPlatformView(_pv2, _platformViewType);
+      const frameSize = ui.Size(400, 300);
+
+      final _HoldingViewRasterizer holdingRasterizer = _installHoldingRasterizer();
+      final ui.Scene frame1 = _buildPlatformViewsScene(<(int, ui.Rect)>[
+        (_pv1, _pv1Rect),
+        (_pv2, _pv2Rect),
+      ], 1);
+      addTearDown(frame1.dispose);
+      ui_web.setSceneHitTestRegions(
+        frame1,
+        _payload(<(int, List<ui.Rect>)>[
+          (_pv1, <ui.Rect>[_dialogRect]),
+          (_pv2, <ui.Rect>[_cornerRect]),
+        ], 1),
+      );
+      await renderer.renderScene(frame1, implicitView, size: frameSize);
+      expect(_sceneChildren(), <String>['pv-$_pv1', 'proxy', 'pv-$_pv2', 'proxy']);
+      final List<DomElement> initialProxies = _proxies();
+      final DomElement oldPv1Proxy = initialProxies[0];
+      final DomElement oldPv2Proxy = initialProxies[1];
+
+      // Frame 2 omits rects for _pv1 before rasterization, leaving _pv1's
+      // previous proxy entry unclaimed in _activeComposition until _pv2 is
+      // pruned post-rasterization and re-merged into _pv1.
+      final ui.Scene frame2 = _buildPlatformViewsScene(<(int, ui.Rect)>[
+        (_pv1, _pv1Rect),
+        (_pv2, _pv2Rect),
+      ], 1);
+      addTearDown(frame2.dispose);
+      final records = <_DomMutationRecord>[];
+      final _DomMutationObserver observer = _createDomMutationObserver(records);
+      addTearDown(() => observer.disconnect());
+      await _renderDuringRasterize(
+        holdingRasterizer,
+        frame2,
+        _payload(<(int, List<ui.Rect>)>[
+          (_pv1, <ui.Rect>[]),
+          (_pv2, <ui.Rect>[_cornerRect]),
+        ], 1),
+        () async {
+          observer.observe(
+            holdingRasterizer.sceneElement,
+            <String, Object>{'childList': true}.toJSAnyDeep,
+          );
+          await mutatePv2();
+        },
+      );
+
+      records.addAll(observer.takeRecords());
+      expect(_sceneChildren(), expectedSceneChildren);
+      expect(oldPv2Proxy.isConnected, isFalse);
+      expect(oldPv1Proxy.isConnected, isTrue);
+      expect(_singleProxy(), oldPv1Proxy);
+      _expectSingleProxyRects(<ui.Rect>[_cornerRect]);
+      expect(_elementAt(_cornerPoint), oldPv1Proxy.children.single);
+      expect(
+        records.where((_DomMutationRecord record) => record.removedNodes.contains(oldPv1Proxy)),
+        isEmpty,
+        reason: 'Expected existing _pv1 proxy not to be detached from sceneHost.',
+      );
+      expect(
+        records.where((_DomMutationRecord record) => record.addedNodes.contains(oldPv1Proxy)),
+        isEmpty,
+        reason: 'Expected existing _pv1 proxy not to be reinserted into sceneHost.',
+      );
+    });
+  }
+
+  test('preserves paint order when one view flips to isVisible: false and a later view is cleared '
+      'during the same async rasterize()', () async {
+    EngineFlutterDisplay.instance.debugOverrideDevicePixelRatio(1);
+    await createPlatformView(_pv1, _platformViewType);
+    await createPlatformView(_pv2, _platformViewType);
+    await createPlatformView(_pv3, _platformViewType);
+
+    final _HoldingViewRasterizer holdingRasterizer = _installHoldingRasterizer();
+    final ui.Scene scene = _buildPlatformViewsScene(<(int, ui.Rect)>[
+      (_pv1, _pv1Rect),
+      (_pv2, _pv2Rect),
+      (_pv3, _pv2Rect),
+    ], 1);
+    addTearDown(scene.dispose);
+    await _renderDuringRasterize(
+      holdingRasterizer,
+      scene,
+      _payload(<(int, List<ui.Rect>)>[
+        (_pv1, <ui.Rect>[_barrierRect]),
+        (_pv2, <ui.Rect>[_dialogRect]),
+        (_pv3, <ui.Rect>[_cornerRect]),
+      ], 1),
+      () async {
+        await disposePlatformView(_pv2);
+        await createPlatformView(_pv2, _invisiblePlatformViewType);
+        PlatformViewManager.instance.clearPlatformView(_pv3);
+        expect(PlatformViewManager.instance.knowsViewId(_pv2), isTrue);
+        expect(PlatformViewManager.instance.isInvisible(_pv2), isTrue);
+        expect(PlatformViewManager.instance.knowsViewId(_pv3), isFalse);
+      },
+    );
+
+    expect(_sceneChildren(), <String>['pv-$_pv1', 'proxy', 'pv-$_pv2']);
+    _expectSingleProxyRects(<ui.Rect>[_barrierRect, _dialogRect, _cornerRect]);
+    expect(_elementAt(_dialogPoint), _singleProxy().children.toList()[1]);
+    expect(_elementAt(_cornerPoint), _singleProxy().children.toList()[2]);
+  });
+
+  test(
+    'flipping the only visible view to isVisible: false during async rasterize() drops its proxy '
+    'and leaves invisible views mounted',
+    () async {
+      EngineFlutterDisplay.instance.debugOverrideDevicePixelRatio(1);
+      await createPlatformView(_pv1, _platformViewType);
+      const frameSize = ui.Size(400, 300);
+      final Float64List regions = _payload(<(int, List<ui.Rect>)>[
+        (_pv1, <ui.Rect>[_dialogRect]),
+      ], 1);
+      final _HoldingViewRasterizer holdingRasterizer = _installHoldingRasterizer();
+
+      // Sole platform view flipping invisible on a same-order frame.
+      final ui.Scene soleInitial = _buildPlatformViewsScene(<(int, ui.Rect)>[(_pv1, _pv1Rect)], 1);
+      addTearDown(soleInitial.dispose);
+      ui_web.setSceneHitTestRegions(soleInitial, regions);
+      await renderer.renderScene(soleInitial, implicitView, size: frameSize);
+      expect(_sceneChildren(), <String>['pv-$_pv1', 'proxy']);
+      final DomElement oldSoleProxy = _singleProxy();
+
+      final ui.Scene soleNext = _buildPlatformViewsScene(<(int, ui.Rect)>[(_pv1, _pv1Rect)], 1);
+      addTearDown(soleNext.dispose);
+      await _renderDuringRasterize(holdingRasterizer, soleNext, regions, () async {
+        await disposePlatformView(_pv1);
+        await createPlatformView(_pv1, _invisiblePlatformViewType);
+      });
+      expect(_sceneChildren(), <String>['pv-$_pv1']);
+      expect(_proxies(), isEmpty);
+      expect(oldSoleProxy.isConnected, isFalse);
+
+      // Visible view preceded only by an already-invisible view must not leak
+      // rects onto the invisible sibling when it flips to isVisible: false.
+      await disposePlatformView(_pv1);
+      await createPlatformView(_pv1, _platformViewType);
+      await createPlatformView(_pv2, _invisiblePlatformViewType);
+      final ui.Scene pairInitial = _buildPlatformViewsScene(<(int, ui.Rect)>[
+        (_pv2, _pv2Rect),
+        (_pv1, _pv1Rect),
+      ], 1);
+      addTearDown(pairInitial.dispose);
+      ui_web.setSceneHitTestRegions(pairInitial, regions);
+      await renderer.renderScene(pairInitial, implicitView, size: frameSize);
+      expect(_sceneChildren(), <String>['pv-$_pv2', 'pv-$_pv1', 'proxy']);
+      final DomElement oldPairProxy = _singleProxy();
+
+      final ui.Scene pairNext = _buildPlatformViewsScene(<(int, ui.Rect)>[
+        (_pv2, _pv2Rect),
+        (_pv1, _pv1Rect),
+      ], 1);
+      addTearDown(pairNext.dispose);
+      await _renderDuringRasterize(holdingRasterizer, pairNext, regions, () async {
+        await disposePlatformView(_pv1);
+        await createPlatformView(_pv1, _invisiblePlatformViewType);
+      });
+      expect(_sceneChildren(), <String>['pv-$_pv2', 'pv-$_pv1']);
+      expect(_proxies(), isEmpty);
+      expect(oldPairProxy.isConnected, isFalse);
+    },
+  );
+
+  test('preserves paint order when a view is pruned and a later view flips to isVisible: false '
+      'during the same async rasterize()', () async {
+    EngineFlutterDisplay.instance.debugOverrideDevicePixelRatio(1);
+    await createPlatformView(_pv1, _platformViewType);
+    final _HoldingViewRasterizer holdingRasterizer = _installHoldingRasterizer();
+    final Float64List regions = _payload(<(int, List<ui.Rect>)>[
+      (_pv1, <ui.Rect>[_barrierRect]),
+      (_pv2, <ui.Rect>[_dialogRect]),
+      (_pv3, <ui.Rect>[_cornerRect]),
+    ], 1);
+
+    for (final prunePv2 in <void Function()>[
+      () => PlatformViewManager.instance.clearPlatformView(_pv2),
+      () => holdingRasterizer.viewEmbedder.disposeView(_pv2),
+    ]) {
+      await disposePlatformView(_pv2);
+      await disposePlatformView(_pv3);
+      await createPlatformView(_pv2, _platformViewType);
+      await createPlatformView(_pv3, _platformViewType);
+
+      final ui.Scene scene = _buildPlatformViewsScene(<(int, ui.Rect)>[
+        (_pv1, _pv1Rect),
+        (_pv2, _pv2Rect),
+        (_pv3, _pv2Rect),
+      ], 1);
+      addTearDown(scene.dispose);
+      await _renderDuringRasterize(holdingRasterizer, scene, regions, () async {
+        prunePv2();
+        await disposePlatformView(_pv3);
+        await createPlatformView(_pv3, _invisiblePlatformViewType);
+      });
+
+      expect(_sceneChildren(), <String>['pv-$_pv1', 'proxy', 'pv-$_pv3']);
+      _expectSingleProxyRects(<ui.Rect>[_barrierRect, _dialogRect, _cornerRect]);
+      expect(_elementAt(_dialogPoint), _singleProxy().children.toList()[1]);
+      expect(_elementAt(_cornerPoint), _singleProxy().children.toList()[2]);
+    }
+  });
+
+  test('inserts a new proxy before a surviving isVisible: false view when a later view is disposed '
+      'mid-composition and the preceding visible view has no rects', () async {
+    EngineFlutterDisplay.instance.debugOverrideDevicePixelRatio(1);
+    await createPlatformView(_pv1, _platformViewType);
+    await createPlatformView(_pv2, _invisiblePlatformViewType);
+    await createPlatformView(_pv3, _platformViewType);
+    final _HoldingViewRasterizer holdingRasterizer = _installHoldingRasterizer();
+
+    final ui.Scene scene = _buildPlatformViewsScene(<(int, ui.Rect)>[
+      (_pv1, _pv1Rect),
+      (_pv2, _pv2Rect),
+      (_pv3, _pv2Rect),
+    ], 1);
+    addTearDown(scene.dispose);
+    await _renderDuringRasterize(
+      holdingRasterizer,
+      scene,
+      _payload(<(int, List<ui.Rect>)>[
+        (_pv1, <ui.Rect>[]),
+        (_pv3, <ui.Rect>[_cornerRect]),
+      ], 1),
+      () async => holdingRasterizer.viewEmbedder.disposeView(_pv3),
+    );
+
+    expect(_sceneChildren(), <String>['pv-$_pv1', 'proxy', 'pv-$_pv2']);
+    _expectSingleProxyRects(<ui.Rect>[_cornerRect]);
+    expect(_elementAt(_cornerPoint), _singleProxy().children.single);
+  });
+
+  test('reinserts an externally detached unclaimed preceding proxy when a following view flips to '
+      'isVisible: false during async rasterize()', () async {
+    EngineFlutterDisplay.instance.debugOverrideDevicePixelRatio(1);
+    await createPlatformView(_pv1, _platformViewType);
+    await createPlatformView(_pv2, _platformViewType);
+    const frameSize = ui.Size(400, 300);
+    final _HoldingViewRasterizer holdingRasterizer = _installHoldingRasterizer();
+
+    final ui.Scene frame1 = _buildPlatformViewsScene(<(int, ui.Rect)>[
+      (_pv1, _pv1Rect),
+      (_pv2, _pv2Rect),
+    ], 1);
+    addTearDown(frame1.dispose);
+    ui_web.setSceneHitTestRegions(
+      frame1,
+      _payload(<(int, List<ui.Rect>)>[
+        (_pv1, <ui.Rect>[_dialogRect]),
+        (_pv2, <ui.Rect>[_cornerRect]),
+      ], 1),
+    );
+    await renderer.renderScene(frame1, implicitView, size: frameSize);
+    final List<DomElement> initialProxies = _proxies();
+    final DomElement oldPv1Proxy = initialProxies[0];
+    final DomElement oldPv2Proxy = initialProxies[1];
+
+    final ui.Scene frame2 = _buildPlatformViewsScene(<(int, ui.Rect)>[
+      (_pv1, _pv1Rect),
+      (_pv2, _pv2Rect),
+    ], 1);
+    addTearDown(frame2.dispose);
+    await _renderDuringRasterize(
+      holdingRasterizer,
+      frame2,
+      _payload(<(int, List<ui.Rect>)>[
+        (_pv1, <ui.Rect>[]),
+        (_pv2, <ui.Rect>[_cornerRect]),
+      ], 1),
+      () async {
+        oldPv1Proxy.remove();
+        await disposePlatformView(_pv2);
+        await createPlatformView(_pv2, _invisiblePlatformViewType);
+      },
+    );
+
+    expect(_sceneChildren(), <String>['pv-$_pv1', 'proxy', 'pv-$_pv2']);
+    expect(oldPv2Proxy.isConnected, isFalse);
+    expect(oldPv1Proxy.isConnected, isTrue);
+    expect(_singleProxy(), oldPv1Proxy);
+    _expectSingleProxyRects(<ui.Rect>[_cornerRect]);
+    expect(_elementAt(_cornerPoint), oldPv1Proxy.children.single);
+  });
+
   test('disposing ViewRasterizer while prepareToDraw awaits skips proxy injection and drains queued frames', () async {
     EngineFlutterDisplay.instance.debugOverrideDevicePixelRatio(1);
     await createPlatformView(_pv1, _platformViewType);
@@ -1883,6 +2500,42 @@ Future<void> _renderWithHitTestRegions(ui.Scene scene, Float64List? regions) asy
   await renderScene(scene);
 }
 
+/// Renders [scene] with [regions] on [holdingRasterizer], invokes
+/// [duringRasterize] while `rasterize()` is suspended, then completes the frame.
+Future<void> _renderDuringRasterize(
+  _HoldingViewRasterizer holdingRasterizer,
+  ui.Scene scene,
+  Float64List regions,
+  Future<void> Function() duringRasterize,
+) async {
+  final rasterizeStarted = Completer<void>();
+  final rasterizeHold = Completer<void>();
+  addTearDown(() {
+    if (!rasterizeHold.isCompleted) {
+      rasterizeHold.complete();
+    }
+  });
+  holdingRasterizer
+    ..rasterizeStarted = rasterizeStarted
+    ..rasterizeCompleter = rasterizeHold;
+  try {
+    ui_web.setSceneHitTestRegions(scene, regions);
+    final Future<void> rendered = renderer.renderScene(
+      scene,
+      implicitView,
+      size: const ui.Size(400, 300),
+    );
+    await rasterizeStarted.future;
+    await duringRasterize();
+    rasterizeHold.complete();
+    await rendered;
+  } finally {
+    holdingRasterizer
+      ..rasterizeStarted = null
+      ..rasterizeCompleter = null;
+  }
+}
+
 /// Builds a scene with PV1, a dialog picture over it, and (optionally) PV2
 /// inside the dialog. All coordinates are in physical pixels.
 ///
@@ -2134,10 +2787,23 @@ extension type _DomMutationObserver._(JSObject _) implements JSObject {
   List<_DomMutationRecord> takeRecords() => _takeRecords().toDart;
 }
 
+@JS('NodeList')
+extension type _DomNodeList._(JSObject _) implements JSObject {
+  external int get length;
+  external DomNode? item(int index);
+  List<DomNode> toList() => <DomNode>[for (var i = 0; i < length; i++) item(i)!];
+}
+
 @JS('MutationRecord')
 extension type _DomMutationRecord._(JSObject _) implements JSObject {
   external String get type;
   external DomElement get target;
+  @JS('addedNodes')
+  external _DomNodeList get _addedNodes;
+  @JS('removedNodes')
+  external _DomNodeList get _removedNodes;
+  List<DomNode> get addedNodes => _addedNodes.toList();
+  List<DomNode> get removedNodes => _removedNodes.toList();
 }
 
 _DomMutationObserver _createDomMutationObserver(List<_DomMutationRecord> records) {
