@@ -316,17 +316,6 @@ Future<void> testMain() async {
           ], dpr),
         );
 
-        // Scenes that aren't produced by the engine's SceneBuilder are ignored.
-        expect(
-          () => ui_web.setSceneHitTestRegions(
-            _FakeScene(),
-            _payload(<(int, List<ui.Rect>)>[
-              (_pv1, <ui.Rect>[_barrierRect]),
-            ], dpr),
-          ),
-          returnsNormally,
-        );
-
         await renderScene(firstScene);
         _expectSingleProxyRects(<ui.Rect>[_dialogRect]);
 
@@ -701,7 +690,21 @@ Future<void> testMain() async {
     expect(_platformViewIdOf(_elementAt(_cornerPoint)), _pv1);
   });
 
-  test('pressing a proxy keeps the focus on a focused Flutter text field', () async {
+  test('setSceneHitTestRegions ignores scenes not built by the engine', () {
+    expect(
+      () => ui_web.setSceneHitTestRegions(
+        _FakeScene(),
+        _payload(<(int, List<ui.Rect>)>[
+          (_pv1, <ui.Rect>[_barrierRect]),
+        ], 1),
+      ),
+      returnsNormally,
+    );
+  });
+
+  // Synthetic events have no native default actions, so this only checks that
+  // the engine cancels the press and doesn't move the focus itself.
+  test('pressing a proxy does not move the focus from a focused Flutter text field', () async {
     EngineFlutterDisplay.instance.debugOverrideDevicePixelRatio(1);
     await createPlatformView(_pv1, _platformViewType);
     await createPlatformView(_pv2, _platformViewType);
@@ -1132,15 +1135,15 @@ void _expectProxyRect(DomElement element, ui.Rect expected) {
 /// Expects the `<flt-hit-test-proxy>` [proxy] to scale its physical-pixel
 /// children down to CSS pixels from its top-left corner.
 void _expectProxyScale(DomElement proxy, double devicePixelRatio) {
-  final DomCSSStyleDeclaration style = domWindow.getComputedStyle(proxy);
-  expect(style.transformOrigin, startsWith('0px 0px'));
+  // The proxy has no size, so its computed origin is `0px 0px` regardless.
+  // Check the inline style instead.
+  expect(proxy.style.transformOrigin, startsWith('0px 0px'));
   final double scale = 1 / devicePixelRatio;
-  final cssScale = scale == scale.roundToDouble() ? '${scale.toInt()}' : '$scale';
   expect(
-    style.transform,
+    domWindow.getComputedStyle(proxy).transform,
     devicePixelRatio == 1
         ? anyOf('none', 'matrix(1, 0, 0, 1, 0, 0)')
-        : 'matrix($cssScale, 0, 0, $cssScale, 0, 0)',
+        : 'matrix($scale, 0, 0, $scale, 0, 0)',
   );
 }
 
