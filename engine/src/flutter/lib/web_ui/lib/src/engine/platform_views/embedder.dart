@@ -117,9 +117,9 @@ class PlatformViewEmbedder {
   ///
   /// Called by [ViewRasterizer.draw] right before [submitFrame] so the regions
   /// stay paired with their scene. A `<flt-hit-test-proxy>` element is placed
-  /// right after each platform view in the scene that has non-empty rects in
-  /// [regions]. Passing `null` or an empty list clears all active hit-test
-  /// regions.
+  /// right after each platform view in the scene that ends up with non-empty
+  /// rects, including rects merged from missing platform views (see below).
+  /// Passing `null` or an empty list clears all active hit-test regions.
   ///
   /// The rects of a group whose platform view isn't in the scene are merged
   /// into the rects of the closest preceding group whose platform view is, as
@@ -143,6 +143,9 @@ class PlatformViewEmbedder {
     if (_hitTestRegionGroups.isEmpty) {
       return;
     }
+    // Views unknown to the PlatformViewManager are pruned after rasterization
+    // anyway (see submitFrame). Skipping them here keeps the composition
+    // compared for canvas leasing equal to the one that is published.
     final presentViewIds = <int>{
       for (final CompositionEntity entity in composition.entities)
         if (entity is CompositionPlatformView &&
@@ -168,8 +171,8 @@ class PlatformViewEmbedder {
   ///
   /// When [indexMap] is provided, `-1` is inserted into it for each inserted
   /// proxy. When [domCommitted] is true, [composition] is already in the DOM,
-  /// so the proxies' elements are updated, and inserted into [sceneHost] right
-  /// after their platform view.
+  /// so the proxies' elements are updated, and newly inserted proxies are
+  /// placed into [sceneHost] right after their platform view.
   void _mergeHitTestProxyRects(
     Composition composition,
     Map<int, List<ui.Rect>> rects, {
@@ -220,6 +223,10 @@ class PlatformViewEmbedder {
   /// [CompositionHitTestProxy] entities in [composition] whose platform view
   /// still has a [ViewClipChain].
   void _updateHitTestProxyElements(Composition composition) {
+    // Proxies are only inserted while there are hit-test regions.
+    if (_hitTestRegionGroups.isEmpty) {
+      return;
+    }
     final double devicePixelRatio = EngineFlutterDisplay.instance.devicePixelRatio;
     for (final CompositionEntity entity in composition.entities) {
       if (entity is! CompositionHitTestProxy) {
@@ -904,6 +911,7 @@ class PlatformViewEmbedder {
     _hitTestProxies.keys.toList().forEach(_removeHitTestProxy);
     _hitTestRegionGroups = const <HitTestProxyGroup>[];
     _context.disposeRecorders();
+    _context = EmbedderFrameContext();
     _currentCompositionParams.clear();
     _viewClipChains.clear();
     _viewsToRecomposite.clear();
