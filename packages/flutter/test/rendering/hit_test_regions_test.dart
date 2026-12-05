@@ -7264,5 +7264,119 @@ void main() {
         ]),
       );
     });
+
+    test('does not descend into translucent or empty non-opaque mouse regions in primary hit paths over ignored platform views', () {
+      final overclaimerOverTranslucent = _OverclaimingHitBox();
+      final RenderBox opaqueAncestorRoot = RenderPointerListener(
+        behavior: HitTestBehavior.opaque,
+        child: _stack(<RenderBox>[
+          _at(const Rect.fromLTWH(0, 0, 100, 100), RenderIgnorePointer(child: _platformView(1))),
+          _at(
+            const Rect.fromLTWH(0, 0, 100, 100),
+            _hitTarget(behavior: HitTestBehavior.translucent),
+          ),
+          _at(const Rect.fromLTWH(110, 0, 100, 100), RenderIgnorePointer(child: _platformView(2))),
+          _at(const Rect.fromLTWH(110, 0, 100, 100), RenderMouseRegion(opaque: false)),
+          _at(const Rect.fromLTWH(220, 0, 100, 100), RenderIgnorePointer(child: _platformView(3))),
+          _at(
+            const Rect.fromLTWH(220, 0, 100, 100),
+            _hitTarget(behavior: HitTestBehavior.translucent),
+          ),
+          _at(const Rect.fromLTWH(230, 10, 80, 80), overclaimerOverTranslucent),
+        ]),
+      );
+      final List<FlutterErrorDetails> opaqueErrors = captureFrameErrors(
+        () => regionsFor(opaqueAncestorRoot),
+      );
+      expect(
+        <String>[
+          for (final FlutterErrorDetails e in opaqueErrors) e.exceptionAsString().split('\n').first,
+        ],
+        unorderedMatches(<Matcher>[
+          allOf(contains('over-claim'), contains(describeIdentity(overclaimerOverTranslucent))),
+        ]),
+      );
+
+      final RenderStack earlierAbsorberRoot = _stack(<RenderBox>[
+        _at(const Rect.fromLTWH(0, 0, 100, 100), RenderAbsorbPointer(child: _hitTarget())),
+        _at(const Rect.fromLTWH(0, 0, 100, 100), RenderIgnorePointer(child: _platformView(4))),
+        _at(const Rect.fromLTWH(0, 0, 100, 100), _hitTarget(behavior: HitTestBehavior.translucent)),
+      ]);
+      expect(captureFrameErrors(() => regionsFor(earlierAbsorberRoot)), isEmpty);
+    });
+
+    test('does not false-positive in clipped or rotated corners of platform views over an opaque ancestor, while still catching corner over-claims', () {
+      final cornerOverclaimer = _OverclaimingHitBox();
+      final RenderBox root = RenderPointerListener(
+        behavior: HitTestBehavior.opaque,
+        child: _stack(<RenderBox>[
+          _at(const Rect.fromLTWH(0, 0, 100, 100), RenderClipOval(child: _platformView(1))),
+          _at(
+            const Rect.fromLTWH(120, 0, 100, 100),
+            RenderPhysicalShape(
+              clipper: ShapeBorderClipper(
+                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+              ),
+              clipBehavior: Clip.antiAlias,
+              color: const Color(0xFFFFFFFF),
+              child: _platformView(2),
+            ),
+          ),
+          _at(
+            const Rect.fromLTWH(260, 20, 100, 100),
+            RenderTransform(
+              alignment: Alignment.center,
+              transform: Matrix4.rotationZ(math.pi / 4),
+              child: _platformView(3),
+            ),
+          ),
+          // Over-claiming solely in the clipped-out top-left corner of pv(1)'s oval.
+          _at(const Rect.fromLTWH(0, 0, 10, 10), cornerOverclaimer),
+        ]),
+      );
+
+      final List<FlutterErrorDetails> errors = captureFrameErrors(() => regionsFor(root));
+      expect(
+        <String>[
+          for (final FlutterErrorDetails e in errors) e.exceptionAsString().split('\n').first,
+        ],
+        unorderedMatches(<Matcher>[
+          allOf(contains('over-claim'), contains(describeIdentity(cornerOverclaimer))),
+        ]),
+      );
+    });
+
+    test('skips over-claim samples shadowed by excluded opaque platform views painted above, without masking exposed or lower-view over-claims', () {
+      _setInvisiblePlatformViews(const <int>{10, 11, 12});
+      const shadowedRect = Rect.fromLTWH(0, 0, 100, 100);
+      final partiallyShadowedOverclaimer = _OverclaimingHitBox();
+      final aboveLowerExcludedOverclaimer = _OverclaimingHitBox();
+      final RenderStack root = _stack(<RenderBox>[
+        // Legitimately claimed target fully shadowed by an excluded PV above it.
+        _at(shadowedRect, _platformView(1)),
+        _at(shadowedRect, _hitTarget()),
+        _at(shadowedRect, _platformView(10)),
+        // Over-claimer whose center is shadowed by an excluded PV above it,
+        // leaving the right edge exposed.
+        _at(const Rect.fromLTWH(120, 0, 100, 100), _platformView(2)),
+        _at(const Rect.fromLTWH(120, 0, 100, 100), partiallyShadowedOverclaimer),
+        _at(const Rect.fromLTWH(120, 0, 60, 100), _platformView(11)),
+        // Excluded PV painted *below* an ignored PV must not mask an over-claim above it.
+        _at(const Rect.fromLTWH(240, 0, 100, 100), _platformView(12)),
+        _at(const Rect.fromLTWH(240, 0, 100, 100), RenderIgnorePointer(child: _platformView(3))),
+        _at(const Rect.fromLTWH(240, 0, 100, 100), aboveLowerExcludedOverclaimer),
+      ]);
+
+      final List<FlutterErrorDetails> errors = captureFrameErrors(() => regionsFor(root));
+      expect(
+        <String>[
+          for (final FlutterErrorDetails e in errors) e.exceptionAsString().split('\n').first,
+        ],
+        unorderedMatches(<Matcher>[
+          allOf(contains('over-claim'), contains(describeIdentity(partiallyShadowedOverclaimer))),
+          allOf(contains('over-claim'), contains(describeIdentity(aboveLowerExcludedOverclaimer))),
+        ]),
+      );
+    });
   });
 }

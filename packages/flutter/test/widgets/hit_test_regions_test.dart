@@ -1512,9 +1512,6 @@ void main() {
     'over earlier platform views without starting platform-view groups',
     (WidgetTester tester) async {
       enablePass(tester);
-      // SliverOpacity(0.0) still hit-tests its unpainted child _platformView(4),
-      // shadowing the Opacity(0.0) Listeners below it during root hitTest.
-      debugCheckHitTestRegions = false;
       const opacityClaim = Rect.fromLTWH(10, 10, 60, 30);
       const fadeClaim = Rect.fromLTWH(20, 50, 60, 30);
       const sliverClaim = Rect.fromLTWH(0, 100, 800, 40);
