@@ -645,6 +645,140 @@ Future<void> testMain() async {
         expect(pv2Children.single, isIn(pv1Children));
         _expectProxyRect(pv2Children.single, _pv2Rect);
       });
+
+      test('rebuilds proxies for an identical payload reference after null, empty, and embedder '
+          'disposal', () async {
+        final Float64List payload = _payload(<(int, List<ui.Rect>)>[
+          (_pv1, <ui.Rect>[_barrierRect, _dialogRect]),
+          (_pv2, <ui.Rect>[]),
+        ], dpr);
+
+        await _renderWithHitTestRegions(_buildDialogScene(dpr), payload);
+        final DomElement initialProxy = _singleProxy();
+        final List<DomElement> initialChildren = initialProxy.children.toList();
+        expect(initialChildren, hasLength(2));
+
+        // Clearing via null resets the retained payload reference and returns
+        // elements to the pool; reusing the identical reference rebuilds them.
+        await renderScene(_buildDialogScene(dpr));
+        expect(_proxies(), isEmpty);
+        expect(_sceneChildren(), <String>['pv-$_pv1', 'pv-$_pv2']);
+
+        await _renderWithHitTestRegions(_buildDialogScene(dpr), payload);
+        expect(_sceneChildren(), <String>['pv-$_pv1', 'proxy', 'pv-$_pv2']);
+        expect(_singleProxy(), initialProxy);
+        final List<DomElement> afterNullChildren = _singleProxy().children.toList();
+        expect(afterNullChildren, hasLength(2));
+        expect(afterNullChildren[0], isIn(initialChildren));
+        expect(afterNullChildren[1], isIn(initialChildren));
+        _expectSingleProxyRects(<ui.Rect>[_barrierRect, _dialogRect]);
+
+        // Clearing via an empty Float64List also resets the retained reference.
+        await _renderWithHitTestRegions(_buildDialogScene(dpr), Float64List(0));
+        expect(_proxies(), isEmpty);
+
+        await _renderWithHitTestRegions(_buildDialogScene(dpr), payload);
+        expect(_singleProxy(), initialProxy);
+        _expectSingleProxyRects(<ui.Rect>[_barrierRect, _dialogRect]);
+
+        // Disposing the same embedder (including redundant dispose calls)
+        // clears cached payload/merged-rect state and the element pools; the
+        // identical payload reference rebuilds with fresh DOM elements.
+        final PlatformViewEmbedder embedder =
+            renderer.rasterizers[implicitView.viewId]!.viewEmbedder;
+        embedder.debugClear();
+        embedder.dispose();
+        expect(_proxies(), isEmpty);
+
+        await _renderWithHitTestRegions(_buildDialogScene(dpr), payload);
+        expect(_sceneChildren(), <String>['pv-$_pv1', 'proxy', 'pv-$_pv2']);
+        final DomElement rebuiltProxy = _singleProxy();
+        expect(rebuiltProxy, isNot(initialProxy));
+        _expectProxyRects(rebuiltProxy, <ui.Rect>[_barrierRect, _dialogRect]);
+        expect(_elementAt(_dialogPoint), rebuiltProxy.children.toList()[1]);
+      });
+
+      test('reordering present platform views with a missing view updates proxies for an identical '
+          'payload reference', () async {
+        const pv3 = 3;
+        final Float64List payload = _payload(<(int, List<ui.Rect>)>[
+          (_pv1, <ui.Rect>[_barrierRect]),
+          (pv3, <ui.Rect>[_cornerRect]),
+          (_pv2, <ui.Rect>[_pv2Rect]),
+        ], dpr);
+
+        // Frame 1: [pv1, pv2] with missing pv3 -> pv3 merges into preceding pv1.
+        await _renderWithHitTestRegions(_buildDialogScene(dpr), payload);
+        expect(_sceneChildren(), <String>['pv-$_pv1', 'proxy', 'pv-$_pv2', 'proxy']);
+        List<DomElement> proxies = _proxies();
+        _expectProxyRects(proxies[0], <ui.Rect>[_barrierRect, _cornerRect]);
+        _expectProxyRects(proxies[1], <ui.Rect>[_pv2Rect]);
+
+        // Frame 2: reorder to [pv2, pv1] reusing the identical payload reference.
+        await _renderWithHitTestRegions(_buildDialogScene(dpr, pv2First: true), payload);
+        expect(_sceneChildren(), <String>['pv-$_pv2', 'proxy', 'pv-$_pv1', 'proxy']);
+        proxies = _proxies();
+        _expectProxyRects(proxies[0], <ui.Rect>[_pv2Rect]);
+        _expectProxyRects(proxies[1], <ui.Rect>[_barrierRect, _cornerRect]);
+        expect(_elementAt(_pv2Point), proxies[1].children.toList()[0]);
+        expect(_elementAt(_cornerPoint), proxies[1].children.toList()[1]);
+
+        // Frame 3: pv3 becomes present and known in [pv2, pv1, pv3] with the
+        // identical payload reference -> pv3 gets its own proxy instead of merging.
+        await createPlatformView(pv3, _platformViewType);
+        final ui.Rect pv1Physical = _scale(_pv1Rect, dpr);
+        final ui.Rect pv2Physical = _scale(_pv2Rect, dpr);
+        final ui.Rect pv3Physical = _scale(_cornerRect, dpr);
+        final sbWithPv3 = ui.SceneBuilder()
+          ..pushOffset(0, 0)
+          ..addPlatformView(
+            _pv2,
+            offset: pv2Physical.topLeft,
+            width: pv2Physical.width,
+            height: pv2Physical.height,
+          )
+          ..addPlatformView(
+            _pv1,
+            offset: pv1Physical.topLeft,
+            width: pv1Physical.width,
+            height: pv1Physical.height,
+          )
+          ..addPlatformView(
+            pv3,
+            offset: pv3Physical.topLeft,
+            width: pv3Physical.width,
+            height: pv3Physical.height,
+          )
+          ..pop();
+        await _renderWithHitTestRegions(sbWithPv3.build(), payload);
+        expect(_sceneChildren(), <String>[
+          'pv-$_pv2',
+          'proxy',
+          'pv-$_pv1',
+          'proxy',
+          'pv-$pv3',
+          'proxy',
+        ]);
+        proxies = _proxies();
+        _expectProxyRects(proxies[0], <ui.Rect>[_pv2Rect]);
+        _expectProxyRects(proxies[1], <ui.Rect>[_barrierRect]);
+        _expectProxyRects(proxies[2], <ui.Rect>[_cornerRect]);
+
+        // Frame 4: only [pv2] remains with the identical payload reference ->
+        // leading missing groups (pv1 and pv3) have no preceding view and drop.
+        final sbPv2Only = ui.SceneBuilder()
+          ..pushOffset(0, 0)
+          ..addPlatformView(
+            _pv2,
+            offset: pv2Physical.topLeft,
+            width: pv2Physical.width,
+            height: pv2Physical.height,
+          )
+          ..pop();
+        await _renderWithHitTestRegions(sbPv2Only.build(), payload);
+        expect(_sceneChildren(), <String>['pv-$_pv2', 'proxy']);
+        _expectSingleProxyRects(<ui.Rect>[_pv2Rect]);
+      });
     });
   }
 
