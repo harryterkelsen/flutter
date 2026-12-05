@@ -1745,13 +1745,27 @@ void main() {
         );
       }
 
-      Widget buildView2({required bool withPlatformView}) {
+      Widget buildView2({
+        required bool withPlatformView,
+        bool withTransparentPlatformView = false,
+      }) {
         return View(
           view: view2,
           child: Directionality(
             textDirection: TextDirection.ltr,
             child: Stack(
               children: <Widget>[
+                if (withTransparentPlatformView)
+                  Positioned(
+                    left: 0,
+                    top: 0,
+                    width: 200,
+                    height: 200,
+                    child: _platformView(
+                      3,
+                      hitTestBehavior: PlatformViewHitTestBehavior.transparent,
+                    ),
+                  ),
                 if (withPlatformView)
                   Positioned(left: 0, top: 0, width: 200, height: 200, child: _platformView(2)),
                 Positioned(
@@ -1794,12 +1808,10 @@ void main() {
         equals(Float64List.fromList(<double>[2.0, 1.0, 30.0, 40.0, 100.0, 120.0])),
       );
 
-      // Update DPR on view2 only -> view2's payload coordinates scale by DPR 2.0.
+      // Update DPR on view2 only via onMetricsChanged -> view2's payload
+      // coordinates scale by DPR 2.0 on the next pumped frame without a rebuild.
       view2.devicePixelRatio = 2.0;
-      await tester.pumpWidget(
-        wrapWithView: false,
-        ViewCollection(views: <Widget>[buildView1(), buildView2(withPlatformView: true)]),
-      );
+      await tester.pump();
       expect(
         view1.lastHitTestRegions,
         equals(Float64List.fromList(<double>[1.0, 1.0, 10.0, 20.0, 60.0, 80.0])),
@@ -1839,9 +1851,41 @@ void main() {
         ),
       );
 
-      // 4. Re-pump with platform view 2 back in view2, then remove view2's
+      // 4. Detach the last interceptable platform view from view2 while a
+      // transparent platform view stays attached -> view2's Scene clears to
+      // null on the next composited frame without affecting view1.
+      await tester.pumpWidget(
+        wrapWithView: false,
+        ViewCollection(
+          views: <Widget>[
+            buildView1(),
+            buildView2(withPlatformView: true, withTransparentPlatformView: true),
+          ],
+        ),
+      );
+      expect(
+        view2.lastHitTestRegions,
+        equals(Float64List.fromList(<double>[2.0, 1.0, 30.0, 40.0, 100.0, 120.0])),
+      );
+
+      await tester.pumpWidget(
+        wrapWithView: false,
+        ViewCollection(
+          views: <Widget>[
+            buildView1(),
+            buildView2(withPlatformView: false, withTransparentPlatformView: true),
+          ],
+        ),
+      );
+      expect(view2.lastHitTestRegions, isNull);
+      expect(
+        view1.lastHitTestRegions,
+        equals(Float64List.fromList(<double>[1.0, 1.0, 10.0, 20.0, 60.0, 80.0])),
+      );
+
+      // 5. Re-pump with platform view 2 back in view2, then remove view2's
       // View widget from ViewCollection -> view2's PipelineOwner is cleared and
-      // rootPipelineOwner.debugLastHitTestRegions reflects only view1.
+      // debugLastHitTestRegionsFor(rootPipelineOwner) reflects only view1.
       await tester.pumpWidget(
         wrapWithView: false,
         ViewCollection(views: <Widget>[buildView1(), buildView2(withPlatformView: true)]),
