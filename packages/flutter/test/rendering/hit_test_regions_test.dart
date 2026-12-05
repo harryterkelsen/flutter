@@ -176,21 +176,13 @@ class _SubclassPostOrderRegionBox extends _PostOrderRegionBox {
   _SubclassPostOrderRegionBox(super.regions, {super.child});
 }
 
-/// A sliver with a method shaped like a region visitor that reports [regions]
-/// (in its local coordinates) and records in [visited] whether it was called.
-///
-/// Slivers do not claim hit-test regions themselves, so it must never be
-/// called.
-class _SliverWithRegionsMethod extends RenderSliverToBoxAdapter {
-  _SliverWithRegionsMethod(this.regions, {super.child});
+/// A sliver whose [hitTestSelf] returns true, to verify slivers never claim
+/// hit-test regions themselves.
+class _SelfHitTestSliver extends RenderSliverToBoxAdapter {
+  _SelfHitTestSliver({super.child});
 
-  final List<Rect> regions;
-  bool visited = false;
-
-  void visitHitTestRegions(HitTestRegionVisitor visitor) {
-    visited = true;
-    regions.forEach(visitor);
-  }
+  @override
+  bool hitTestSelf({required double mainAxisPosition, required double crossAxisPosition}) => true;
 }
 
 /// A box that fills its (tight) constraints and accepts pointer events only
@@ -3845,27 +3837,25 @@ void main() {
     },
   );
 
-  test('slivers are not asked for hit-test regions, but boxes inside them are', () {
+  test('slivers do not claim hit-test regions themselves, but boxes inside them do', () {
     // Scrolled by 30, the second sliver starts at y = 100 - 30 = 70. The first
     // sliver's child does not accept pointer events; the second sliver's
     // child is a 50 pixel tall hit target.
-    final sliver = _SliverWithRegionsMethod(
-      <Rect>[const Rect.fromLTRB(10, 5, 60, 25)],
-      child: RenderConstrainedBox(
-        additionalConstraints: const BoxConstraints.tightFor(height: 50),
-        child: _hitTarget(),
-      ),
-    );
     final viewport = RenderViewport(
       crossAxisDirection: AxisDirection.right,
       offset: ViewportOffset.fixed(30.0),
       children: <RenderSliver>[
-        RenderSliverToBoxAdapter(
+        _SelfHitTestSliver(
           child: RenderConstrainedBox(
             additionalConstraints: const BoxConstraints.tightFor(height: 100),
           ),
         ),
-        sliver,
+        _SelfHitTestSliver(
+          child: RenderConstrainedBox(
+            additionalConstraints: const BoxConstraints.tightFor(height: 50),
+            child: _hitTarget(),
+          ),
+        ),
       ],
     );
     final RenderStack stack = _stack(<RenderBox>[
@@ -3879,7 +3869,6 @@ void main() {
         (1, <Rect>[const Rect.fromLTWH(0, 70, 400, 50)]),
       ]),
     );
-    expect(sliver.visited, isFalse);
   });
 
   test('boxes and CustomPaint painters are asked whether the center of the box is hit', () {
