@@ -3647,7 +3647,6 @@ void main() {
       );
     });
 
-<<<<<<< HEAD
     test('computeHitTestRegions skips a PlatformViewRenderBox whose hitTestSelf returns false', () {
       final nonHitTestableRoot = _NonHitTestablePlatformViewRenderBox(
         controller: FakePlatformViewController(1),
@@ -5348,7 +5347,6 @@ void main() {
       expect(debugLastHitTestRegionsFor(owner), same(attached.last));
     });
 
-<<<<<<< HEAD
     test(
       'a non-finite transformed claim does not mark own bounds claimed or skip child targets',
       () {
