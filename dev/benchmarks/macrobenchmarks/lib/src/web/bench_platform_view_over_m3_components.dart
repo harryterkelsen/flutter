@@ -24,10 +24,11 @@ const String _viewType = 'bench_platform_view_over_m3_components_view';
 /// frame. This is a worst case for the walk.
 ///
 /// The UI is not rebuilt each frame. Frames are driven only by scrolling the
-/// first component list, so the walk is a large share of each frame. The
-/// content under the platform view moves while scrolling, so the hit-test
-/// regions also change on every frame, and the measured cost includes updating
-/// the platform view's hit-test proxies as well as the walk.
+/// first component list (painted before the platform view), so the walk is a
+/// large share of each frame. Only the static overlay [GestureDetector] painted
+/// after the platform view claims a hit-test region over it, so the region
+/// payload stays constant across frames and this measures the walk rather than
+/// proxy element churn.
 class BenchPlatformViewOverM3Components extends WidgetRecorder
     with AutomaticPointerInterceptorsBench {
   BenchPlatformViewOverM3Components() : super(name: benchmarkName);
