@@ -922,9 +922,10 @@ Rect _toGlobal(Rect localRect, Matrix4 transform, {required bool isSimple}) {
 ///   avoid recounting them; when omitted, the count is derived from
 ///   `root.owner`'s attached views (returning `null` immediately when `0`).
 /// * Platform views whose [PlatformViewRenderBox.hitTestSelf] returns false
-///   (such as [PlatformViewHitTestBehavior.transparent] platform views), or
-///   which are marked invisible (`isVisible: false`) on the web, do not receive
-///   pointer events, so they are skipped and do not start a group.
+///   (such as [PlatformViewHitTestBehavior.transparent] platform views) do not
+///   receive pointer events, and platform views marked invisible
+///   (`isVisible: false`) on the web cooperate with Flutter rather than
+///   swallowing pointer events; both are skipped and do not start a group.
 /// * Platform views themselves are leaves of the walk; their children (if any)
 ///   are not visited, registered hit-test region hooks on them are ignored, and
 ///   they do not claim regions.
@@ -1216,11 +1217,13 @@ Float64List? computeHitTestRegions(
 
     // A painted, visible, non-transparent platform view starts a new group.
     // Everything visited after this point paints on top of it. Unpainted
-    // platform views (such as those inside Opacity(0.0)), platform views that
-    // do not hit-test themselves (such as PlatformViewHitTestBehavior.transparent
-    // views), and invisible (`isVisible: false`) platform views do not receive
-    // pointer events and are skipped. Platform views are strictly leaves of the
-    // walk, so handle them before looking up or invoking any hooks.
+    // platform views (such as those inside Opacity(0.0)) and platform views
+    // that do not hit-test themselves (such as
+    // PlatformViewHitTestBehavior.transparent views) do not receive pointer
+    // events, while invisible (`isVisible: false`) web platform views cooperate
+    // with Flutter rather than swallowing pointer events; all three are
+    // skipped. Platform views are strictly leaves of the walk, so handle them
+    // before looking up or invoking any hooks.
     if (node is PlatformViewRenderBox) {
       // ignore: invalid_use_of_protected_member
       if (!node.hitTestSelf(Offset.zero) || isInvisiblePlatformView(node.controller.viewId)) {

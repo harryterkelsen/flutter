@@ -35,27 +35,19 @@ PlatformViewRenderBox _platformView(int viewId) {
   );
 }
 
-ViewConfiguration _viewConfiguration({double devicePixelRatio = 1.0}) {
-  final logicalConstraints = BoxConstraints.tight(const Size(800.0, 600.0));
-  return ViewConfiguration(
-    logicalConstraints: logicalConstraints,
-    physicalConstraints: logicalConstraints * devicePixelRatio,
-    devicePixelRatio: devicePixelRatio,
-  );
-}
-
 void main() {
   final TestRenderingFlutterBinding binding = TestRenderingFlutterBinding.ensureInitialized();
   late ViewConfiguration initialConfiguration;
   late bool initialInterceptorsEnabled;
-  late bool initialEnableHitTestRegionsOnAllPlatforms;
 
   setUp(() {
     initialInterceptorsEnabled = isAutomaticPointerInterceptorsEnabled;
-    initialEnableHitTestRegionsOnAllPlatforms = debugEnableHitTestRegionsOnAllPlatforms;
     initialConfiguration = binding.renderView.configuration;
-    binding.renderView.configuration = _viewConfiguration();
-    debugEnableHitTestRegionsOnAllPlatforms = true;
+    final constraints = BoxConstraints.tight(const Size(800.0, 600.0));
+    binding.renderView.configuration = ViewConfiguration(
+      logicalConstraints: constraints,
+      physicalConstraints: constraints,
+    );
     isAutomaticPointerInterceptorsEnabled = true;
   });
 
@@ -63,8 +55,6 @@ void main() {
     binding.renderView.child = null;
     flushHitTestRegions(binding.rootPipelineOwner);
     isAutomaticPointerInterceptorsEnabled = initialInterceptorsEnabled;
-    debugEnableHitTestRegionsOnAllPlatforms = initialEnableHitTestRegionsOnAllPlatforms;
-    debugIsInvisiblePlatformViewOverride = null;
     binding.renderView.configuration = initialConfiguration;
   });
 
