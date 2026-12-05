@@ -5316,5 +5316,135 @@ void main() {
       expect(withEarlyStop, expected);
       expect(computeHitTestRegions(binding.renderView, enableEarlyStop: false), expected);
     });
+
+    test('a NaN paint clip drops finite overlapping child targets without hiding unclipped '
+        'siblings', () {
+      binding.renderView.configuration = _viewConfiguration(devicePixelRatio: 2.0);
+      const siblingRect = Rect.fromLTWH(120, 10, 40, 40);
+      final clipCases = <(String, Rect)>[
+        ('NaN right', const Rect.fromLTRB(0, 0, double.nan, 40)),
+        ('NaN left', const Rect.fromLTRB(double.nan, 0, 40, 40)),
+      ];
+      final transforms = <(String, Matrix4)>[
+        ('identity', Matrix4.identity()),
+        ('rotated', Matrix4.rotationZ(math.pi / 4)),
+        ('perspective', Matrix4.identity()..setEntry(3, 0, 0.01)),
+      ];
+      final Float64List expected = _payload(<(int, List<Rect>)>[
+        (1, <Rect>[siblingRect]),
+      ], scale: 2.0);
+
+      for (final (String clipLabel, Rect clipRect) in clipCases) {
+        for (final (String transformLabel, Matrix4 transform) in transforms) {
+          final clipBox = _TestClipRectBox(
+            clipRect: clipRect,
+            child: _stack(<RenderBox>[_at(const Rect.fromLTWH(10, 10, 40, 40), _hitTarget())]),
+          );
+          registerHitTestRegionOutsideBoundsFilter(clipBox, () => true);
+          final RenderStack root = _stack(<RenderBox>[
+            _at(const Rect.fromLTWH(0, 0, 200, 200), _platformView(1)),
+            _at(
+              const Rect.fromLTWH(0, 0, 100, 100),
+              RenderTransform(transform: transform, child: clipBox),
+            ),
+            _at(siblingRect, _hitTarget()),
+          ]);
+          registerHitTestRegionOutsideBoundsFilter(root, () => true);
+
+          final reason = '$clipLabel ($transformLabel)';
+          expect(regionsFor(root), expected, reason: reason);
+          expect(
+            computeHitTestRegions(binding.renderView, enableEarlyStop: false),
+            expected,
+            reason: reason,
+          );
+        }
+      }
+    });
+
+    test('a rotated or mirrored claim containing transformed own bounds skips child targets', () {
+      const siblingRect = Rect.fromLTWH(300, 300, 40, 40);
+      final cases = <(String, Matrix4, Rect)>[
+        ('mirrored', Matrix4.diagonal3Values(-1, 1, 1), const Rect.fromLTRB(40, 90, 110, 160)),
+        (
+          'rotated',
+          Matrix4.rotationZ(math.pi / 4),
+          const Rect.fromLTRB(
+            100 - 35 * math.sqrt2,
+            100 - 10 * math.sqrt2,
+            100 + 35 * math.sqrt2,
+            100 + 60 * math.sqrt2,
+          ),
+        ),
+      ];
+
+      for (final (String label, Matrix4 transform, Rect expectedClaim) in cases) {
+        final childTarget = _CountingHitTestBox();
+        final siblingTarget = _CountingHitTestBox();
+        final container = RenderProxyBox(
+          _stack(<RenderBox>[_at(const Rect.fromLTWH(10, 10, 20, 20), childTarget)]),
+        );
+        registerHitTestRegionVisitor(container, (HitTestRegionVisitor visitor) {
+          visitor(const Rect.fromLTRB(-10, -10, 60, 60));
+        });
+        final RenderStack root = _stack(<RenderBox>[
+          _at(const Rect.fromLTWH(0, 0, 400, 400), _platformView(1)),
+          _at(
+            const Rect.fromLTWH(100, 100, 50, 50),
+            RenderTransform(transform: transform, child: container),
+          ),
+          _at(siblingRect, siblingTarget),
+        ]);
+
+        layout(root, phase: EnginePhase.composite);
+        childTarget.visitCount = 0;
+        siblingTarget.visitCount = 0;
+        final Float64List? withEarlyStop = computeHitTestRegions(binding.renderView);
+        expect(childTarget.visitCount, 0, reason: label);
+        expect(siblingTarget.visitCount, 1, reason: label);
+
+        final Float64List? withoutEarlyStop = computeHitTestRegions(
+          binding.renderView,
+          enableEarlyStop: false,
+        );
+        expect(childTarget.visitCount, 1, reason: label);
+        expect(withEarlyStop, withoutEarlyStop, reason: label);
+        expect(
+          withEarlyStop,
+          _payloadCloseTo(<(int, List<Rect>)>[
+            (1, <Rect>[expectedClaim, siblingRect]),
+          ]),
+          reason: label,
+        );
+      }
+    });
+
+    test('an overflowing self-bounds claim does not mark own bounds claimed or skip a finite '
+        'rescaled child target', () {
+      binding.renderView.configuration = _viewConfiguration(devicePixelRatio: 2.0);
+      final double huge = math.pow(2.0, 1020).toDouble();
+      final double tiny = math.pow(2.0, -1020).toDouble();
+      Matrix4 scale(double x, double y) => Matrix4.diagonal3Values(x, y, 1);
+      final RenderStack root = _stack(<RenderBox>[
+        _at(const Rect.fromLTWH(0, 0, 200, 200), _platformView(1)),
+        _at(
+          const Rect.fromLTWH(0, 0, 20, 20),
+          RenderTransform(
+            transform: scale(huge, tiny),
+            child: RenderPointerListener(
+              behavior: HitTestBehavior.opaque,
+              child: RenderTransform(transform: scale(tiny, huge), child: _hitTarget()),
+            ),
+          ),
+        ),
+      ]);
+      registerHitTestRegionOutsideBoundsFilter(root, () => true);
+
+      final Float64List expected = _payload(<(int, List<Rect>)>[
+        (1, <Rect>[Rect.fromLTRB(0, 0, 20, 20 * tiny)]),
+      ], scale: 2.0);
+      expect(regionsFor(root), expected);
+      expect(computeHitTestRegions(binding.renderView, enableEarlyStop: false), expected);
+    });
   });
 }
