@@ -6843,14 +6843,61 @@ void main() {
       expect(underclaimErrors.single.toString(), contains(describeIdentity(innerStack)));
     });
 
+    test('verifies ancestor RenderCustomPaint foreground and background painters over ignored platform views', () {
+      const foregroundRect = Rect.fromLTWH(0, 0, 100, 100);
+      const backgroundRect = Rect.fromLTWH(120, 0, 100, 100);
+      const unclaimedRect = Rect.fromLTWH(240, 0, 100, 100);
+      final foregroundPaint = RenderCustomPaint(
+        foregroundPainter: _CountingHitTestPainter(),
+        child: RenderIgnorePointer(child: _platformView(1)),
+      );
+      final backgroundPaint = RenderCustomPaint(
+        painter: _CountingHitTestPainter(),
+        child: RenderIgnorePointer(child: _platformView(2)),
+      );
+      final unclaimedPaint = RenderCustomPaint(
+        foregroundPainter: _CountingHitTestPainter(),
+        child: RenderIgnorePointer(child: _platformView(3)),
+      );
+      registerPostOrderHitTestRegionVisitor(unclaimedPaint, (HitTestRegionVisitor visitor) {});
+      final RenderStack root = _stack(<RenderBox>[
+        _at(foregroundRect, foregroundPaint),
+        _at(backgroundRect, backgroundPaint),
+        _at(unclaimedRect, unclaimedPaint),
+      ]);
+
+      Float64List? regions;
+      final List<FlutterErrorDetails> errors = captureFrameErrors(() {
+        regions = regionsFor(root);
+      });
+      expect(
+        regions,
+        _payload(<(int, List<Rect>)>[
+          (1, <Rect>[foregroundRect]),
+          (2, <Rect>[]),
+          (3, <Rect>[]),
+        ]),
+      );
+      expect(
+        <String>[
+          for (final FlutterErrorDetails e in errors) e.exceptionAsString().split('\n').first,
+        ],
+        unorderedMatches(<Matcher>[
+          allOf(contains('under-claim'), contains(describeIdentity(unclaimedPaint))),
+        ]),
+      );
+    });
+
     test('verifies opaque and translucent children inside a non-opaque RenderMouseRegion', () {
+      const opaqueRect = Rect.fromLTWH(20, 20, 60, 60);
+      const absorbedRect = Rect.fromLTWH(20, 100, 60, 60);
+      const nestedAbsorbedRect = Rect.fromLTWH(100, 100, 60, 60);
       final unclaimed = _UnclaimedOpaqueHitBox();
+      final unclaimedAbsorber = _UnclaimedAbsorbPointer(child: _hitTarget());
+      final unclaimedAbsorberRegion = RenderMouseRegion(opaque: false, child: unclaimedAbsorber);
       final RenderStack root = _stack(<RenderBox>[
         _at(const Rect.fromLTWH(0, 0, 300, 300), _platformView(1)),
-        _at(
-          const Rect.fromLTWH(20, 20, 60, 60),
-          RenderMouseRegion(opaque: false, child: _hitTarget()),
-        ),
+        _at(opaqueRect, RenderMouseRegion(opaque: false, child: _hitTarget())),
         _at(
           const Rect.fromLTWH(100, 20, 60, 60),
           RenderMouseRegion(
@@ -6862,12 +6909,48 @@ void main() {
           const Rect.fromLTWH(180, 20, 60, 60),
           RenderMouseRegion(opaque: false, child: unclaimed),
         ),
+        _at(
+          absorbedRect,
+          RenderMouseRegion(opaque: false, child: RenderAbsorbPointer(child: _hitTarget())),
+        ),
+        _at(
+          nestedAbsorbedRect,
+          RenderMouseRegion(
+            opaque: false,
+            child: RenderMouseRegion(
+              opaque: false,
+              child: RenderAbsorbPointer(child: _hitTarget()),
+            ),
+          ),
+        ),
+        _at(const Rect.fromLTWH(180, 100, 60, 60), unclaimedAbsorberRegion),
       ]);
 
-      final List<FlutterErrorDetails> errors = captureFrameErrors(() => regionsFor(root));
-      expect(errors, hasLength(1));
-      expect(errors.single.toString(), contains('under-claim'));
-      expect(errors.single.toString(), contains(describeIdentity(unclaimed)));
+      Float64List? regions;
+      final List<FlutterErrorDetails> errors = captureFrameErrors(() {
+        regions = regionsFor(root);
+      });
+      expect(
+        regions,
+        _payload(<(int, List<Rect>)>[
+          (1, <Rect>[opaqueRect, absorbedRect, nestedAbsorbedRect]),
+        ]),
+      );
+      expect(
+        <String>[
+          for (final FlutterErrorDetails e in errors) e.exceptionAsString().split('\n').first,
+        ],
+        unorderedMatches(<Matcher>[
+          allOf(contains('under-claim'), contains(describeIdentity(unclaimed))),
+          allOf(
+            contains('under-claim'),
+            anyOf(
+              contains(describeIdentity(unclaimedAbsorber)),
+              contains(describeIdentity(unclaimedAbsorberRegion)),
+            ),
+          ),
+        ]),
+      );
     });
   });
 }
