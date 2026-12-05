@@ -326,6 +326,9 @@ class PlatformViewEmbedder {
       } else {
         entities.insert(i + 1, CompositionHitTestProxy(entity.viewId, viewRects));
         if (indexMap != null) {
+          // Reuse any unclaimed matching proxy slot from _activeComposition so
+          // _updateDomForNewComposition treats an already-mounted proxy as
+          // static instead of detaching and reinserting it via insertBefore.
           var previousIndex = -1;
           final List<CompositionEntity> activeEntities = _activeComposition.entities;
           for (var j = 0; j < activeEntities.length; j++) {
@@ -688,9 +691,11 @@ class PlatformViewEmbedder {
     final bool devicePixelRatioChanged =
         hasPlatformViews &&
         (!_hasActiveDevicePixelRatio || _activeDevicePixelRatio != devicePixelRatio);
+    final PlatformViewManager viewManager = PlatformViewManager.instance;
     Set<int>? invalidViewIds;
+    Set<int>? invisibleProxyViewIds;
     for (final int viewId in _compositionOrder) {
-      if (!PlatformViewManager.instance.knowsViewId(viewId)) {
+      if (!viewManager.knowsViewId(viewId)) {
         (invalidViewIds ??= <int>{}).add(viewId);
         disposeView(viewId);
         continue;
@@ -714,45 +719,41 @@ class PlatformViewEmbedder {
       }
     }
     Set<int>? invisibleProxyViewIds;
-    final List<CompositionEntity> entities = composition.entities;
-    for (var i = 0; i < entities.length; i++) {
-      final CompositionEntity entity = entities[i];
-      if (entity is CompositionHitTestProxy &&
-          (invalidViewIds == null || !invalidViewIds.contains(entity.viewId)) &&
-          PlatformViewManager.instance.isInvisible(entity.viewId)) {
-        (invisibleProxyViewIds ??= <int>{}).add(entity.viewId);
+    for (final CompositionEntity entity in composition.entities) {
+      if (entity is CompositionHitTestProxy) {
+        // A view can still carry a proxy here if it was disposed and recreated
+        // with `isVisible: false` while `await rasterizer.rasterize(...)` ran
+        // (leaving `knowsViewId` true so it is not in `invalidViewIds`). Prune
+        // only its proxy below so the surviving invisible view stays mounted.
+        if ((invalidViewIds == null || !invalidViewIds.contains(entity.viewId)) &&
+            viewManager.isInvisible(entity.viewId)) {
+          (invisibleProxyViewIds ??= <int>{}).add(entity.viewId);
+        } else if (indexMap == null &&
+            _hitTestProxies[entity.viewId]?.element.parentNode != sceneHost) {
+          // A hit-test proxy element can be missing from sceneHost even when
+          // the composition order stays the same (for example, if it was
+          // detached outside the embedder). Keep the canvas indices and
+          // reconcile the DOM.
+          indexMap = List<int>.generate(composition.entities.length, (int index) => index);
+        }
       }
     }
     if (invalidViewIds != null || invisibleProxyViewIds != null) {
-      indexMap ??= List<int>.generate(entities.length, (int index) => index);
+      indexMap ??= List<int>.generate(composition.entities.length, (int index) => index);
       if (invisibleProxyViewIds != null) {
         _mergedHitTestRectsCache = null;
       }
-      _removeAndRemergeProxies(
+      _prunePlatformViews(
         composition,
         removedViewIds: invalidViewIds,
         removedProxyOnlyViewIds: invisibleProxyViewIds,
         indexMap: indexMap,
         devicePixelRatio: devicePixelRatio,
+        reason: invalidViewIds == null
+            ? null
+            : 'These views have not been created, or they have been deleted.',
       );
-      if (invalidViewIds != null) {
-        _compositionOrder.removeWhere(invalidViewIds.contains);
-        printWarning(
-          'Cannot render platform views: ${invalidViewIds.join(', ')}. '
-          'These views have not been created, or they have been deleted.',
-        );
-      }
-    } else if (indexMap == null && _hitTestRegionGroups.isNotEmpty) {
-      // A hit-test proxy element can be missing from sceneHost even when the
-      // composition order stays the same (for example, if it was detached
-      // outside the embedder). Keep the canvas indices and reconcile the DOM.
-      for (final CompositionEntity entity in entities) {
-        if (entity is CompositionHitTestProxy &&
-            _hitTestProxies[entity.viewId]?.element.parentNode != sceneHost) {
-          indexMap = List<int>.generate(entities.length, (int index) => index);
-          break;
-        }
-      }
+
     }
     _updateHitTestProxyElements(composition, devicePixelRatio);
     if (indexMap == null) {
@@ -788,45 +789,31 @@ class PlatformViewEmbedder {
     }
   }
 
-  /// Removes the platform views with ids in [viewIds], and their hit-test
-  /// proxies, from [composition] after [composition] is already in the DOM.
-  ///
-  /// The rects of a removed hit-test proxy are merged into the hit-test proxy
-  /// of the closest preceding visible platform view that isn't removed, as that
-  /// content is still painted above it. Surviving proxy elements are updated
-  /// (and any newly inserted proxies are placed into [sceneHost] right after
-  /// their platform view) scaled using [devicePixelRatio].
-  void _prunePlatformViews(
-    Composition composition,
-    Set<int> viewIds, {
-    required double devicePixelRatio,
-    required String reason,
-  }) {
-    _removeAndRemergeProxies(
-      composition,
-      removedViewIds: viewIds,
-      devicePixelRatio: devicePixelRatio,
-    );
-    _compositionOrder.removeWhere(viewIds.contains);
-    printWarning('Cannot render platform views: ${viewIds.join(', ')}. $reason');
-  }
-
   /// Removes platform views (and their proxies) in [removedViewIds], together
   /// with hit-test proxies only for views in [removedProxyOnlyViewIds], in a
   /// single paint-ordered pass over [composition] so re-merged rects stay in
   /// paint order.
   ///
+  /// The rects of each removed hit-test proxy are merged into the hit-test
+  /// proxy of the closest preceding surviving visible (`!isInvisible`) platform
+  /// view, as that content is still painted above it, or dropped if no such
+  /// view precedes it. When [removedViewIds] is provided, those ids are also
+  /// removed from `_compositionOrder` and logged with [reason].
+  ///
   /// When [indexMap] is provided, it is updated to stay in lockstep with
   /// [composition]. Otherwise, [composition] is already in the DOM, so
-  /// surviving proxy elements are updated and newly inserted proxies are placed
-  /// into [sceneHost] scaled using [devicePixelRatio].
-  void _removeAndRemergeProxies(
+  /// surviving proxy elements are updated (and any newly inserted proxies are
+  /// placed into [sceneHost] right after their platform view) scaled using
+  /// [devicePixelRatio].
+  void _prunePlatformViews(
     Composition composition, {
     Set<int>? removedViewIds,
     Set<int>? removedProxyOnlyViewIds,
     List<int>? indexMap,
     required double devicePixelRatio,
+    String? reason,
   }) {
+    assert(removedViewIds == null || reason != null);
     bool isRemovedPlatformView(int viewId) =>
         removedViewIds != null && removedViewIds.contains(viewId);
     bool isRemovedProxy(int viewId) =>
@@ -838,12 +825,13 @@ class PlatformViewEmbedder {
       CompositionCanvas() => false,
     };
 
+    final PlatformViewManager viewManager = PlatformViewManager.instance;
     final remergedRects = <int, List<ui.Rect>>{};
     int? precedingViewId;
     for (final CompositionEntity entity in composition.entities) {
       if (entity is CompositionPlatformView &&
-          !isRemovedPlatformView(entity.viewId) &&
-          !PlatformViewManager.instance.isInvisible(entity.viewId)) {
+          !isRemovedProxy(entity.viewId) &&
+          !viewManager.isInvisible(entity.viewId)) {
         precedingViewId = entity.viewId;
       } else if (entity is CompositionHitTestProxy &&
           isRemovedProxy(entity.viewId) &&
@@ -881,6 +869,10 @@ class PlatformViewEmbedder {
           sceneHost.insertBefore(element, root.nextSibling);
         }
       }
+    }
+    if (removedViewIds != null) {
+      _compositionOrder.removeWhere(removedViewIds.contains);
+      printWarning('Cannot render platform views: ${removedViewIds.join(', ')}. $reason');
     }
   }
 
@@ -1089,7 +1081,7 @@ class PlatformViewEmbedder {
     if (missingViewIds.isNotEmpty) {
       _prunePlatformViews(
         composition,
-        missingViewIds,
+        removedViewIds: missingViewIds,
         devicePixelRatio: devicePixelRatio,
         reason: 'These views were disposed while they were being composited.',
       );

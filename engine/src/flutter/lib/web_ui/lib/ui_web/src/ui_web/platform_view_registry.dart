@@ -31,8 +31,10 @@ void debugOverridePlatformViewRegistry(PlatformViewRegistry? value) {
   _platformViewRegistryOverride = value;
 }
 
-/// Returns whether the platform view with [viewId] was registered with
-/// `isVisible: false`.
+/// Returns whether the platform view with [viewId] belongs to a factory
+/// registered with `isVisible: false`.
+///
+/// Returns `false` if no platform view with [viewId] has been created.
 ///
 /// Used by Flutter's rendering library; apps shouldn't call this directly.
 ///
