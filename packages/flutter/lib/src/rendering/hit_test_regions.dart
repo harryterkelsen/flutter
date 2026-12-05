@@ -787,9 +787,13 @@ Float64List? computeHitTestRegions(RenderObject root) {
   // a hit-test region if it covers a platform view that has already been
   // painted.
   void addClaimedRect(Rect localRect, Matrix4 transform, Rect? hitTestClip) {
-    // An empty rect (including an inverted one) contains no points, but its
-    // transformed bounding box could be non-empty, so reject it up front.
-    if (localRect.isEmpty) {
+    // Reject non-finite rects (NaN or infinite edges) and empty/inverted rects
+    // up front: an empty or inverted rect's transformed bounding box can be
+    // non-empty, Rect.isEmpty is false for NaN edges (which
+    // MatrixUtils.transformRect can drop under rotation to yield a finite box),
+    // and intersecting with hitTestClip can clamp an infinite edge to a finite
+    // value. Rect.largest is finite and passes through.
+    if (!localRect.isFinite || localRect.isEmpty) {
       return;
     }
     // Map the local rect into the root coordinate space and clip it to what
