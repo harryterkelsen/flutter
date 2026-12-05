@@ -719,6 +719,13 @@ class PlatformViewEmbedder {
         }
       }
     }
+    Set<int>? invisibleProxyViewIds;
+    for (final CompositionEntity entity in composition.entities) {
+      if (entity is CompositionHitTestProxy &&
+          PlatformViewManager.instance.isInvisible(entity.viewId)) {
+        (invisibleProxyViewIds ??= <int>{}).add(entity.viewId);
+      }
+    }
     if (invisibleProxyViewIds != null) {
       indexMap ??= List<int>.generate(composition.entities.length, (int index) => index);
       _pruneInvisibleHitTestProxies(
