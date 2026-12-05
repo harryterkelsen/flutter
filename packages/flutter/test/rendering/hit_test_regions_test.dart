@@ -226,6 +226,23 @@ class _PointHitTestPainter extends CustomPainter {
   bool shouldRepaint(_PointHitTestPainter oldDelegate) => point != oldDelegate.point;
 }
 
+/// A painter that always reports a hit and counts [hitTest] invocations.
+class _CountingHitTestPainter extends CustomPainter {
+  int calls = 0;
+
+  @override
+  void paint(Canvas canvas, Size size) {}
+
+  @override
+  bool hitTest(Offset position) {
+    calls += 1;
+    return true;
+  }
+
+  @override
+  bool shouldRepaint(_CountingHitTestPainter oldDelegate) => false;
+}
+
 /// The payload expected for [groups], given in paint order as
 /// `(platformViewId, claimedRects)`: for each group, the ID, the number of
 /// rects, and then each rect's left, top, right and bottom multiplied by
@@ -1922,6 +1939,33 @@ void main() {
         ..add(_at(const Rect.fromLTWH(0, 0, 300, 300), _platformView(2)))
         ..add(_at(const Rect.fromLTWH(50, 50, 0, 0), _hitTarget()));
       expect(regionsAfterFrame(), _payload(<(int, List<Rect>)>[(2, <Rect>[])]));
+
+      // Empty RenderCustomPaint skips painter and foregroundPainter hitTest,
+      // while a zero-size box with a registered region visitor still claims a
+      // non-empty padded local rect.
+      final painter = _CountingHitTestPainter();
+      final foregroundPainter = _CountingHitTestPainter();
+      expect(
+        regionsFor(
+          _stack(<RenderBox>[
+            _at(const Rect.fromLTWH(0, 0, 300, 300), _platformView(2)),
+            for (final Size size in const <Size>[Size.zero, Size(0, 50), Size(50, 0)])
+              _at(
+                const Offset(50, 50) & size,
+                RenderCustomPaint(painter: painter, foregroundPainter: foregroundPainter),
+              ),
+            _at(
+              const Rect.fromLTWH(50, 50, 0, 0),
+              _RegionHitTestBox(<Rect>[const Rect.fromLTRB(-10, -10, 10, 10)]),
+            ),
+          ]),
+        ),
+        _payload(<(int, List<Rect>)>[
+          (2, <Rect>[const Rect.fromLTRB(40, 40, 60, 60)]),
+        ]),
+      );
+      expect(painter.calls, 0);
+      expect(foregroundPainter.calls, 0);
     });
 
     test('boxes scaled to zero or only touching a platform view edge claim nothing', () {
@@ -2722,6 +2766,40 @@ void main() {
 
       gate.childrenHitTestable = false;
       expect(regionsAfterFrame(), _payload(<(int, List<Rect>)>[(1, <Rect>[]), (2, <Rect>[])]));
+
+      // Also gates descendants when registered on a non-RenderBox (RenderSliver).
+      var sliverChildrenHitTestable = false;
+      final RenderSliver sliver = _sliver(
+        150,
+        _stack(<RenderBox>[
+          _at(const Rect.fromLTWH(10, 10, 40, 30), _hitTarget()),
+          _at(const Rect.fromLTWH(0, 50, 100, 100), _platformView(3)),
+          _at(const Rect.fromLTWH(10, 60, 40, 30), _hitTarget()),
+        ]),
+      );
+      registerHitTestRegionChildrenFilter(sliver, () => sliverChildrenHitTestable);
+      final viewport = RenderViewport(
+        crossAxisDirection: AxisDirection.right,
+        offset: ViewportOffset.zero(),
+        children: <RenderSliver>[sliver],
+      );
+      expect(
+        regionsFor(
+          _stack(<RenderBox>[
+            _at(const Rect.fromLTWH(0, 0, 400, 400), _platformView(1)),
+            _at(const Rect.fromLTWH(0, 0, 400, 400), viewport),
+          ]),
+        ),
+        _payload(<(int, List<Rect>)>[(1, <Rect>[]), (3, <Rect>[])]),
+      );
+      sliverChildrenHitTestable = true;
+      expect(
+        regionsAfterFrame(),
+        _payload(<(int, List<Rect>)>[
+          (1, <Rect>[const Rect.fromLTWH(10, 10, 40, 30)]),
+          (3, <Rect>[const Rect.fromLTWH(10, 60, 40, 30)]),
+        ]),
+      );
     });
 
     test('a non-ignoring IgnorePointer or non-absorbing AbsorbPointer under an ignoring '
@@ -3584,6 +3662,29 @@ void main() {
     for (final c in cases) {
       expect(hitTestsChildrenOutsideBoundsFor(c.box), c.expected, reason: '${c.box.runtimeType}');
     }
+
+    final gate = _RenderHitTestOutsideBoundsGate(outsideBounds: false);
+    expect(hitTestsChildrenOutsideBoundsFor(gate), isFalse);
+    gate.outsideBounds = true;
+    expect(hitTestsChildrenOutsideBoundsFor(gate), isTrue);
+
+    final overriddenTransform = RenderTransform(
+      transform: Matrix4.translationValues(25.0, 25.0, 0.0),
+      child: _hitTarget(),
+    );
+    registerHitTestRegionOutsideBoundsFilter(overriddenTransform, () => false);
+    expect(hitTestsChildrenOutsideBoundsFor(overriddenTransform), isFalse);
+    expect(
+      regionsFor(
+        _stack(<RenderBox>[
+          _at(const Rect.fromLTWH(0, 0, 400, 400), _platformView(1)),
+          _at(const Rect.fromLTWH(100, 100, 50, 50), overriddenTransform),
+        ]),
+      ),
+      _payload(<(int, List<Rect>)>[
+        (1, <Rect>[const Rect.fromLTRB(125, 125, 150, 150)]),
+      ]),
+    );
   });
 
   test('registered region rects claim a region only if they contain points after clipping', () {
@@ -3604,6 +3705,31 @@ void main() {
         region: const Rect.fromLTRB(40, 10, 10, 40),
         expectedRects: <Rect>[],
       ),
+      (
+        description: 'NaN left',
+        region: const Rect.fromLTRB(double.nan, 10, 40, 40),
+        expectedRects: <Rect>[],
+      ),
+      (
+        description: 'NaN right',
+        region: const Rect.fromLTRB(10, 10, double.nan, 40),
+        expectedRects: <Rect>[],
+      ),
+      (
+        description: 'NaN bottom',
+        region: const Rect.fromLTRB(10, 10, 40, double.nan),
+        expectedRects: <Rect>[],
+      ),
+      (
+        description: 'positive infinity right',
+        region: const Rect.fromLTRB(0, 0, double.infinity, 40),
+        expectedRects: <Rect>[],
+      ),
+      (
+        description: 'negative infinity left',
+        region: const Rect.fromLTRB(double.negativeInfinity, 0, 40, 40),
+        expectedRects: <Rect>[],
+      ),
       // Rect.largest conventionally means "everywhere"; it is clipped to the
       // ancestor clip at (50, 50, 150, 150).
       (
@@ -3613,25 +3739,33 @@ void main() {
       ),
     ];
 
+    final transforms = <(String, Matrix4)>[
+      ('scale', Matrix4.diagonal3Values(2.0, 2.0, 1.0)),
+      ('rotate', Matrix4.rotationZ(0.5)),
+    ];
     for (final c in cases) {
-      final RenderStack stack = _stack(<RenderBox>[
-        _at(const Rect.fromLTWH(0, 0, 400, 400), _platformView(1)),
-        _at(
-          const Rect.fromLTWH(50, 50, 100, 100),
-          RenderClipRect(
-            child: RenderTransform(
-              transform: Matrix4.diagonal3Values(2.0, 2.0, 1.0),
-              child: _RegionHitTestBox(<Rect>[c.region]),
+      for (final (String transformLabel, Matrix4 transform) in transforms) {
+        for (final (String order, RenderBox box) in <(String, RenderBox)>[
+          ('pre-order', _RegionHitTestBox(<Rect>[c.region])),
+          ('post-order', _PostOrderRegionBox(<Rect>[c.region])),
+        ]) {
+          final RenderStack stack = _stack(<RenderBox>[
+            _at(const Rect.fromLTWH(0, 0, 400, 400), _platformView(1)),
+            _at(
+              const Rect.fromLTWH(50, 50, 100, 100),
+              RenderClipRect(
+                child: RenderTransform(transform: transform, child: box),
+              ),
             ),
-          ),
-        ),
-      ]);
+          ]);
 
-      expect(
-        regionsFor(stack),
-        _payload(<(int, List<Rect>)>[(1, c.expectedRects)]),
-        reason: c.description,
-      );
+          expect(
+            regionsFor(stack),
+            _payload(<(int, List<Rect>)>[(1, c.expectedRects)]),
+            reason: '${c.description} ($transformLabel, $order)',
+          );
+        }
+      }
     }
   });
 
@@ -3836,6 +3970,63 @@ void main() {
       _payload(<(int, List<Rect>)>[
         (1, <Rect>[preRect, postRect, const Rect.fromLTWH(2, 102, 8, 8)]),
         (2, <Rect>[const Rect.fromLTWH(103, 103, 9, 9), const Rect.fromLTWH(200, 0, 50, 50)]),
+      ]),
+    );
+
+    // Overwriting one hook on a node with all five registered preserves the
+    // other four callbacks (including registerHitTestRegionPaintOrderVisitor).
+    final RenderBox childA = _at(const Rect.fromLTWH(60, 0, 20, 20), _hitTarget());
+    final RenderBox childB = _at(const Rect.fromLTWH(0, 0, 50, 50), _platformView(3));
+    final allFiveNode = RenderStack(
+      textDirection: TextDirection.ltr,
+      clipBehavior: Clip.none,
+      children: <RenderBox>[childA, childB],
+    );
+    var allFiveChildrenHitTestable = true;
+    var allFiveOutsideBounds = true;
+    var paintOrderCalls = 0;
+    registerHitTestRegionChildrenFilter(allFiveNode, () => allFiveChildrenHitTestable);
+    registerHitTestRegionOutsideBoundsFilter(allFiveNode, () => allFiveOutsideBounds);
+    registerHitTestRegionPaintOrderVisitor(allFiveNode, (RenderObjectVisitor visitor) {
+      paintOrderCalls += 1;
+      visitor(childB);
+      visitor(childA);
+    });
+    registerHitTestRegionVisitor(allFiveNode, (HitTestRegionVisitor visitor) {
+      visitor(const Rect.fromLTWH(1, 1, 5, 5));
+    });
+    registerPostOrderHitTestRegionVisitor(allFiveNode, (HitTestRegionVisitor visitor) {
+      visitor(const Rect.fromLTWH(2, 2, 6, 6));
+    });
+    const updatedPre = Rect.fromLTWH(4, 4, 7, 7);
+    registerHitTestRegionVisitor(allFiveNode, (HitTestRegionVisitor visitor) {
+      visitor(updatedPre);
+    });
+    final visitedOrder = <RenderObject>[];
+    visitChildrenInPaintOrder(allFiveNode, visitedOrder.add);
+    expect(visitedOrder, <RenderObject>[childB, childA]);
+    expect(hitTestsChildrenOutsideBoundsFor(allFiveNode), isTrue);
+    expect(
+      regionsFor(
+        _stack(<RenderBox>[
+          _at(const Rect.fromLTWH(0, 0, 400, 400), _platformView(1)),
+          _at(const Rect.fromLTWH(0, 0, 50, 50), allFiveNode),
+        ]),
+      ),
+      _payload(<(int, List<Rect>)>[
+        (1, <Rect>[updatedPre]),
+        (3, <Rect>[const Rect.fromLTWH(60, 0, 20, 20), const Rect.fromLTWH(2, 2, 6, 6)]),
+      ]),
+    );
+    expect(paintOrderCalls, 2);
+    allFiveChildrenHitTestable = false;
+    allFiveOutsideBounds = false;
+    expect(hitTestsChildrenOutsideBoundsFor(allFiveNode), isFalse);
+    expect(
+      regionsAfterFrame(),
+      _payload(<(int, List<Rect>)>[
+        (1, <Rect>[updatedPre]),
+        (3, <Rect>[const Rect.fromLTWH(2, 2, 6, 6)]),
       ]),
     );
   });
