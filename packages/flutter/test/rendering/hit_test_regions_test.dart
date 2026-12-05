@@ -585,14 +585,29 @@ void main() {
       parent.adoptChild(child);
       final pIgnorer = RenderIgnorePointer(ignoring: false);
       final pAbsorber = RenderAbsorbPointer(absorbing: false);
+      final pSliverIgnorer = RenderSliverIgnorePointer(ignoring: false);
       final cIgnorer = RenderIgnorePointer(ignoring: false);
       final cAbsorber = RenderAbsorbPointer(absorbing: false);
+      final cSliverIgnorer = RenderSliverIgnorePointer(ignoring: false);
       final PlatformViewRenderBox pv = _platformView(
         1,
         hitTestBehavior: PlatformViewHitTestBehavior.transparent,
       );
-      final RenderStack childRoot = _stack([pv, cIgnorer, cAbsorber]);
-      parent.rootNode = _stack([pIgnorer, pAbsorber]);
+      final cViewport = RenderViewport(
+        crossAxisDirection: AxisDirection.right,
+        offset: ViewportOffset.zero(),
+        children: <RenderSliver>[cSliverIgnorer],
+      );
+      final RenderStack childRoot = _stack([pv, cIgnorer, cAbsorber, cViewport]);
+      parent.rootNode = _stack([
+        pIgnorer,
+        pAbsorber,
+        RenderViewport(
+          crossAxisDirection: AxisDirection.right,
+          offset: ViewportOffset.zero(),
+          children: <RenderSliver>[pSliverIgnorer],
+        ),
+      ]);
       child.rootNode = childRoot;
       addTearDown(() {
         child.rootNode = null;
@@ -613,6 +628,7 @@ void main() {
       void setChildPointers(bool value) {
         cIgnorer.ignoring = value;
         cAbsorber.absorbing = value;
+        cSliverIgnorer.ignoring = value;
       }
 
       void probeChild(bool value) {
@@ -627,9 +643,10 @@ void main() {
       expectUpdates(() {
         pIgnorer.ignoring = true;
         pAbsorber.absorbing = true;
+        pSliverIgnorer.ignoring = true;
         requestHitTestRegionsUpdate(parent);
       }, 0);
-      expectUpdates(() => probeChild(false), 3);
+      expectUpdates(() => probeChild(false), 4);
       expectUpdates(() => setChildPointers(false), 0);
 
       pv.hitTestBehavior = PlatformViewHitTestBehavior.translucent;
@@ -653,7 +670,8 @@ void main() {
       pv.hitTestBehavior = PlatformViewHitTestBehavior.opaque;
       childRoot
         ..remove(cIgnorer)
-        ..remove(cAbsorber);
+        ..remove(cAbsorber)
+        ..remove(cViewport);
       expectUpdates(() => setChildPointers(true), 0);
       childRoot.remove(pv);
       expectUpdates(() => requestHitTestRegionsUpdate(child), 0);
