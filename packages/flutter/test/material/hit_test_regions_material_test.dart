@@ -500,4 +500,56 @@ void main() {
     expect(debugLastHitTestRegionsFor(RendererBinding.instance.rootPipelineOwner), isNull);
     expect(lastAttachedRegions, isNull);
   });
+
+  group('when the flag is already on before _enableHitTestRegions', () {
+    late bool initialGroupInterceptorsEnabled;
+
+    setUpAll(() {
+      initialGroupInterceptorsEnabled = isAutomaticPointerInterceptorsEnabled;
+      isAutomaticPointerInterceptorsEnabled = true;
+    });
+
+    tearDownAll(() {
+      final bool restored = isAutomaticPointerInterceptorsEnabled;
+      isAutomaticPointerInterceptorsEnabled = initialGroupInterceptorsEnabled;
+      // _enableHitTestRegions and tearDown restored the value the test started
+      // with, not a hardcoded false.
+      expect(restored, isTrue);
+    });
+
+    testWidgets('turning the flag off clears the dialog barrier region on the next frame', (
+      WidgetTester tester,
+    ) async {
+      _enableHitTestRegions(tester);
+      Float64List? lastAttachedRegions;
+      debugAttachHitTestRegionsToSceneOverride = (ui.Scene scene, Float64List? regions) {
+        lastAttachedRegions = regions;
+      };
+      addTearDown(() => debugAttachHitTestRegionsToSceneOverride = null);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: SizedBox.expand(key: _bodyKey, child: _buildPlatformView(1)),
+          ),
+        ),
+      );
+      await _openFromBody(
+        tester,
+        (BuildContext context) => showDialog<void>(
+          context: context,
+          builder: (_) => const AlertDialog(title: Text('dialog')),
+        ),
+      );
+      _expectFullyCovered(tester, _lastGroups());
+
+      // Leave the flag off so that _enableHitTestRegions has something to
+      // restore.
+      isAutomaticPointerInterceptorsEnabled = false;
+      tester.binding.scheduleFrame();
+      await tester.pump();
+      expect(debugLastHitTestRegionsFor(RendererBinding.instance.rootPipelineOwner), isNull);
+      expect(lastAttachedRegions, isNull);
+    });
+  });
 }
