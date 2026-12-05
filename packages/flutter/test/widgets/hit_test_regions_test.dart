@@ -976,6 +976,66 @@ void main() {
     );
   });
 
+  testWidgets('an OverlayPortal child is painted after its whole overlay entry and under later '
+      'entries, and stops claiming once hidden', (WidgetTester tester) async {
+    configureTestView(tester);
+    const portalChild = Rect.fromLTWH(10, 20, 100, 50);
+
+    final controller = OverlayPortalController()..show();
+    await tester.pumpWidget(
+      Directionality(
+        textDirection: TextDirection.ltr,
+        child: Overlay(
+          initialEntries: <OverlayEntry>[
+            // The OverlayPortal comes before platform view 2 in this entry, but
+            // its overlay child is painted after the whole entry.
+            OverlayEntry(
+              builder: (BuildContext context) => Stack(
+                children: <Widget>[
+                  Positioned.fill(child: _platformView(1)),
+                  OverlayPortal(
+                    controller: controller,
+                    overlayChildBuilder: (BuildContext context) => Positioned.fromRect(
+                      rect: portalChild,
+                      child: const Listener(behavior: HitTestBehavior.opaque),
+                    ),
+                  ),
+                  Positioned.fromRect(
+                    rect: const Rect.fromLTWH(0, 0, 400, 300),
+                    child: _platformView(2),
+                  ),
+                ],
+              ),
+            ),
+            // Platform view 3, in the next entry, is painted over the overlay
+            // child, so the overlay child claims nothing in its group.
+            OverlayEntry(
+              builder: (BuildContext context) => Positioned.fromRect(
+                rect: const Rect.fromLTWH(0, 0, 50, 300),
+                child: _platformView(3),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+    expect(
+      _lastPayload(),
+      equals(Float64List.fromList(<double>[1.0, 0.0, 2.0, 1.0, 10.0, 20.0, 110.0, 70.0, 3.0, 0.0])),
+    );
+
+    controller.hide();
+    await tester.pump();
+    expect(_lastPayload(), equals(Float64List.fromList(<double>[1.0, 0.0, 2.0, 0.0, 3.0, 0.0])));
+
+    controller.show();
+    await tester.pump();
+    expect(
+      _lastPayload(),
+      equals(Float64List.fromList(<double>[1.0, 0.0, 2.0, 1.0, 10.0, 20.0, 110.0, 70.0, 3.0, 0.0])),
+    );
+  });
+
   testWidgets(
     'CompositedTransformFollower claims its rect at the target position of the current frame',
     (WidgetTester tester) async {
