@@ -259,12 +259,13 @@ void main() {
     );
     await tester.pumpAndSettle();
 
-    // PV1's group has exactly the claims painted between PV1 and PV2,
-    // including the barrier; PV2's group has only what is painted after PV2.
+    // PV1's group collapses to the full-screen barrier, which covers PV1 and
+    // subsumes homeButton and dialogHeader; PV2's group has only what is
+    // painted after PV2.
     final Map<int, Set<Rect>> regions = _lastRegions();
     expect(regions.keys, <int>[1, 2]);
     expect(regions, <int, Set<Rect>>{
-      1: <Rect>{homeButton, barrier, dialogHeader},
+      1: <Rect>{barrier},
       2: <Rect>{dialogButton},
     });
 
