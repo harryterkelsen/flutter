@@ -327,8 +327,10 @@ final Expando<_HitTestRegionHooks> _hitTestRegionHooks = Expando<_HitTestRegionH
   '_hitTestRegionHooks',
 );
 
-// Fast-path flags so [computeHitTestRegions] and [_visitChildrenInPaintOrderFor]
+// Fast-path flags so [computeHitTestRegions] and [visitChildrenInPaintOrder]
 // skip Expando (JS WeakMap) lookups until at least one hook is registered.
+// Once one is, [computeHitTestRegions] still looks up each visited render
+// object at most once and passes the result to [_visitChildrenInPaintOrderFor].
 bool _hasHitTestRegionHooks = false;
 bool _hasPaintOrderHooks = false;
 
@@ -369,14 +371,15 @@ bool _hitTestsChildrenOutsideBoundsFor(RenderBox node) {
 }
 
 // Visits [node]'s immediate children that are painted, in paint order.
+//
+// [hooks] must be the result of looking up [node] in [_hitTestRegionHooks]
+// (or null if [node] has none); this function never looks it up itself.
 void _visitChildrenInPaintOrderFor(
   RenderObject node,
-  RenderObjectVisitor visitor, {
   _HitTestRegionHooks? hooks,
-}) {
-  final void Function(RenderObjectVisitor visitor)? hook =
-      (hooks ?? (_hasPaintOrderHooks ? _hitTestRegionHooks[node] : null))
-          ?.visitChildrenInPaintOrder;
+  RenderObjectVisitor visitor,
+) {
+  final void Function(RenderObjectVisitor visitor)? hook = hooks?.visitChildrenInPaintOrder;
   if (hook != null) {
     hook(visitor);
     return;
@@ -468,7 +471,11 @@ void _visitChildrenInPaintOrderFor(
 /// Visits the immediate children of [node] that are painted, in paint order.
 @visibleForTesting
 void visitChildrenInPaintOrder(RenderObject node, RenderObjectVisitor visitor) {
-  _visitChildrenInPaintOrderFor(node, visitor);
+  _visitChildrenInPaintOrderFor(
+    node,
+    _hasPaintOrderHooks ? _hitTestRegionHooks[node] : null,
+    visitor,
+  );
 }
 
 // Whether [transform] is finite and invertible both in 3D (matching
@@ -698,6 +705,7 @@ Float64List? computeHitTestRegions(RenderObject root) {
       return;
     }
 
+    // The only hook lookup for [node]; the result is passed on below.
     final _HitTestRegionHooks? hooks = _hasHitTestRegionHooks ? _hitTestRegionHooks[node] : null;
 
     // A painted, non-transparent platform view starts a new group. Everything
@@ -758,7 +766,7 @@ Float64List? computeHitTestRegions(RenderObject root) {
     bool computedChildHitClip = !childrenCanClaim;
     // Descend into the painted children in paint order, accumulating each
     // child's paint transform and clips.
-    _visitChildrenInPaintOrderFor(node, (RenderObject child) {
+    _visitChildrenInPaintOrderFor(node, hooks, (RenderObject child) {
       // A box that has never been laid out (for example, an overlay entry
       // that has been offstage since it was inserted) is not painted, and
       // computing its clip or its children's transforms may read its size.
@@ -799,7 +807,7 @@ Float64List? computeHitTestRegions(RenderObject root) {
         canClaim: childrenCanClaim,
         isPainted: isPainted && node.paintsChild(child),
       );
-    }, hooks: hooks);
+    });
 
     // An absorbing AbsorbPointer absorbs pointer events over its whole bounds,
     // including over any platform view inside it, so it claims its bounds
