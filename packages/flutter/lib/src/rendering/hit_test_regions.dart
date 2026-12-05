@@ -362,6 +362,69 @@ typedef HitTestRegionVisitor = void Function(Rect localRect);
 ///   overlap a platform view and accept pointer events.
 typedef _PlatformViewHitTestGroup = ({int viewId, Rect platformViewRect, List<Rect> rects});
 
+typedef _DebugPlatformViewInfo = ({
+  PlatformViewRenderBox box,
+  bool canClaim,
+  Rect? hitTestClip,
+  List<RenderObject> claimers,
+});
+
+class _DebugHitTestRegionTracker {
+  final List<_DebugPlatformViewInfo> platformViews = <_DebugPlatformViewInfo>[];
+  final Map<RenderObject, int> visitOrder = <RenderObject, int>{};
+  var _nextVisitOrder = 0;
+  RenderObject? currentClaimer;
+
+  bool recordVisit(RenderObject node) {
+    visitOrder[node] = _nextVisitOrder++;
+    return true;
+  }
+
+  bool addPlatformView(
+    PlatformViewRenderBox box, {
+    required bool canClaim,
+    required Rect? hitTestClip,
+  }) {
+    platformViews.add((
+      box: box,
+      canClaim: canClaim,
+      hitTestClip: hitTestClip,
+      claimers: <RenderObject>[],
+    ));
+    return true;
+  }
+
+  bool setCurrentClaimer(RenderObject node) {
+    currentClaimer = node;
+    return true;
+  }
+
+  bool compactClaimer(int sourceIndex, int targetIndex) {
+    if (targetIndex != sourceIndex) {
+      final List<RenderObject> claimers = platformViews.last.claimers;
+      claimers[targetIndex] = claimers[sourceIndex];
+    }
+    return true;
+  }
+
+  bool finishAddClaim(int writeIndex) {
+    platformViews.last.claimers
+      ..length = writeIndex
+      ..add(currentClaimer!);
+    return true;
+  }
+
+  bool verify(RenderObject root, List<_PlatformViewHitTestGroup> groups) {
+    _debugVerifyHitTestRegions(
+      root: root,
+      groups: groups,
+      platformViews: platformViews,
+      visitOrder: visitOrder,
+    );
+    return true;
+  }
+}
+
 // Per-render-object hit-test region overrides registered by render objects
 // outside `rendering/` or those with library-private state (such as
 // `RenderFlow`, `_RenderTheater`, and `RenderTwoDimensionalViewport`).
@@ -562,6 +625,17 @@ void _visitHitTestRegionsFor(
       node.hitTestSelf(node.size.center(Offset.zero))) {
     visitor(Offset.zero & node.size);
   }
+}
+
+/// Calls [visitor] with each unclipped local rectangle in which [node] accepts
+/// pointer events before its descendants are visited.
+@visibleForTesting
+void visitHitTestRegions(RenderBox node, HitTestRegionVisitor visitor) {
+  _visitHitTestRegionsFor(
+    node,
+    visitor,
+    hooks: _hasHitTestRegionHooks ? _hitTestRegionHooks[node] : null,
+  );
 }
 
 // Calls [visitor] with each unclipped local rectangle in which [node] accepts
@@ -1002,6 +1076,9 @@ bool _isExcludedPlatformView(PlatformViewRenderBox view) {
 /// * Platform views themselves are leaves of the walk; their children (if any)
 ///   are not visited, registered hit-test region hooks on them are ignored, and
 ///   they do not claim regions.
+/// * In debug builds, setting [debugCheckHitTestRegions] to true cross-checks
+///   the computed regions against [RenderBox.hitTest] after the walk completes
+///   to detect over-claimed and under-claimed regions.
 ///
 /// ## Encoding
 ///
@@ -1062,6 +1139,11 @@ Float64List? computeHitTestRegions(
   final groups = <_PlatformViewHitTestGroup>[];
   var visitedVisiblePlatformViews = 0;
   var currentGroupFullyCovered = false;
+
+  _DebugHitTestRegionTracker? debugTracker;
+  assert(
+    !debugCheckHitTestRegions || (debugTracker = _DebugHitTestRegionTracker()).recordVisit(root),
+  );
 
   bool allPlatformViewsVisited() {
     return totalVisiblePlatformViews != null &&
@@ -1246,11 +1328,13 @@ Float64List? computeHitTestRegions(
         if (writeIndex != i) {
           rects[writeIndex] = existing;
         }
+        assert(debugTracker == null || debugTracker.compactClaimer(i, writeIndex));
         writeIndex++;
       }
     }
     rects.length = writeIndex;
     rects.add(claimedRect);
+    assert(debugTracker == null || debugTracker.finishAddClaim(writeIndex));
 
     if (!currentGroupFullyCovered) {
       var coversAll = true;
@@ -1367,6 +1451,10 @@ Float64List? computeHitTestRegions(
           platformViewRect: platformViewRect,
           rects: <Rect>[],
         ));
+        assert(
+          debugTracker == null ||
+              debugTracker.addPlatformView(node, canClaim: canClaim, hitTestClip: hitTestClip),
+        );
         currentGroupFullyCovered = false;
       }
       return;
@@ -1401,6 +1489,7 @@ Float64List? computeHitTestRegions(
       currentClaimingHooks = hooks;
       currentClaimingWithinBounds = null;
       claimedOwnBounds = false;
+      assert(debugTracker == null || debugTracker.setCurrentClaimer(box!));
       _visitHitTestRegionsFor(box!, claimRegion, hooks: hooks);
       hitTestsWithinBounds = currentClaimingWithinBounds;
       nodeClaimedOwnBounds = claimedOwnBounds;
@@ -1452,11 +1541,13 @@ Float64List? computeHitTestRegions(
       currentTransformIsSimple = isSimpleTransform;
       currentHitTestClip = hitTestClip;
       currentClaimingBox = null;
+      assert(debugTracker == null || debugTracker.setCurrentClaimer(box!));
       _visitPostOrderHitTestRegionsFor(box!, claimRegion, hooks: hooks);
     }
   }
 
   visitChild = (RenderObject child) {
+    assert(debugTracker == null || debugTracker.recordVisit(child));
     if (skipBeforeFirstPlatformView(child)) {
       return;
     }
@@ -1587,5 +1678,504 @@ Float64List? computeHitTestRegions(
     return null;
   }
 
+  assert(debugTracker == null || debugTracker.verify(root, groups));
+
   return _encodeHitTestRegionGroups(groups);
+}
+
+/// Cross-checks the [groups] produced by [computeHitTestRegions] against actual
+/// [RenderBox.hitTest] results at sample points over each platform view.
+///
+/// Reports at most one [FlutterError] per over-claiming or under-claiming target
+/// per pass, skipping sample points shadowed by a platform view painted later
+/// (which owns hit-test routing at those points in its own group).
+void _debugVerifyHitTestRegions({
+  required RenderObject root,
+  required List<_PlatformViewHitTestGroup> groups,
+  required List<_DebugPlatformViewInfo> platformViews,
+  required Map<RenderObject, int> visitOrder,
+}) {
+  final RenderBox rootBox;
+  Matrix4? rootToChild;
+  if (root is RenderView) {
+    if (!root.hasConfiguration) {
+      return;
+    }
+    final RenderBox? child = root.child;
+    if (child == null || !child.hasSize) {
+      return;
+    }
+    // Maps physical points to the child's logical coordinates; this inverts
+    // the same matrix that [RenderView.applyPaintTransform] applies.
+    final Matrix4? physicalToLogical = Matrix4.tryInvert(root.configuration.toMatrix());
+    if (physicalToLogical == null) {
+      return;
+    }
+    rootBox = child;
+    rootToChild = physicalToLogical;
+  } else if (root is RenderBox) {
+    if (!root.hasSize) {
+      return;
+    }
+    rootBox = root;
+  } else {
+    return;
+  }
+
+  final platformViewAncestors = <Set<RenderObject>>[
+    for (final _DebugPlatformViewInfo platformView in platformViews)
+      <RenderObject>{
+        for (
+          RenderObject? ancestor = platformView.box.parent;
+          ancestor != null;
+          ancestor = ancestor.parent
+        )
+          ancestor,
+      },
+  ];
+
+  Offset toRootBoxLocal(Offset point) {
+    return rootToChild == null ? point : MatrixUtils.transformPoint(rootToChild, point);
+  }
+
+  (bool hit, BoxHitTestResult result) hitTestAt(Offset point) {
+    final result = BoxHitTestResult();
+    return (rootBox.hitTest(result, position: toRootBoxLocal(point)), result);
+  }
+
+  bool isDescendantOf(RenderObject node, RenderObject ancestor) {
+    for (RenderObject? parent = node.parent; parent != null; parent = parent.parent) {
+      if (identical(parent, ancestor)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // Entries in [BoxHitTestResult.path] are ordered leaf-to-root, except when
+  // translucent targets (such as HitTestBehavior.translucent) let hit testing
+  // continue into earlier sibling branches before appending themselves at the
+  // end. Walking from the root end while each entry descends from the previous
+  // one isolates the primary opaque target chain that terminated hit testing.
+  RenderObject? opaqueHitRenderObject(BoxHitTestResult result) {
+    RenderObject? current;
+    final Iterable<HitTestEntry> path = result.path;
+    final List<HitTestEntry> entries = path is List<HitTestEntry>
+        ? path
+        : path.toList(growable: false);
+    for (int i = entries.length - 1; i >= 0; i--) {
+      final Object target = entries[i].target;
+      if (target is! RenderObject) {
+        continue;
+      }
+      if (current == null || identical(target, current) || isDescendantOf(target, current)) {
+        current = target;
+      } else {
+        break;
+      }
+    }
+    return current;
+  }
+
+  bool isPlatformViewInRange(PlatformViewRenderBox box, int minIndex, int maxIndex) {
+    for (var k = minIndex; k <= maxIndex; k++) {
+      if (identical(box, platformViews[k].box)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  bool resultIncludesPlatformViewInRange(BoxHitTestResult result, int minIndex, int maxIndex) {
+    for (final HitTestEntry entry in result.path) {
+      final Object target = entry.target;
+      if (target is PlatformViewRenderBox && isPlatformViewInRange(target, minIndex, maxIndex)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // Returns the paint-order visit index of the child of the lowest common
+  // ancestor of [node] and the platform view whose [ancestors] are given, or
+  // null if [node] shares no ancestor with that platform view.
+  int? branchOrderBelowAncestors(RenderObject node, Set<RenderObject> ancestors) {
+    var branch = node;
+    RenderObject? parent = branch.parent;
+    while (parent != null && !ancestors.contains(parent)) {
+      branch = parent;
+      parent = branch.parent;
+    }
+    return parent == null ? null : visitOrder[branch];
+  }
+
+  bool didOpaqueTargetAbovePlatformViewAccept(
+    int platformViewIndex,
+    Offset sample,
+    BoxHitTestResult result,
+  ) {
+    final _DebugPlatformViewInfo platformViewInfo = platformViews[platformViewIndex];
+    final Set<RenderObject> ancestors = platformViewAncestors[platformViewIndex];
+    final RenderObject? hitObject = opaqueHitRenderObject(result);
+    if (hitObject != null && !ancestors.contains(hitObject)) {
+      if (hitObject is PlatformViewRenderBox) {
+        return false;
+      }
+      // [hitObject] is on a sibling subtree of the platform view; compare
+      // paint-order visit indices at the lowest common ancestor.
+      final int? branchOrder = branchOrderBelowAncestors(hitObject, ancestors);
+      final int? platformViewOrder = visitOrder[platformViewInfo.box];
+      return branchOrder != null && platformViewOrder != null && branchOrder > platformViewOrder;
+    }
+
+    // Otherwise [hitObject] is an ancestor of the platform view (for example,
+    // an AbsorbPointer blocking children, or an opaque Scaffold painted behind
+    // a transparent/ignored platform view). If the platform view itself would
+    // accept hits when unblocked, or an absorbing RenderAbsorbPointer between
+    // [hitObject] and the platform view absorbed the hit, a target above the
+    // platform view intercepted the hit.
+    final Rect? platformViewClip = platformViewInfo.hitTestClip;
+    if (platformViewInfo.canClaim &&
+        (platformViewClip == null || platformViewClip.contains(sample)) &&
+        // ignore: invalid_use_of_protected_member
+        platformViewInfo.box.hitTestSelf(Offset.zero)) {
+      return true;
+    }
+
+    final RenderObject lca = hitObject ?? rootBox;
+    if (lca is! RenderBox || !lca.hasSize) {
+      return false;
+    }
+    Offset? lcaLocalPosition;
+    if (hitObject != null) {
+      for (final HitTestEntry entry in result.path) {
+        if (identical(entry.target, lca) && entry is BoxHitTestEntry) {
+          lcaLocalPosition = entry.localPosition;
+          break;
+        }
+      }
+    } else if (identical(lca, rootBox)) {
+      lcaLocalPosition = toRootBoxLocal(sample);
+    }
+
+    if (lcaLocalPosition != null) {
+      RenderAbsorbPointer? topmostAbsorber;
+      RenderObject? branch;
+      RenderObject? child = platformViewInfo.box;
+      RenderObject? parent = child.parent;
+      while (parent != null) {
+        if (parent is RenderAbsorbPointer && parent.absorbing) {
+          topmostAbsorber = parent;
+        } else if (!_hitTestsChildrenFor(
+          parent,
+          hooks: _hasHitTestRegionHooks ? _hitTestRegionHooks[parent] : null,
+        )) {
+          topmostAbsorber = null;
+        }
+        if (identical(parent, lca)) {
+          branch = child;
+          break;
+        }
+        child = parent;
+        parent = child.parent;
+      }
+      if (hitObject == null && lca is RenderAbsorbPointer && lca.absorbing) {
+        return true;
+      }
+      if (topmostAbsorber != null) {
+        if (branch is! RenderBox || !branch.hasSize) {
+          return true;
+        }
+        final RenderBox branchBox = branch;
+        final branchTransform = Matrix4.identity();
+        lca.applyPaintTransform(branchBox, branchTransform);
+        if (BoxHitTestResult().addWithPaintTransform(
+          transform: branchTransform,
+          position: lcaLocalPosition,
+          hitTest: (BoxHitTestResult r, Offset pos) => branchBox.hitTest(r, position: pos),
+        )) {
+          return true;
+        }
+      }
+    }
+
+    // When the platform view itself ignores hits, re-test only sibling branches
+    // of the lowest common ancestor painted after the platform view so opaque
+    // ancestors painted behind it do not trigger false under-claims.
+    final int? platformViewOrder = visitOrder[platformViewInfo.box];
+    if (lcaLocalPosition == null || platformViewOrder == null) {
+      return false;
+    }
+    final childTransform = Matrix4.identity();
+    for (final MapEntry<RenderObject, int> visited in visitOrder.entries) {
+      final RenderObject child = visited.key;
+      if (visited.value > platformViewOrder &&
+          identical(child.parent, lca) &&
+          child is RenderBox &&
+          child.hasSize) {
+        childTransform.setIdentity();
+        lca.applyPaintTransform(child, childTransform);
+        final bool childAccepted = BoxHitTestResult().addWithPaintTransform(
+          transform: childTransform,
+          position: lcaLocalPosition,
+          hitTest: (BoxHitTestResult r, Offset pos) => child.hitTest(r, position: pos),
+        );
+        if (childAccepted) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  // Finds an opaque non-platform-view target in [result.path] painted above
+  // [platformViewIndex] when hit testing still fell through to a platform view
+  // (for example, because a child accepted hits inside an ancestor
+  // RenderMouseRegion with opaque: false).
+  RenderObject? opaqueTargetBeforePlatformView(
+    int platformViewIndex,
+    int maxBlockingPlatformViewIndex,
+    BoxHitTestResult result,
+  ) {
+    final _DebugPlatformViewInfo platformViewInfo = platformViews[platformViewIndex];
+    final Set<RenderObject> ancestors = platformViewAncestors[platformViewIndex];
+    final int? platformViewOrder = visitOrder[platformViewInfo.box];
+    if (platformViewOrder == null) {
+      return null;
+    }
+    for (final HitTestEntry entry in result.path) {
+      final Object target = entry.target;
+      if (target is PlatformViewRenderBox) {
+        if (isPlatformViewInRange(target, platformViewIndex, maxBlockingPlatformViewIndex)) {
+          return null;
+        }
+        if (entry is BoxHitTestEntry &&
+            target.hitTest(BoxHitTestResult(), position: entry.localPosition)) {
+          return null;
+        }
+        continue;
+      }
+      if (target is! RenderBox || entry is! BoxHitTestEntry || ancestors.contains(target)) {
+        continue;
+      }
+      final int? branchOrder = branchOrderBelowAncestors(target, ancestors);
+      if (branchOrder != null &&
+          branchOrder > platformViewOrder &&
+          target.hitTest(BoxHitTestResult(), position: entry.localPosition)) {
+        return target;
+      }
+    }
+    return null;
+  }
+
+  (bool accepted, BoxHitTestResult result, RenderObject? hitObject)
+  hitOpaqueTargetAbovePlatformView(
+    Offset point, {
+    required int platformViewIndex,
+    required int maxBlockingPlatformViewIndex,
+  }) {
+    final (bool hit, BoxHitTestResult result) = hitTestAt(point);
+    if (!hit) {
+      return (false, result, null);
+    }
+    if (!resultIncludesPlatformViewInRange(
+      result,
+      platformViewIndex,
+      maxBlockingPlatformViewIndex,
+    )) {
+      if (didOpaqueTargetAbovePlatformViewAccept(platformViewIndex, point, result)) {
+        return (true, result, opaqueHitRenderObject(result) ?? root);
+      }
+    }
+    final RenderObject? fallbackTarget = opaqueTargetBeforePlatformView(
+      platformViewIndex,
+      maxBlockingPlatformViewIndex,
+      result,
+    );
+    return (fallbackTarget != null, result, fallbackTarget);
+  }
+
+  // Points covered by a platform view painted later belong to that later
+  // platform view's group rather than an earlier group underneath it.
+  bool isCoveredByLaterPlatformView(Offset point, int afterGroup) {
+    for (int k = afterGroup + 1; k < groups.length; k++) {
+      if (groups[k].platformViewRect.contains(point)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  bool isClaimedInOrAfterGroup(Offset point, int startGroup) {
+    for (int g = groups.length - 1; g >= startGroup; g--) {
+      final List<Rect> rects = groups[g].rects;
+      for (var r = 0; r < rects.length; r++) {
+        if (rects[r].contains(point)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  final reportedMismatches = <(bool, Object)>{};
+  void reportMismatch(bool isOverClaim, Object targetKey, List<DiagnosticsNode> parts) {
+    if (!reportedMismatches.add((isOverClaim, targetKey))) {
+      return;
+    }
+    FlutterError.reportError(
+      FlutterErrorDetails(
+        exception: FlutterError.fromParts(parts),
+        library: 'rendering library',
+        context: ErrorDescription('while checking hit-test regions'),
+      ),
+    );
+  }
+
+  // Over-claim check: each emitted proxy rect overlapping an earlier-or-same
+  // platform view must correspond to an opaque Flutter hit target painted above
+  // that platform view.
+  const sampleFractions = <(double, double)>[
+    (0.5, 0.5),
+    (0.25, 0.25),
+    (0.75, 0.25),
+    (0.25, 0.75),
+    (0.75, 0.75),
+  ];
+  for (var g = 0; g < groups.length; g++) {
+    final List<Rect> rects = groups[g].rects;
+    final List<RenderObject> groupClaimers = platformViews[g].claimers;
+    for (var r = 0; r < rects.length; r++) {
+      final Rect rect = rects[r];
+      final RenderObject claimer = groupClaimers[r];
+      for (var platformViewIndex = 0; platformViewIndex <= g; platformViewIndex++) {
+        final Rect platformViewRect = groups[platformViewIndex].platformViewRect;
+        if (!platformViewRect.isFinite ||
+            platformViewRect.isEmpty ||
+            !rect.overlaps(platformViewRect)) {
+          continue;
+        }
+        final Rect overlap = rect.intersect(platformViewRect);
+        if (!overlap.isFinite || overlap.isEmpty) {
+          continue;
+        }
+
+        Offset? exposedSample;
+        for (final (double fx, double fy) in sampleFractions) {
+          final candidate = Offset(
+            overlap.left + overlap.width * fx,
+            overlap.top + overlap.height * fy,
+          );
+          if (overlap.contains(candidate) && !isCoveredByLaterPlatformView(candidate, g)) {
+            exposedSample = candidate;
+            break;
+          }
+        }
+        if (exposedSample == null ||
+            hitOpaqueTargetAbovePlatformView(
+              exposedSample,
+              platformViewIndex: platformViewIndex,
+              maxBlockingPlatformViewIndex: g,
+            ).$1) {
+          continue;
+        }
+
+        // Fallback for rounded or shaped targets (for example, StadiumBorder
+        // buttons) that claim their rectangular bounding box when only a corner
+        // slice overlaps the platform view: sample the point in [overlap]
+        // closest to [rect.center] where the shape interior is most likely hit.
+        final double dxMargin = overlap.width < 1.0 ? overlap.width * 0.25 : 0.5;
+        final double dyMargin = overlap.height < 1.0 ? overlap.height * 0.25 : 0.5;
+        final nearClaimCenter = Offset(
+          clampDouble(rect.center.dx, overlap.left + dxMargin, overlap.right - dxMargin),
+          clampDouble(rect.center.dy, overlap.top + dyMargin, overlap.bottom - dyMargin),
+        );
+        if (nearClaimCenter != exposedSample &&
+            overlap.contains(nearClaimCenter) &&
+            !isCoveredByLaterPlatformView(nearClaimCenter, g) &&
+            hitOpaqueTargetAbovePlatformView(
+              nearClaimCenter,
+              platformViewIndex: platformViewIndex,
+              maxBlockingPlatformViewIndex: g,
+            ).$1) {
+          continue;
+        }
+
+        reportMismatch(true, claimer, <DiagnosticsNode>[
+          ErrorSummary('Hit-test region over-claim detected for ${describeIdentity(claimer)}.'),
+          ErrorDescription(
+            '${describeIdentity(claimer)} reported hit-test region $rect over platform view '
+            '${groups[platformViewIndex].viewId}, but hitTest at $exposedSample did not resolve '
+            'to an opaque target above that platform view.',
+          ),
+          ErrorHint(
+            'Ensure that ${claimer.runtimeType} only claims hit-test regions '
+            'where hitTest accepts pointer events.',
+          ),
+          claimer.describeForError('The render object that over-claimed a hit-test region was'),
+        ]);
+      }
+    }
+  }
+
+  // Under-claim check: sample an interior grid over each platform view's bounds
+  // and verify that any unclaimed point does not hit an opaque Flutter target
+  // painted above that platform view.
+  const gridDivisions = 16;
+  for (var platformViewIndex = 0; platformViewIndex < groups.length; platformViewIndex++) {
+    final Rect platformViewRect = groups[platformViewIndex].platformViewRect;
+    if (!platformViewRect.isFinite || platformViewRect.isEmpty) {
+      continue;
+    }
+    for (var gy = 0; gy < gridDivisions; gy++) {
+      final double y =
+          platformViewRect.top + platformViewRect.height * ((gy + 0.5) / gridDivisions);
+      for (var gx = 0; gx < gridDivisions; gx++) {
+        final sample = Offset(
+          platformViewRect.left + platformViewRect.width * ((gx + 0.5) / gridDivisions),
+          y,
+        );
+        if (!platformViewRect.contains(sample)) {
+          continue;
+        }
+
+        if (isCoveredByLaterPlatformView(sample, platformViewIndex) ||
+            isClaimedInOrAfterGroup(sample, platformViewIndex)) {
+          continue;
+        }
+
+        final (
+          bool accepted,
+          BoxHitTestResult result,
+          RenderObject? matchedHitObject,
+        ) = hitOpaqueTargetAbovePlatformView(
+          sample,
+          platformViewIndex: platformViewIndex,
+          maxBlockingPlatformViewIndex: groups.length - 1,
+        );
+        if (!accepted) {
+          continue;
+        }
+        final RenderObject hitObject = matchedHitObject!;
+        final Object? firstTarget = result.path.isNotEmpty ? result.path.first.target : null;
+        final Object topTarget = (firstTarget != null && firstTarget is! RenderObject)
+            ? firstTarget
+            : hitObject;
+        reportMismatch(false, topTarget, <DiagnosticsNode>[
+          ErrorSummary('Hit-test region under-claim detected for ${describeIdentity(topTarget)}.'),
+          ErrorDescription(
+            'Hit testing at $sample over platform view ${groups[platformViewIndex].viewId} '
+            'accepted pointer events at ${describeIdentity(topTarget)}'
+            '${identical(topTarget, hitObject) ? '' : ' (within ${describeIdentity(hitObject)})'}, '
+            'but no hit-test region covered that point.',
+          ),
+          ErrorHint(
+            'Ensure that ${hitObject.runtimeType} (or an ancestor) reports '
+            'hit-test regions matching where its hitTest accepts pointer events.',
+          ),
+          hitObject.describeForError('The render object that accepted the hit test was'),
+        ]);
+      }
+    }
+  }
 }
