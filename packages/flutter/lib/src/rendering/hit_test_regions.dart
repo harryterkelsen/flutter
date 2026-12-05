@@ -314,18 +314,15 @@ final Expando<_HitTestRegionHooks> _hitTestRegionHooks = Expando<_HitTestRegionH
 );
 
 // Fast-path flags so [computeHitTestRegions], [visitChildrenInPaintOrder], and
-// [hitTestsChildrenOutsideBoundsFor] skip Expando (JS WeakMap) lookups until at
-// least one hook of that kind is registered. Once one is,
-// [computeHitTestRegions] still looks up each visited render object at most once
-// and passes the result to the internal dispatch helpers. The flags are separate
-// so that hooks of one kind can be added without making unrelated dispatch
-// helpers look up the Expando.
+// [hitTestsChildrenOutsideBoundsFor] skip Expando (JS WeakMap) lookups until a
+// relevant hook is registered. Once [_hasHitTestRegionHooks] is true,
+// [computeHitTestRegions] looks up each visited non-leaf render object once and
+// passes the result to the internal dispatch helpers. [_hasPaintOrderHooks] and
+// [_hasOutsideBoundsHooks] stay separate so the `@visibleForTesting` entry
+// points only look up the Expando when a hook of their kind exists.
 bool _hasHitTestRegionHooks = false;
-bool _hasHitTestsChildrenHooks = false;
 bool _hasPaintOrderHooks = false;
 bool _hasOutsideBoundsHooks = false;
-bool _hasVisitRegionsHooks = false;
-bool _hasPostOrderHooks = false;
 
 /// Registers whether pointer events can reach [node]'s children, to be used by
 /// [computeHitTestRegions].
@@ -336,7 +333,6 @@ bool _hasPostOrderHooks = false;
 @internal
 void registerHitTestRegionChildrenFilter(RenderObject node, bool Function() hitTestsChildren) {
   _hasHitTestRegionHooks = true;
-  _hasHitTestsChildrenHooks = true;
   (_hitTestRegionHooks[node] ??= _HitTestRegionHooks()).hitTestsChildren = hitTestsChildren;
 }
 
@@ -388,7 +384,6 @@ void registerHitTestRegionVisitor(
   void Function(HitTestRegionVisitor visitor) visitor,
 ) {
   _hasHitTestRegionHooks = true;
-  _hasVisitRegionsHooks = true;
   (_hitTestRegionHooks[node] ??= _HitTestRegionHooks()).visitHitTestRegions = visitor;
 }
 
@@ -405,7 +400,6 @@ void registerPostOrderHitTestRegionVisitor(
   void Function(HitTestRegionVisitor visitor) visitor,
 ) {
   _hasHitTestRegionHooks = true;
-  _hasPostOrderHooks = true;
   (_hitTestRegionHooks[node] ??= _HitTestRegionHooks()).visitPostOrderHitTestRegions = visitor;
 }
 
@@ -473,6 +467,15 @@ void _visitHitTestRegionsFor(
   // behind it. Its children are visited separately and still claim their own
   // regions.
   if (node is RenderMouseRegion && !node.opaque) {
+    return;
+  }
+  // When absorbing, RenderAbsorbPointer.hitTest returns size.contains(position)
+  // without calling hitTestSelf (its claim runs post-order in
+  // _visitPostOrderHitTestRegionsFor). When ignoring,
+  // RenderIgnorePointer.hitTest returns false without calling hitTestSelf.
+  // Skip pre-order hitTestSelf so subclasses do not claim while gated.
+  if ((node is RenderAbsorbPointer && node.absorbing) ||
+      (node is RenderIgnorePointer && node.ignoring)) {
     return;
   }
   if (node.hasSize &&
@@ -879,22 +882,13 @@ Float64List? computeHitTestRegions(RenderObject root) {
       return;
     }
 
-    // This is the only hook lookup for [node].
-    final _HitTestRegionHooks? hooks = _hasHitTestRegionHooks ? _hitTestRegionHooks[node] : null;
-
-    // Pointer events reach [node]'s children only if they reach [node] and
-    // [node] passes them on. A render object that stops them from reaching its
-    // children (an ignoring RenderIgnorePointer or RenderSliverIgnorePointer,
-    // or an absorbing RenderAbsorbPointer) may still claim its own regions (an
-    // absorbing AbsorbPointer claims its bounds after its subtree), but
-    // nothing in its subtree does.
-    final bool childrenCanClaim = canClaim && _hitTestsChildrenFor(node, hooks: hooks);
-
     // A painted, non-transparent platform view starts a new group. Everything
     // visited after this point paints on top of it. Unpainted platform views
     // (such as those inside Opacity(0.0)) and platform views that do not
     // hit-test themselves (such as PlatformViewHitTestBehavior.transparent
-    // views) do not receive pointer events and are skipped.
+    // views) do not receive pointer events and are skipped. Platform views are
+    // strictly leaves of the walk, so handle them before looking up or invoking
+    // any hooks.
     if (node is PlatformViewRenderBox) {
       // ignore: invalid_use_of_protected_member
       if (!isPainted || !node.hitTestSelf(Offset.zero)) {
@@ -914,6 +908,17 @@ Float64List? computeHitTestRegions(RenderObject root) {
       }
       return;
     }
+
+    // This is the only hook lookup for [node].
+    final _HitTestRegionHooks? hooks = _hasHitTestRegionHooks ? _hitTestRegionHooks[node] : null;
+
+    // Pointer events reach [node]'s children only if they reach [node] and
+    // [node] passes them on. A render object that stops them from reaching its
+    // children (an ignoring RenderIgnorePointer or RenderSliverIgnorePointer,
+    // or an absorbing RenderAbsorbPointer) may still claim its own regions (an
+    // absorbing AbsorbPointer claims its bounds after its subtree), but
+    // nothing in its subtree does.
+    final bool childrenCanClaim = canClaim && _hitTestsChildrenFor(node, hooks: hooks);
 
     // Nothing can cover a platform view until one has been painted, and
     // render objects that pointer events cannot reach never claim a region.
