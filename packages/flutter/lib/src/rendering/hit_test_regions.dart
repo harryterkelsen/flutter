@@ -1155,7 +1155,7 @@ Float64List? computeHitTestRegions(RenderObject root, {bool enableEarlyStop = tr
     final int? descendantsClipMissedAtGroupCount = nodeClaimedOwnBounds
         ? groups.length
         : clipMissedAtGroupCount;
-    final Rect? descendantsHitTestClip = hitTestClip;
+    final descendantsHitTestClip = hitTestClip;
     final bool hasDescendantsHitTestClip =
         !childrenCanClaim || box == null || (hitTestClip != null && hitTestClip.isEmpty);
 
@@ -1211,21 +1211,21 @@ Float64List? computeHitTestRegions(RenderObject root, {bool enableEarlyStop = tr
     if (child is RenderBox && !child.hasSize) {
       return;
     }
-    final RenderObject node = currentParent;
-    final int depth = currentDepth;
+    final node = currentParent;
+    final depth = currentDepth;
     final Matrix4 transform = transformStack[depth];
-    final Rect? clip = currentClip;
+    final clip = currentClip;
     var descendantsHitTestClip = currentDescendantsHitTestClip;
-    final bool hadDescendantsHitTestClip = currentHasDescendantsHitTestClip;
-    final _HitTestRegionHooks? parentHooks = currentParentHooks;
-    final bool? parentHitTestsWithinBounds = currentHitTestsWithinBounds;
-    final bool childCanClaim = currentCanClaim;
-    final bool parentIsPainted = currentIsPainted;
+    final hadDescendantsHitTestClip = currentHasDescendantsHitTestClip;
+    final parentHooks = currentParentHooks;
+    final parentHitTestsWithinBounds = currentHitTestsWithinBounds;
+    final childCanClaim = currentCanClaim;
+    final parentIsPainted = currentIsPainted;
     var clipMissedAtGroupCount = currentClipMissedAtGroupCount;
 
     if (!hadDescendantsHitTestClip) {
       currentHasDescendantsHitTestClip = true;
-      final RenderBox box = node as RenderBox;
+      final box = node as RenderBox;
       final bool withinBounds =
           parentHitTestsWithinBounds ?? !_hitTestsChildrenOutsideBoundsFor(box, hooks: parentHooks);
       if (withinBounds) {
