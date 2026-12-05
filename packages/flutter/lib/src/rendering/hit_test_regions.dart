@@ -887,7 +887,10 @@ Rect _toGlobal(Rect localRect, Matrix4 transform) {
 Float64List? computeHitTestRegions(RenderObject root, {bool enableEarlyStop = true}) {
   final groups = <_PlatformViewHitTestGroup>[];
   final PipelineOwner? owner = root.owner;
-  final int? totalPlatformViews = owner == null ? null : _attachedPlatformViews[owner]?.length;
+  final Set<PlatformViewRenderBox>? attachedPlatformViews = owner == null
+      ? null
+      : _attachedPlatformViews[owner];
+  final int? totalPlatformViews = attachedPlatformViews?.length;
   var visitedPlatformViews = 0;
   var currentGroupFullyCovered = false;
 
@@ -910,6 +913,10 @@ Float64List? computeHitTestRegions(RenderObject root, {bool enableEarlyStop = tr
       }
     }
     return false;
+  }
+
+  bool clipMissesAllPlatformViews(Rect clip) {
+    return clip.isEmpty || (clip.isFinite && !overlapsAnyPlatformView(clip));
   }
 
   // Returns the clip, in [parent]'s coordinate space, that [parent] applies
@@ -974,9 +981,6 @@ Float64List? computeHitTestRegions(RenderObject root, {bool enableEarlyStop = tr
     if (!localRect.isFinite || localRect.isEmpty) {
       return;
     }
-    if (currentNodeBounds != null && _rectContains(localRect, currentNodeBounds!)) {
-      claimedOwnBounds = true;
-    }
     // Map the local rect into the root coordinate space and clip it to what
     // can actually be hit.
     final Rect claimedRect = intersectClip(
@@ -985,6 +989,25 @@ Float64List? computeHitTestRegions(RenderObject root, {bool enableEarlyStop = tr
     );
     if (!claimedRect.isFinite || claimedRect.isEmpty) {
       return;
+    }
+    // Mark own bounds claimed only after the transformed, clipped claim is
+    // finite and non-empty (so a dropped overflowing claim does not hide
+    // finite child targets) and covers the transformed, clipped bounds (a
+    // perspective transform crossing w = 0 can fold a larger local rect inside
+    // a smaller transformed rect).
+    if (currentNodeBounds != null &&
+        !claimedOwnBounds &&
+        (localRect == currentNodeBounds ||
+            (_rectContains(localRect, currentNodeBounds!) &&
+                (_isSimple2dScaleTranslate(currentTransform) ||
+                    _rectContains(
+                      claimedRect,
+                      intersectClip(
+                        currentHitTestClip,
+                        toGlobalOrZero(currentNodeBounds!, currentTransform),
+                      ),
+                    ))))) {
+      claimedOwnBounds = true;
     }
     // Only content that covers a platform view needs a region; everywhere
     // else Flutter already receives the pointer events.
@@ -1091,8 +1114,10 @@ Float64List? computeHitTestRegions(RenderObject root, {bool enableEarlyStop = tr
       if (!node.hitTestSelf(Offset.zero)) {
         return;
       }
-      visitedPlatformViews += 1;
-      assert(totalPlatformViews == null || visitedPlatformViews <= totalPlatformViews);
+      if (attachedPlatformViews != null && attachedPlatformViews.contains(node)) {
+        visitedPlatformViews += 1;
+        assert(visitedPlatformViews <= totalPlatformViews!);
+      }
       if (!isPainted) {
         return;
       }
@@ -1238,7 +1263,7 @@ Float64List? computeHitTestRegions(RenderObject root, {bool enableEarlyStop = tr
         currentDescendantsHitTestClip = descendantsHitTestClip;
         if (groups.isNotEmpty &&
             clipMissedAtGroupCount != groups.length &&
-            !overlapsAnyPlatformView(descendantsHitTestClip)) {
+            clipMissesAllPlatformViews(descendantsHitTestClip)) {
           clipMissedAtGroupCount = groups.length;
           currentClipMissedAtGroupCount = clipMissedAtGroupCount;
           if (allPlatformViewsVisited()) {
@@ -1261,13 +1286,13 @@ Float64List? computeHitTestRegions(RenderObject root, {bool enableEarlyStop = tr
       if (groups.isNotEmpty &&
           childClipMissedAtGroupCount != groups.length &&
           childHitTestClip != null &&
-          !overlapsAnyPlatformView(childHitTestClip)) {
+          clipMissesAllPlatformViews(childHitTestClip)) {
         childClipMissedAtGroupCount = groups.length;
       }
     } else if (childClipMissedAtGroupCount != null &&
         childClipMissedAtGroupCount != groups.length &&
         childHitTestClip != null &&
-        !overlapsAnyPlatformView(childHitTestClip)) {
+        clipMissesAllPlatformViews(childHitTestClip)) {
       childClipMissedAtGroupCount = groups.length;
     }
 
