@@ -48,9 +48,11 @@ void main() {
   final TestRenderingFlutterBinding binding = TestRenderingFlutterBinding.ensureInitialized();
   late ViewConfiguration initialConfiguration;
   late bool initialInterceptorsEnabled;
+  late bool initialEnableHitTestRegionsOnAllPlatforms;
 
   setUp(() {
     initialInterceptorsEnabled = isAutomaticPointerInterceptorsEnabled;
+    initialEnableHitTestRegionsOnAllPlatforms = debugEnableHitTestRegionsOnAllPlatforms;
     initialConfiguration = binding.renderView.configuration;
     binding.renderView.configuration = _viewConfiguration();
     debugEnableHitTestRegionsOnAllPlatforms = true;
@@ -61,7 +63,7 @@ void main() {
     binding.renderView.child = null;
     flushHitTestRegions(binding.rootPipelineOwner);
     isAutomaticPointerInterceptorsEnabled = initialInterceptorsEnabled;
-    debugEnableHitTestRegionsOnAllPlatforms = false;
+    debugEnableHitTestRegionsOnAllPlatforms = initialEnableHitTestRegionsOnAllPlatforms;
     debugIsInvisiblePlatformViewOverride = null;
     binding.renderView.configuration = initialConfiguration;
   });
