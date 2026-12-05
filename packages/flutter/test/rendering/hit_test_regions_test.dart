@@ -1948,9 +1948,8 @@ void main() {
     test('invisible platform views skip the hit-test region walk and clear previously reported regions', () {
       enableTimelineCollection();
 
-      if (!kIsWeb) {
-        expect(isInvisiblePlatformView(1), isFalse);
-      }
+      expect(debugIsInvisiblePlatformViewOverride, isNull);
+      expect(isInvisiblePlatformView(999999), isFalse);
 
       final invisibleIds = <int>{1};
       _setInvisiblePlatformViews(invisibleIds);
