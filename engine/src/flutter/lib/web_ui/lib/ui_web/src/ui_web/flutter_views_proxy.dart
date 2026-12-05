@@ -2,8 +2,28 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 import 'dart:js_interop';
+import 'dart:typed_data';
 
 import 'package:ui/src/engine.dart';
+import 'package:ui/ui.dart' as ui;
+
+/// Attaches hit-test [regions] to [scene] so the web engine pairs them
+/// atomically with [scene] when it renders.
+///
+/// The [regions] are encoded as a flat, paint-ordered list of groups,
+/// `[platformViewId, n, (left, top, right, bottom) × n, …]`, in physical
+/// pixels. Passing `null` clears any regions previously attached to [scene].
+///
+/// Scenes that weren't built by the engine's [ui.SceneBuilder] are ignored.
+///
+/// Used by Flutter's rendering library; apps shouldn't call this directly.
+// Low-level helper for Flutter's rendering library (`dart:ui_web` is accessible
+// from `package:flutter`, while `@internal` blocks cross-package imports).
+void setSceneHitTestRegions(ui.Scene scene, Float64List? regions) {
+  if (scene is LayerScene) {
+    scene.hitTestRegions = regions;
+  }
+}
 
 /// Exposes web-only functionality for this app's `FlutterView`s objects.
 final FlutterViewManagerProxy views = FlutterViewManagerProxy(

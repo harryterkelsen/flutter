@@ -1,0 +1,10 @@
+// Copyright 2014 The Flutter Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+import 'dart:typed_data';
+import 'dart:ui' as ui;
+
+/// No-op on non-web platforms where hit-test regions are not attached to
+/// scenes.
+void attachHitTestRegionsToScene(ui.Scene scene, Float64List? regions) {}

@@ -444,7 +444,13 @@ abstract class Renderer {
     ViewRasterizer rasterizer,
     FrameTimingRecorder? recorder,
   ) async {
-    await rasterizer.draw((scene as LayerScene).layerTree, size, recorder);
+    final layerScene = scene as LayerScene;
+    await rasterizer.draw(
+      layerScene.layerTree,
+      size,
+      recorder,
+      hitTestRegions: layerScene.hitTestRegions,
+    );
     recorder?.submitTimings();
   }
 

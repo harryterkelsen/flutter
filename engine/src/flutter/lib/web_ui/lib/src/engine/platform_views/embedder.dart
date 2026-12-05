@@ -2,10 +2,15 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 import 'dart:math' as math;
+import 'dart:typed_data';
 
 import 'package:meta/meta.dart';
 import 'package:ui/src/engine.dart';
 import 'package:ui/ui.dart' as ui;
+
+/// A `<flt-hit-test-proxy>` element, together with the rects (in physical
+/// pixels) and device pixel ratio it was last built with.
+typedef _HitTestProxyElement = ({DomElement element, List<ui.Rect> rects, double devicePixelRatio});
 
 /// This composites HTML views into the [ui.Scene].
 class PlatformViewEmbedder {
@@ -52,6 +57,17 @@ class PlatformViewEmbedder {
   /// The most recent composition.
   Composition _activeComposition = Composition();
 
+  /// The most recent hit-test regions, as groups of rects (in physical pixels)
+  /// in paint order.
+  ///
+  /// See [updateHitTestRegions].
+  List<HitTestProxyGroup> _hitTestRegionGroups = const <HitTestProxyGroup>[];
+
+  /// The `<flt-hit-test-proxy>` elements of the hit-test proxies in the scene,
+  /// keyed by the id of the platform view they follow, together with the rects
+  /// (in physical pixels) and device pixel ratio they were last built with.
+  final Map<int, _HitTestProxyElement> _hitTestProxies = <int, _HitTestProxyElement>{};
+
   /// Returns the most recent composition. Only used in tests.
   Composition get debugActiveComposition => _activeComposition;
 
@@ -95,6 +111,152 @@ class PlatformViewEmbedder {
   /// scene.
   void addPictureToUnoptimizedScene(PictureLayer picture) {
     _context.sceneElements.add(PictureSceneElement(picture));
+  }
+
+  /// Stores the hit-test [regions] attached to the [LayerScene] being rendered.
+  ///
+  /// Called by [ViewRasterizer.draw] right before [submitFrame] so the regions
+  /// stay paired with their scene. A `<flt-hit-test-proxy>` element is placed
+  /// right after each platform view in the scene that ends up with non-empty
+  /// rects, including rects merged from missing platform views (see below).
+  /// Passing `null` or an empty list clears all active hit-test regions.
+  ///
+  /// The rects of a group whose platform view isn't in the scene are merged
+  /// into the rects of the closest preceding group whose platform view is, as
+  /// that content is still painted above it. Groups with no such preceding
+  /// group are ignored.
+  ///
+  /// See [decodeHitTestRegions] for the encoding of [regions].
+  void updateHitTestRegions(Float64List? regions) {
+    _hitTestRegionGroups = regions == null || regions.isEmpty
+        ? const <HitTestProxyGroup>[]
+        : decodeHitTestRegions(regions);
+  }
+
+  /// Inserts a [CompositionHitTestProxy] right after each platform view in
+  /// [composition] that has hit-test regions, including the regions merged
+  /// from the platform views missing from [composition] that follow it.
+  ///
+  /// DOM proxy elements are created and updated after rasterization succeeds,
+  /// alongside platform view DOM updates.
+  void _insertHitTestProxies(Composition composition) {
+    if (_hitTestRegionGroups.isEmpty) {
+      return;
+    }
+    // Views unknown to the PlatformViewManager are pruned after rasterization
+    // anyway (see submitFrame). Skipping them here keeps the composition
+    // compared for canvas leasing equal to the one that is published.
+    final presentViewIds = <int>{
+      for (final CompositionEntity entity in composition.entities)
+        if (entity is CompositionPlatformView &&
+            PlatformViewManager.instance.knowsViewId(entity.viewId))
+          entity.viewId,
+    };
+    final mergedRects = <int, List<ui.Rect>>{};
+    int? precedingViewId;
+    for (final HitTestProxyGroup group in _hitTestRegionGroups) {
+      if (presentViewIds.contains(group.viewId)) {
+        precedingViewId = group.viewId;
+      }
+      if (precedingViewId != null && group.rects.isNotEmpty) {
+        (mergedRects[precedingViewId] ??= <ui.Rect>[]).addAll(group.rects);
+      }
+    }
+    _mergeHitTestProxyRects(composition, mergedRects);
+  }
+
+  /// Adds [rects], keyed by platform view id, to the [CompositionHitTestProxy]
+  /// right after each of those platform views in [composition], inserting a
+  /// proxy where there isn't one yet.
+  ///
+  /// When [indexMap] is provided, `-1` is inserted into it for each inserted
+  /// proxy. When [domCommitted] is true, [composition] is already in the DOM,
+  /// so the proxies' elements are updated, and newly inserted proxies are
+  /// placed into [sceneHost] right after their platform view.
+  void _mergeHitTestProxyRects(
+    Composition composition,
+    Map<int, List<ui.Rect>> rects, {
+    List<int>? indexMap,
+    bool domCommitted = false,
+  }) {
+    if (rects.isEmpty) {
+      return;
+    }
+    final List<CompositionEntity> entities = composition.entities;
+    final insertedViewIds = <int>[];
+    for (var i = 0; i < entities.length; i++) {
+      final CompositionEntity entity = entities[i];
+      if (entity is! CompositionPlatformView) {
+        continue;
+      }
+      final List<ui.Rect>? viewRects = rects[entity.viewId];
+      if (viewRects == null) {
+        continue;
+      }
+      final CompositionEntity? next = i + 1 < entities.length ? entities[i + 1] : null;
+      if (next is CompositionHitTestProxy && next.viewId == entity.viewId) {
+        entities[i + 1] = CompositionHitTestProxy(entity.viewId, <ui.Rect>[
+          ...next.rects,
+          ...viewRects,
+        ]);
+      } else {
+        entities.insert(i + 1, CompositionHitTestProxy(entity.viewId, viewRects));
+        indexMap?.insert(i + 1, -1);
+        insertedViewIds.add(entity.viewId);
+      }
+      i++;
+    }
+    if (!domCommitted) {
+      return;
+    }
+    _updateHitTestProxyElements(composition);
+    for (final viewId in insertedViewIds) {
+      final DomElement? root = _viewClipChains[viewId]?.root;
+      final DomElement? element = _hitTestProxies[viewId]?.element;
+      if (root != null && element != null && root.parentNode == sceneHost) {
+        sceneHost.insertBefore(element, root.nextSibling);
+      }
+    }
+  }
+
+  /// Creates or updates `<flt-hit-test-proxy>` DOM elements for all
+  /// [CompositionHitTestProxy] entities in [composition] whose platform view
+  /// still has a [ViewClipChain].
+  void _updateHitTestProxyElements(Composition composition) {
+    // Proxies are only inserted while there are hit-test regions.
+    if (_hitTestRegionGroups.isEmpty) {
+      return;
+    }
+    final double devicePixelRatio = EngineFlutterDisplay.instance.devicePixelRatio;
+    for (final CompositionEntity entity in composition.entities) {
+      if (entity is! CompositionHitTestProxy) {
+        continue;
+      }
+      // Skip views that were disposed mid-frame (between raster and DOM commit)
+      // so we don't allocate detached proxies.
+      if (!_viewClipChains.containsKey(entity.viewId)) {
+        continue;
+      }
+      final _HitTestProxyElement? proxy = _hitTestProxies[entity.viewId];
+      if (proxy != null &&
+          proxy.devicePixelRatio == devicePixelRatio &&
+          listEquals(proxy.rects, entity.rects)) {
+        continue;
+      }
+      final DomElement element = proxy?.element ?? createHitTestProxyElement();
+      updateHitTestProxyElement(element, entity.rects, devicePixelRatio);
+      _hitTestProxies[entity.viewId] = (
+        element: element,
+        rects: entity.rects,
+        devicePixelRatio: devicePixelRatio,
+      );
+    }
+  }
+
+  /// Removes the `<flt-hit-test-proxy>` element that follows the platform view
+  /// with id [viewId] from the DOM.
+  void _removeHitTestProxy(int viewId) {
+    _hitTestProxies.remove(viewId)?.element.remove();
   }
 
   /// Prepares to composite [viewId].
@@ -312,6 +474,9 @@ class PlatformViewEmbedder {
   Future<void> submitFrame(FrameTimingRecorder? recorder) async {
     final EmbedderFrameContext frameContext = _context;
     final Composition composition = frameContext.optimizedComposition!;
+    // Insert hit-test proxy entities before comparing compositions so proxy
+    // additions/removals participate in canvas leasing and DOM diffing.
+    _insertHitTestProxies(composition);
     // Lease new canvases without removing or reordering the visible composition.
     // Its DOM stays in place while asynchronous rasterization runs.
     List<int>? indexMap = composition.equalsForCompositing(_activeComposition)
@@ -360,6 +525,10 @@ class PlatformViewEmbedder {
     }
 
     // Publish platform-view parameters and DOM order after rasterization.
+    final proxyViewIds = <int>{
+      for (final CompositionEntity entity in composition.entities)
+        if (entity is CompositionHitTestProxy) entity.viewId,
+    };
     Set<int>? invalidViewIds;
     for (final int viewId in _compositionOrder) {
       if (!PlatformViewManager.instance.knowsViewId(viewId)) {
@@ -373,7 +542,10 @@ class PlatformViewEmbedder {
       }
       // Disposing a view can detach its root even when the composition order
       // stays the same. Keep the canvas indices and reconcile the DOM.
-      if (indexMap == null && _viewClipChains[viewId]?.root.parentNode != sceneHost) {
+      if (indexMap == null &&
+          (_viewClipChains[viewId]?.root.parentNode != sceneHost ||
+              (proxyViewIds.contains(viewId) &&
+                  _hitTestProxies[viewId]?.element.parentNode != sceneHost))) {
         indexMap = List<int>.generate(composition.entities.length, (int index) => index);
       }
     }
@@ -386,6 +558,7 @@ class PlatformViewEmbedder {
         reason: 'These views have not been created, or they have been deleted.',
       );
     }
+    _updateHitTestProxyElements(composition);
     if (indexMap == null) {
       // The new composition now owns the same canvases in the same DOM order.
       for (final CompositionEntity entity in _activeComposition.entities) {
@@ -412,14 +585,38 @@ class PlatformViewEmbedder {
     }
   }
 
+  /// Removes the platform views with ids in [viewIds], and their hit-test
+  /// proxies, from [composition].
+  ///
+  /// The rects of a removed hit-test proxy are merged into the hit-test proxy
+  /// of the closest preceding platform view that isn't removed, as that
+  /// content is still painted above it.
+  ///
+  /// When [indexMap] is provided, it's updated to match [composition].
+  /// Otherwise, [composition] is already in the DOM, which is updated too.
   void _prunePlatformViews(
     Composition composition,
     Set<int> viewIds, {
     List<int>? indexMap,
     required String reason,
   }) {
-    bool isPrunedView(CompositionEntity entity) =>
-        entity is CompositionPlatformView && viewIds.contains(entity.viewId);
+    bool isPrunedView(CompositionEntity entity) => switch (entity) {
+      CompositionPlatformView(:final int viewId) ||
+      CompositionHitTestProxy(:final int viewId) => viewIds.contains(viewId),
+      CompositionCanvas() => false,
+    };
+
+    final remergedRects = <int, List<ui.Rect>>{};
+    int? precedingViewId;
+    for (final CompositionEntity entity in composition.entities) {
+      if (entity is CompositionPlatformView && !viewIds.contains(entity.viewId)) {
+        precedingViewId = entity.viewId;
+      } else if (entity is CompositionHitTestProxy &&
+          viewIds.contains(entity.viewId) &&
+          precedingViewId != null) {
+        (remergedRects[precedingViewId] ??= <ui.Rect>[]).addAll(entity.rects);
+      }
+    }
 
     if (indexMap != null) {
       // Preserve the indices of canvases leased before rasterization.
@@ -431,6 +628,13 @@ class PlatformViewEmbedder {
     }
     composition.entities.removeWhere(isPrunedView);
     _compositionOrder.removeWhere(viewIds.contains);
+    viewIds.forEach(_removeHitTestProxy);
+    _mergeHitTestProxyRects(
+      composition,
+      remergedRects,
+      indexMap: indexMap,
+      domCommitted: indexMap == null,
+    );
     printWarning('Cannot render platform views: ${viewIds.join(', ')}. $reason');
   }
 
@@ -469,6 +673,7 @@ class PlatformViewEmbedder {
   void disposeView(int viewId) {
     final ViewClipChain? clipChain = _viewClipChains.remove(viewId);
     clipChain?.root.remove();
+    _removeHitTestProxy(viewId);
     // More cleanup
     _currentCompositionParams.remove(viewId);
     _viewsToRecomposite.remove(viewId);
@@ -543,6 +748,13 @@ class PlatformViewEmbedder {
       staticElements[i] = existingIndexMap[staticElements[i]];
     }
 
+    // A hit-test proxy inserted after the index map was computed reuses the
+    // element of the previous proxy that follows the same platform view.
+    final proxyViewIds = <int>{
+      for (final CompositionEntity entity in composition.entities)
+        if (entity is CompositionHitTestProxy) entity.viewId,
+    };
+
     // Remove elements which are in the active composition, but not in the new
     // composition.
     for (var i = 0; i < _activeComposition.entities.length; i++) {
@@ -560,6 +772,8 @@ class PlatformViewEmbedder {
         );
         rasterizer.releaseOverlay(entity.displayCanvas!);
         entity.displayCanvas = null;
+      } else if (entity is CompositionHitTestProxy && !proxyViewIds.contains(entity.viewId)) {
+        _removeHitTestProxy(entity.viewId);
       }
     }
 
@@ -630,6 +844,8 @@ class PlatformViewEmbedder {
     return switch (entity) {
       CompositionCanvas() => entity.displayCanvas!.hostElement,
       CompositionPlatformView() => _viewClipChains[entity.viewId]?.root,
+      CompositionHitTestProxy() =>
+        _viewClipChains.containsKey(entity.viewId) ? _hitTestProxies[entity.viewId]?.element : null,
     };
   }
 
@@ -692,6 +908,8 @@ class PlatformViewEmbedder {
   /// display canvases and releases them once the pending frame completes.
   void dispose() {
     _viewClipChains.keys.toList().forEach(disposeView);
+    _hitTestProxies.keys.toList().forEach(_removeHitTestProxy);
+    _hitTestRegionGroups = const <HitTestProxyGroup>[];
     _context.disposeRecorders();
     _context = EmbedderFrameContext();
     _currentCompositionParams.clear();

@@ -2,6 +2,8 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+import 'dart:typed_data';
+
 import 'package:test/bootstrap/browser.dart';
 import 'package:test/test.dart';
 import 'package:ui/src/engine.dart';
@@ -60,7 +62,12 @@ class TestViewRasterizer extends ViewRasterizer {
   }
 
   @override
-  Future<void> draw(LayerTree tree, ui.Size frameSize, FrameTimingRecorder? recorder) async {
+  Future<void> draw(
+    LayerTree tree,
+    ui.Size frameSize,
+    FrameTimingRecorder? recorder, {
+    Float64List? hitTestRegions,
+  }) async {
     treesRendered.add(tree);
     sizesRendered.add(frameSize);
     return Future<void>.value();

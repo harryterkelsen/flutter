@@ -2,6 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 import 'dart:async';
+import 'dart:typed_data';
 
 import 'package:meta/meta.dart';
 import 'package:ui/src/engine.dart';
@@ -137,7 +138,16 @@ abstract class ViewRasterizer {
 
   /// Draws the [layerTree] at [frameSize] (in physical pixels) to the screen
   /// for the view associated with this rasterizer.
-  Future<void> draw(LayerTree layerTree, ui.Size frameSize, FrameTimingRecorder? recorder) async {
+  ///
+  /// [hitTestRegions], if provided, carries the hit-test regions attached to
+  /// this scene and is forwarded to [viewEmbedder] right before submitting the
+  /// frame so hit-test proxies stay paired with this scene.
+  Future<void> draw(
+    LayerTree layerTree,
+    ui.Size frameSize,
+    FrameTimingRecorder? recorder, {
+    Float64List? hitTestRegions,
+  }) async {
     // The [frameSize] may be slightly imprecise if the `devicePixelRatio` isn't
     // an integer. For example, if you zoom to 110% in Chrome on a Macbook, the
     // `devicePixelRatio` is `2.200000047683716`, so when the physical size is
@@ -175,6 +185,10 @@ abstract class ViewRasterizer {
       recorder?.recordRasterFinish();
       return;
     }
+    // Apply this scene's hit-test regions only after prepareToDraw() and the
+    // disposal check so we never mutate a disposed embedder and submitFrame()
+    // consumes this exact scene's regions with no intervening await.
+    viewEmbedder.updateHitTestRegions(hitTestRegions);
     _submittingFrame = true;
     try {
       await viewEmbedder.submitFrame(recorder);
