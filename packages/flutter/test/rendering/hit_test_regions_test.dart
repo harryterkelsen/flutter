@@ -5727,5 +5727,35 @@ void main() {
         equals(computeHitTestRegions(invisibleBeforeTwoVisible, enableEarlyStop: false)),
       );
     });
+
+    test('explicit totalVisiblePlatformViews: 0 short-circuits without recounting when enableEarlyStop is true', () {
+      var visibilityChecks = 0;
+      debugIsInvisiblePlatformViewOverride = (int viewId) {
+        visibilityChecks += 1;
+        return viewId == 1;
+      };
+      addTearDown(() => debugIsInvisiblePlatformViewOverride = null);
+
+      final countedChild = _CountingVisitChildrenBox(child: _hitTarget());
+      final RenderStack root = _stack(<RenderBox>[
+        _at(const Rect.fromLTWH(0, 0, 100, 100), _platformView(1)),
+        _at(const Rect.fromLTWH(10, 10, 50, 50), countedChild),
+      ]);
+      layout(root, phase: EnginePhase.composite);
+      expect(attachedPlatformViewsFor(binding.rootPipelineOwner), hasLength(1));
+
+      countedChild.visitChildrenCount = 0;
+      visibilityChecks = 0;
+      expect(computeHitTestRegions(root, totalVisiblePlatformViews: 0), isNull);
+      expect(countedChild.visitChildrenCount, 0);
+      expect(visibilityChecks, 0);
+
+      expect(
+        computeHitTestRegions(root, enableEarlyStop: false, totalVisiblePlatformViews: 0),
+        isNull,
+      );
+      expect(countedChild.visitChildrenCount, 1);
+      expect(visibilityChecks, 1);
+    });
   });
 }
