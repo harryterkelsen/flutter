@@ -51,110 +51,142 @@ List<HitTestProxyGroup> decodeHitTestRegions(Float64List regions) {
   return groups;
 }
 
-final List<DomElement> _proxyElementPool = <DomElement>[];
-final List<DomElement> _rectElementPool = <DomElement>[];
+const int _kMaxProxyElementPoolSize = 16;
+const int _kMaxRectElementPoolSize = 128;
 
-/// Creates an empty `<flt-hit-test-proxy>` element, reusing a pooled element if
-/// available.
+/// Per-view pool of detached `<flt-hit-test-proxy>` containers and child
+/// `<div>` elements reused across frames by `PlatformViewEmbedder`.
 ///
-/// Like platform views, the element is anchored to the top-left corner of the
-/// scene and scales its children from its top-left corner, so that they can be
-/// positioned in physical pixels. The element doesn't receive pointer events
-/// itself. Its children, added by [updateHitTestProxyElement], receive pointer
-/// events in place of the platform views painted below them. The events then
-/// bubble up to the Flutter view, which forwards them to the framework.
-DomElement createHitTestProxyElement() {
-  if (_proxyElementPool.isNotEmpty) {
-    return _proxyElementPool.removeLast();
-  }
-  final DomElement element = createDomElement('flt-hit-test-proxy');
-  // Without an explicit left/top, WebKit places an absolutely positioned
-  // element at its static position, after the preceding siblings. The origin
-  // is explicit so children keep scaling from the top-left corner even if the
-  // element is ever given a size.
-  element.style
-    ..position = 'absolute'
-    ..left = '0'
-    ..top = '0'
-    ..transformOrigin = '0 0 0'
-    ..pointerEvents = 'none';
-  return element;
-}
+/// Pool sizes are capped so a transient burst of hit-testable overlays does not
+/// pin detached DOM nodes indefinitely.
+class HitTestProxyPool {
+  final List<DomElement> _proxyElements = <DomElement>[];
+  final List<DomElement> _rectElements = <DomElement>[];
 
-/// Detaches any child rect elements of [element] and returns both the children
-/// and [element] to the hit-test proxy pools for reuse.
-void releaseHitTestProxyElement(DomElement element) {
-  while (element.lastElementChild != null) {
-    final DomElement child = element.lastElementChild!;
-    child.remove();
-    _rectElementPool.add(child);
-  }
-  _proxyElementPool.add(element);
-}
-
-/// Clears the pooled `<flt-hit-test-proxy>` and child `<div>` elements.
-void clearHitTestProxyPool() {
-  _proxyElementPool.clear();
-  _rectElementPool.clear();
-}
-
-DomElement _createOrTakeRectElement() {
-  if (_rectElementPool.isNotEmpty) {
-    return _rectElementPool.removeLast();
-  }
-  final DomElement rectElement = createDomHTMLDivElement();
-  rectElement.style
-    ..position = 'absolute'
-    ..pointerEvents = 'auto';
-  return rectElement;
-}
-
-/// Updates the children of a `<flt-hit-test-proxy>` [element] in-place with one
-/// child element per rect in [rects], reusing existing and pooled `<div>`
-/// elements.
-///
-/// The children are positioned using the [rects], in physical pixels, and
-/// [element] scales them down to CSS pixels using [devicePixelRatio].
-///
-/// If [previousRects] describes what the existing children of [element] were
-/// last built with, children whose rect is unchanged are left untouched.
-/// Comparing the numbers avoids reading the styles back from the browser, which
-/// serializes them differently from Dart (for example, `10px` rather than
-/// `10.0px`).
-void updateHitTestProxyElement(
-  DomElement element,
-  List<ui.Rect> rects,
-  double devicePixelRatio, {
-  List<ui.Rect>? previousRects,
-  double? previousDevicePixelRatio,
-}) {
-  if (previousDevicePixelRatio != devicePixelRatio) {
-    element.style.transform = 'scale(${1 / devicePixelRatio})';
-  }
-  DomElement? currentChild = element.firstElementChild;
-  for (var i = 0; i < rects.length; i++) {
-    final ui.Rect rect = rects[i];
-    final DomElement rectElement;
-    if (currentChild != null) {
-      rectElement = currentChild;
-      currentChild = currentChild.nextElementSibling;
-      if (previousRects != null && i < previousRects.length && previousRects[i] == rect) {
-        continue;
-      }
-    } else {
-      rectElement = _createOrTakeRectElement();
-      element.append(rectElement);
+  /// Returns an empty `<flt-hit-test-proxy>` element, reusing a pooled element
+  /// if available.
+  ///
+  /// Like platform views, the element is anchored to the top-left corner of the
+  /// scene and scales its children from its top-left corner, so that they can
+  /// be positioned in physical pixels. The element doesn't receive pointer
+  /// events itself. Its children, added by [updateProxyElement], receive
+  /// pointer events in place of the platform views painted below them. The
+  /// events then bubble up to the Flutter view, which forwards them to the
+  /// framework.
+  ///
+  /// Pooled elements retain the `style.transform` from their prior use; callers
+  /// must pass `previousDevicePixelRatio: null` (or omit it) on the first
+  /// [updateProxyElement] call after acquiring an element.
+  DomElement acquireProxyElement() {
+    if (_proxyElements.isNotEmpty) {
+      return _proxyElements.removeLast();
     }
-    rectElement.style
-      ..left = '${rect.left}px'
-      ..top = '${rect.top}px'
-      ..width = '${rect.width}px'
-      ..height = '${rect.height}px';
+    final DomElement element = createDomElement('flt-hit-test-proxy');
+    // Without an explicit left/top, WebKit places an absolutely positioned
+    // element at its static position, after the preceding siblings. The origin
+    // is explicit so children keep scaling from the top-left corner even if the
+    // element is ever given a size.
+    element.style
+      ..position = 'absolute'
+      ..left = '0'
+      ..top = '0'
+      ..transformOrigin = '0 0 0'
+      ..pointerEvents = 'none';
+    return element;
   }
-  while (currentChild != null) {
-    final DomElement? next = currentChild.nextElementSibling;
-    currentChild.remove();
-    _rectElementPool.add(currentChild);
-    currentChild = next;
+
+  /// Detaches any child rect elements of [element] and returns both the
+  /// children and [element] to this pool for reuse, up to the pool caps.
+  void releaseProxyElement(DomElement element) {
+    for (
+      DomElement? child = element.lastElementChild;
+      child != null;
+      child = element.lastElementChild
+    ) {
+      child.remove();
+      if (_rectElements.length < _kMaxRectElementPoolSize) {
+        _rectElements.add(child);
+      }
+    }
+    if (_proxyElements.length < _kMaxProxyElementPoolSize) {
+      _proxyElements.add(element);
+    }
+  }
+
+  /// Clears all pooled `<flt-hit-test-proxy>` and child `<div>` elements.
+  void clear() {
+    _proxyElements.clear();
+    _rectElements.clear();
+  }
+
+  DomElement _acquireRectElement() {
+    if (_rectElements.isNotEmpty) {
+      return _rectElements.removeLast();
+    }
+    final DomElement rectElement = createDomHTMLDivElement();
+    rectElement.style
+      ..position = 'absolute'
+      ..pointerEvents = 'auto';
+    return rectElement;
+  }
+
+  /// Updates the children of a `<flt-hit-test-proxy>` [element] in-place with
+  /// one child element per rect in [rects], reusing existing and pooled `<div>`
+  /// elements.
+  ///
+  /// The children are positioned using the [rects], in physical pixels, and
+  /// [element] scales them down to CSS pixels using [devicePixelRatio].
+  ///
+  /// Writing `element.style.transform` is skipped when
+  /// [previousDevicePixelRatio] equals [devicePixelRatio]. Callers must pass
+  /// `null` (or omit it) for newly created or pooled elements returned by
+  /// [acquireProxyElement].
+  ///
+  /// If [previousRects] describes what the existing children of [element] were
+  /// last built with, children whose rect is unchanged are left untouched.
+  /// Comparing the numbers avoids reading the styles back from the browser,
+  /// which serializes them differently from Dart (for example, `10px` rather
+  /// than `10.0px`).
+  void updateProxyElement(
+    DomElement element,
+    List<ui.Rect> rects,
+    double devicePixelRatio, {
+    List<ui.Rect>? previousRects,
+    double? previousDevicePixelRatio,
+  }) {
+    if (previousDevicePixelRatio != devicePixelRatio) {
+      element.style.transform = 'scale(${1 / devicePixelRatio})';
+    }
+    DomElement? currentChild = element.firstElementChild;
+    for (var i = 0; i < rects.length; i++) {
+      final ui.Rect rect = rects[i];
+      final shouldAppend = currentChild == null;
+      final DomElement rectElement;
+      if (currentChild != null) {
+        rectElement = currentChild;
+        currentChild = currentChild.nextElementSibling;
+        if (previousRects != null && i < previousRects.length && previousRects[i] == rect) {
+          continue;
+        }
+      } else {
+        rectElement = _acquireRectElement();
+      }
+      rectElement.style
+        ..left = '${rect.left}px'
+        ..top = '${rect.top}px'
+        ..width = '${rect.width}px'
+        ..height = '${rect.height}px';
+      if (shouldAppend) {
+        element.append(rectElement);
+      }
+    }
+    while (currentChild != null) {
+      final DomElement? next = currentChild.nextElementSibling;
+      currentChild.remove();
+      if (_rectElements.length < _kMaxRectElementPoolSize) {
+        _rectElements.add(currentChild);
+      }
+      currentChild = next;
+    }
   }
 }

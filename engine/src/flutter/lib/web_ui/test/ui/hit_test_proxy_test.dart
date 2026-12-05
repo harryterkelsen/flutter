@@ -530,26 +530,10 @@ Future<void> testMain() async {
       test(
         'updates proxies when a platform view becomes known while reusing the same payload',
         () async {
-          final ui.Rect pv1Physical = _scale(_pv1Rect, dpr);
-          final ui.Rect pv2Physical = _scale(_pv2Rect, dpr);
-          ui.Scene buildWithUnknownView() {
-            final sb = ui.SceneBuilder();
-            sb.pushOffset(0, 0);
-            sb.addPlatformView(
-              _pv1,
-              offset: pv1Physical.topLeft,
-              width: pv1Physical.width,
-              height: pv1Physical.height,
-            );
-            sb.addPlatformView(
-              _unknownViewId,
-              offset: pv2Physical.topLeft,
-              width: pv2Physical.width,
-              height: pv2Physical.height,
-            );
-            sb.pop();
-            return sb.build();
-          }
+          ui.Scene buildWithUnknownView() => _buildPlatformViewsScene(<(int, ui.Rect)>[
+            (_pv1, _pv1Rect),
+            (_unknownViewId, _pv2Rect),
+          ], dpr);
 
           final Float64List payload = _payload(<(int, List<ui.Rect>)>[
             (_pv1, <ui.Rect>[_barrierRect]),
@@ -612,19 +596,8 @@ Future<void> testMain() async {
 
         // Frame 2: remove PV1 from the scene and clear regions so PV1's proxy and
         // its 2 child <div> elements are released into the pools.
-        final ui.Rect pv2Physical = _scale(_pv2Rect, dpr);
-        ui.Scene buildPv2OnlyScene() {
-          final sb = ui.SceneBuilder();
-          sb.pushOffset(0, 0);
-          sb.addPlatformView(
-            _pv2,
-            offset: pv2Physical.topLeft,
-            width: pv2Physical.width,
-            height: pv2Physical.height,
-          );
-          sb.pop();
-          return sb.build();
-        }
+        ui.Scene buildPv2OnlyScene() =>
+            _buildPlatformViewsScene(<(int, ui.Rect)>[(_pv2, _pv2Rect)], dpr);
 
         await _renderWithHitTestRegions(buildPv2OnlyScene(), Float64List(0));
         expect(_proxies(), isEmpty);
@@ -726,31 +699,14 @@ Future<void> testMain() async {
         // Frame 3: pv3 becomes present and known in [pv2, pv1, pv3] with the
         // identical payload reference -> pv3 gets its own proxy instead of merging.
         await createPlatformView(pv3, _platformViewType);
-        final ui.Rect pv1Physical = _scale(_pv1Rect, dpr);
-        final ui.Rect pv2Physical = _scale(_pv2Rect, dpr);
-        final ui.Rect pv3Physical = _scale(_cornerRect, dpr);
-        final sbWithPv3 = ui.SceneBuilder()
-          ..pushOffset(0, 0)
-          ..addPlatformView(
-            _pv2,
-            offset: pv2Physical.topLeft,
-            width: pv2Physical.width,
-            height: pv2Physical.height,
-          )
-          ..addPlatformView(
-            _pv1,
-            offset: pv1Physical.topLeft,
-            width: pv1Physical.width,
-            height: pv1Physical.height,
-          )
-          ..addPlatformView(
-            pv3,
-            offset: pv3Physical.topLeft,
-            width: pv3Physical.width,
-            height: pv3Physical.height,
-          )
-          ..pop();
-        await _renderWithHitTestRegions(sbWithPv3.build(), payload);
+        await _renderWithHitTestRegions(
+          _buildPlatformViewsScene(<(int, ui.Rect)>[
+            (_pv2, _pv2Rect),
+            (_pv1, _pv1Rect),
+            (pv3, _cornerRect),
+          ], dpr),
+          payload,
+        );
         expect(_sceneChildren(), <String>[
           'pv-$_pv2',
           'proxy',
@@ -766,16 +722,10 @@ Future<void> testMain() async {
 
         // Frame 4: only [pv2] remains with the identical payload reference ->
         // leading missing groups (pv1 and pv3) have no preceding view and drop.
-        final sbPv2Only = ui.SceneBuilder()
-          ..pushOffset(0, 0)
-          ..addPlatformView(
-            _pv2,
-            offset: pv2Physical.topLeft,
-            width: pv2Physical.width,
-            height: pv2Physical.height,
-          )
-          ..pop();
-        await _renderWithHitTestRegions(sbPv2Only.build(), payload);
+        await _renderWithHitTestRegions(
+          _buildPlatformViewsScene(<(int, ui.Rect)>[(_pv2, _pv2Rect)], dpr),
+          payload,
+        );
         expect(_sceneChildren(), <String>['pv-$_pv2', 'proxy']);
         _expectSingleProxyRects(<ui.Rect>[_pv2Rect]);
       });
@@ -1425,6 +1375,24 @@ ui.Scene _buildDialogScene(double dpr, {bool includePv2 = true, bool pv2First = 
   pv2First ? addPv2() : addPv1();
   sb.addPicture(ui.Offset.zero, dialog);
   pv2First ? addPv1() : addPv2();
+  sb.pop();
+  return sb.build();
+}
+
+/// Builds a scene containing only the given `(viewId, logicalRect)` platform
+/// views scaled by [dpr].
+ui.Scene _buildPlatformViewsScene(List<(int, ui.Rect)> views, double dpr) {
+  final sb = ui.SceneBuilder();
+  sb.pushOffset(0, 0);
+  for (final (int viewId, ui.Rect logicalRect) in views) {
+    final ui.Rect physical = _scale(logicalRect, dpr);
+    sb.addPlatformView(
+      viewId,
+      offset: physical.topLeft,
+      width: physical.width,
+      height: physical.height,
+    );
+  }
   sb.pop();
   return sb.build();
 }
