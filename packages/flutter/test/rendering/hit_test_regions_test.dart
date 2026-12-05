@@ -5470,8 +5470,8 @@ void main() {
       },
     );
 
-    test('an unregistered hit-testable transparent platform view covered by a claim does not skip '
-        'later platform views', () {
+    test('an unregistered hit-testable transparent platform view covered by a claim is skipped '
+        'without skipping later platform views', () {
       const pv1Cover = Rect.fromLTWH(0, 0, 100, 100);
       const pv2Claim = Rect.fromLTWH(210, 10, 40, 40);
       final RenderStack root = _stack(<RenderBox>[
@@ -5484,7 +5484,6 @@ void main() {
         _at(pv2Claim, _hitTarget()),
       ]);
       final Float64List expected = _payload(<(int, List<Rect>)>[
-        (1, <Rect>[pv1Cover]),
         (2, <Rect>[pv2Claim]),
       ]);
       final Float64List? withEarlyStop = regionsFor(root);
@@ -5493,10 +5492,11 @@ void main() {
       expect(computeHitTestRegions(binding.renderView, enableEarlyStop: false), expected);
     });
 
-    test('an unregistered hit-testable transparent platform view does not overflow the visited '
-        'platform view count', () {
+    test('an unregistered hit-testable transparent platform view is skipped without overflowing '
+        'the visited platform view count', () {
       const pv1Claim = Rect.fromLTWH(10, 10, 40, 40);
       const pv2Claim = Rect.fromLTWH(210, 10, 40, 40);
+      const pv3Claim = Rect.fromLTWH(410, 10, 40, 40);
       final RenderStack root = _stack(<RenderBox>[
         _at(
           const Rect.fromLTWH(0, 0, 100, 100),
@@ -5505,9 +5505,13 @@ void main() {
         _at(pv1Claim, _hitTarget()),
         _at(const Rect.fromLTWH(200, 0, 100, 100), _platformView(2)),
         _at(pv2Claim, _hitTarget()),
+        _at(
+          const Rect.fromLTWH(400, 0, 100, 100),
+          _HitTestableTransparentPlatformViewRenderBox(controller: FakePlatformViewController(3)),
+        ),
+        _at(pv3Claim, _hitTarget()),
       ]);
       final Float64List expected = _payload(<(int, List<Rect>)>[
-        (1, <Rect>[pv1Claim]),
         (2, <Rect>[pv2Claim]),
       ]);
       final Float64List? withEarlyStop = regionsFor(root);

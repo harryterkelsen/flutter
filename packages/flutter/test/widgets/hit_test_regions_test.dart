@@ -2300,13 +2300,14 @@ class _VisitCounter extends SingleChildRenderObjectWidget {
 }
 
 class _RenderVisitCounter extends RenderProxyBox {
-  int visitChildrenCount = 0;
-
-  @override
-  void visitChildrenInPaintOrder(RenderObjectVisitor visitor) {
-    visitChildrenCount += 1;
-    super.visitChildrenInPaintOrder(visitor);
+  _RenderVisitCounter() {
+    registerHitTestRegionPaintOrderVisitor(this, (RenderObjectVisitor visitor) {
+      visitChildrenCount += 1;
+      visitChildren(visitor);
+    });
   }
+
+  int visitChildrenCount = 0;
 }
 
 class _SceneHitTestRegionsRecorder {
