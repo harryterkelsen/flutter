@@ -429,18 +429,48 @@ Future<void> testMain() async {
       });
 
       test('unchanged payload across frames causes zero DOM mutations', () async {
-        await renderDialogOverPlatformView();
+        final Float64List initialPayload = _payload(<(int, List<ui.Rect>)>[
+          (_pv1, <ui.Rect>[_barrierRect, _dialogRect]),
+          (_pv2, <ui.Rect>[]),
+        ], dpr);
+        await _renderWithHitTestRegions(_buildDialogScene(dpr), initialPayload);
         final DomElement proxy = _singleProxy();
 
         final records = <_DomMutationRecord>[];
         final _DomMutationObserver observer = _createDomMutationObserver(records);
         addTearDown(() => observer.disconnect());
         observer.observe(
-          proxy,
+          sceneHost,
           <String, Object>{'childList': true, 'attributes': true, 'subtree': true}.toJSAnyDeep,
         );
 
-        // Frame 2: new Float64List with the exact same double values -> zero DOM mutations.
+        // Web's Matrix4 lacks value equality, so _buildDialogScene's
+        // pushOffset(0, 0) recomposites platform view slots each frame and
+        // _applyMutators writes an unscaled then 1 / dpr scaled transform on
+        // <flt-platform-view-slot>, emitting style-attribute records at
+        // dpr != 1. Exclude only those unrelated slot attribute records while
+        // still asserting zero childList mutations anywhere under sceneHost and
+        // zero attribute mutations on proxies, their children, canvases, and
+        // host elements.
+        List<_DomMutationRecord> takeRelevantMutations() {
+          records.addAll(observer.takeRecords());
+          final List<_DomMutationRecord> relevant = records
+              .where(
+                (_DomMutationRecord record) =>
+                    record.type != 'attributes' ||
+                    record.target.tagName.toLowerCase() != 'flt-platform-view-slot',
+              )
+              .toList();
+          records.clear();
+          return relevant;
+        }
+
+        // Frame 2: reusing the identical Float64List reference -> zero DOM mutations.
+        await _renderWithHitTestRegions(_buildDialogScene(dpr), initialPayload);
+        expect(takeRelevantMutations(), isEmpty);
+        expect(_singleProxy(), proxy);
+
+        // Frame 3: new Float64List with the exact same double values -> zero DOM mutations.
         await _renderWithHitTestRegions(
           _buildDialogScene(dpr),
           _payload(<(int, List<ui.Rect>)>[
@@ -448,11 +478,11 @@ Future<void> testMain() async {
             (_pv2, <ui.Rect>[]),
           ], dpr),
         );
-        records.addAll(observer.takeRecords());
-        expect(records, isEmpty);
+        expect(takeRelevantMutations(), isEmpty);
+        expect(_singleProxy(), proxy);
 
-        // Frame 3: updating the second rect in-place mutates only style attributes,
-        // without any childList (node removal/addition) mutations on the proxy.
+        // Frame 4: updating the second rect in-place mutates only style attributes,
+        // without any childList (node removal/addition) mutations on sceneHost.
         await _renderWithHitTestRegions(
           _buildDialogScene(dpr),
           _payload(<(int, List<ui.Rect>)>[
@@ -460,8 +490,41 @@ Future<void> testMain() async {
             (_pv2, <ui.Rect>[]),
           ], dpr),
         );
-        records.addAll(observer.takeRecords());
-        expect(records.where((_DomMutationRecord record) => record.type == 'childList'), isEmpty);
+        final List<_DomMutationRecord> updateMutations = takeRelevantMutations();
+        expect(
+          updateMutations.where((_DomMutationRecord record) => record.type == 'childList'),
+          isEmpty,
+        );
+        expect(
+          updateMutations.where((_DomMutationRecord record) => record.type == 'attributes'),
+          isNotEmpty,
+        );
+        expect(_singleProxy(), proxy);
+
+        // Merged rects from a missing view stay cached across frames with zero
+        // DOM mutations for both identical and distinct byte-equal payloads.
+        final Float64List mergedPayload = _payload(<(int, List<ui.Rect>)>[
+          (_pv1, <ui.Rect>[_dialogRect]),
+          (_pv2, <ui.Rect>[_cornerRect]),
+        ], dpr);
+        await _renderWithHitTestRegions(_buildDialogScene(dpr, includePv2: false), mergedPayload);
+        final DomElement mergedProxy = _singleProxy();
+        _expectProxyRects(mergedProxy, <ui.Rect>[_dialogRect, _cornerRect]);
+        takeRelevantMutations();
+
+        await _renderWithHitTestRegions(_buildDialogScene(dpr, includePv2: false), mergedPayload);
+        expect(takeRelevantMutations(), isEmpty);
+        expect(_singleProxy(), mergedProxy);
+
+        await _renderWithHitTestRegions(
+          _buildDialogScene(dpr, includePv2: false),
+          _payload(<(int, List<ui.Rect>)>[
+            (_pv1, <ui.Rect>[_dialogRect]),
+            (_pv2, <ui.Rect>[_cornerRect]),
+          ], dpr),
+        );
+        expect(takeRelevantMutations(), isEmpty);
+        expect(_singleProxy(), mergedProxy);
       });
 
       test(
@@ -506,6 +569,37 @@ Future<void> testMain() async {
           final List<DomElement> proxies = _proxies();
           _expectProxyRects(proxies[0], <ui.Rect>[_barrierRect]);
           _expectProxyRects(proxies[1], <ui.Rect>[_pv2Rect]);
+
+          // Frame 3: _unknownViewId is disposed (knowsViewId: true -> false)
+          // while reusing the exact same payload reference; its rects re-merge
+          // into _pv1's proxy.
+          final DomElement unknownProxy = proxies[1];
+          await disposePlatformView(_unknownViewId);
+          await _renderWithHitTestRegions(buildWithUnknownView(), payload);
+          expect(_sceneChildren(), <String>['pv-$_pv1', 'proxy']);
+          expect(unknownProxy.isConnected, isFalse);
+          final DomElement remergedProxy = _singleProxy();
+          _expectProxyRects(remergedProxy, <ui.Rect>[_barrierRect, _pv2Rect]);
+
+          // Frame 4: devicePixelRatio changes while reusing the exact same
+          // payload reference; the proxy updates its transform without
+          // replacing its child <div> elements.
+          final List<DomElement> childrenBeforeDpr = remergedProxy.children.toList();
+          expect(childrenBeforeDpr, hasLength(2));
+          final double newDpr = 3 - dpr;
+          EngineFlutterDisplay.instance.debugOverrideDevicePixelRatio(newDpr);
+          await _renderWithHitTestRegions(buildWithUnknownView(), payload);
+          expect(_sceneChildren(), <String>['pv-$_pv1', 'proxy']);
+          expect(_singleProxy(), remergedProxy);
+          final List<DomElement> childrenAfterDpr = remergedProxy.children.toList();
+          expect(childrenAfterDpr, hasLength(2));
+          expect(childrenAfterDpr[0], childrenBeforeDpr[0]);
+          expect(childrenAfterDpr[1], childrenBeforeDpr[1]);
+          _expectProxyScale(remergedProxy, newDpr);
+          _expectProxyRects(remergedProxy, <ui.Rect>[
+            _scale(_barrierRect, dpr / newDpr),
+            _scale(_pv2Rect, dpr / newDpr),
+          ]);
         },
       );
 
@@ -1367,6 +1461,7 @@ extension type _DomMutationObserver._(JSObject _) implements JSObject {
 @JS('MutationRecord')
 extension type _DomMutationRecord._(JSObject _) implements JSObject {
   external String get type;
+  external DomElement get target;
 }
 
 _DomMutationObserver _createDomMutationObserver(List<_DomMutationRecord> records) {
