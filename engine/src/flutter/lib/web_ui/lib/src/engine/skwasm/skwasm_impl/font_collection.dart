@@ -9,18 +9,31 @@ import 'dart:typed_data';
 import 'package:ui/src/engine.dart';
 import 'package:ui/src/engine/skwasm/skwasm_impl.dart';
 
-class SkwasmTypeface extends SkwasmObjectWrapper<RawTypeface> implements BackendTypeface {
-  SkwasmTypeface(TypefaceHandle handle)
-    : super(handle, (TypefaceHandle h) => typefaceDispose(h), 'Typeface');
+/// A WebAssembly-backed implementation of [BackendTypeface] using Skwasm.
+class SkwasmTypeface implements BackendTypeface {
+  SkwasmTypeface(this.handle);
+
+  final TypefaceHandle handle;
+  bool _isDisposed = false;
 
   @override
   String get familyName {
+    assert(!_isDisposed);
     final SkStringHandle familyNameHandle = typefaceGetFamilyName(handle);
     try {
       return skStringToDartString(familyNameHandle);
     } finally {
       skStringFree(familyNameHandle);
     }
+  }
+
+  @override
+  void dispose() {
+    if (_isDisposed) {
+      return;
+    }
+    _isDisposed = true;
+    typefaceDispose(handle);
   }
 }
 
@@ -70,8 +83,10 @@ class SkwasmFontCollection implements BackendFontCollection {
 
   @override
   void registerTypeface(BackendTypeface typeface, String family) {
+    final skwasmTypeface = typeface as SkwasmTypeface;
+    assert(!skwasmTypeface._isDisposed);
     final SkStringHandle familyHandle = skStringFromDartString(family);
-    fontCollectionRegisterTypeface(handle, (typeface as SkwasmTypeface).handle, familyHandle);
+    fontCollectionRegisterTypeface(handle, skwasmTypeface.handle, familyHandle);
     skStringFree(familyHandle);
     // Paragraphs laid out before this registration may have cached a fallback
     // for this family.

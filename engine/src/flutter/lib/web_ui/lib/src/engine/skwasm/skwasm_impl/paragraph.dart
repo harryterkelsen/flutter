@@ -238,14 +238,26 @@ void _withScopedFontList(
   });
 }
 
-class SkwasmNativeTextStyle extends SkwasmObjectWrapper<RawTextStyle> {
-  SkwasmNativeTextStyle(TextStyleHandle handle)
-    : super(handle, (TextStyleHandle h) => textStyleDispose(h), 'TextStyle');
+/// A wrapper for a native Skwasm text style handle.
+class SkwasmNativeTextStyle {
+  SkwasmNativeTextStyle(this.handle);
 
   factory SkwasmNativeTextStyle.defaultTextStyle() => SkwasmNativeTextStyle(textStyleCreate());
 
+  final TextStyleHandle handle;
+  bool _isDisposed = false;
+
   SkwasmNativeTextStyle copy() {
+    assert(!_isDisposed);
     return SkwasmNativeTextStyle(textStyleCopy(handle));
+  }
+
+  void dispose() {
+    if (_isDisposed) {
+      return;
+    }
+    _isDisposed = true;
+    textStyleDispose(handle);
   }
 }
 
@@ -420,9 +432,12 @@ ParagraphStyleHandle _createNativeParagraphStyle(
     strutStyleDispose(strutStyleHandle);
   }
   final SkwasmNativeTextStyle textStyle = collection.defaultTextStyle.copy();
-  _applyTextStyleToNative(style.getTextStyle(), textStyle);
-  paragraphStyleSetTextStyle(handle, textStyle.handle);
-  textStyle.dispose();
+  try {
+    _applyTextStyleToNative(style.getTextStyle(), textStyle);
+    paragraphStyleSetTextStyle(handle, textStyle.handle);
+  } finally {
+    textStyle.dispose();
+  }
   paragraphStyleSetApplyRoundingHack(handle, false);
   // Like the native engine, render soft hyphens unless they are hidden.
   paragraphStyleSetRenderSoftHyphens(handle, style.hyphens != ui.Hyphens.hidden);
@@ -597,9 +612,12 @@ class SkwasmParagraphBuilder implements BackendParagraphBuilder {
   @override
   void pushStyle(EngineTextStyle mergedStyle) {
     final SkwasmNativeTextStyle nativeStyle = fontCollection.defaultTextStyle.copy();
-    _applyTextStyleToNative(mergedStyle, nativeStyle);
-    paragraphBuilderPushStyle(handle, nativeStyle.handle);
-    nativeStyle.dispose();
+    try {
+      _applyTextStyleToNative(mergedStyle, nativeStyle);
+      paragraphBuilderPushStyle(handle, nativeStyle.handle);
+    } finally {
+      nativeStyle.dispose();
+    }
   }
 }
 
