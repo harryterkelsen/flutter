@@ -12,6 +12,7 @@ import 'package:ui/src/engine.dart';
 import 'package:ui/src/engine/skwasm/skwasm_impl.dart';
 import 'package:ui/ui.dart' as ui;
 
+import '../common/fake_asset_manager.dart';
 import '../common/test_initialization.dart';
 import '../ui/utils.dart';
 
@@ -28,6 +29,8 @@ int _liveObjectCount(int index) => withStackScope((StackScope scope) {
   return counts[index];
 });
 
+int _liveTextStyleCount() => _liveObjectCount(7);
+int _liveTypefaceCount() => _liveObjectCount(15);
 int _liveImageCount() => _liveObjectCount(17);
 int _livePictureCount() => _liveObjectCount(20);
 int _livePictureRecorderCount() => _liveObjectCount(21);
@@ -337,16 +340,243 @@ void testMain() {
         }
       },
     );
+
+    test('SkwasmTypeface skips finalizer registration, disposes idempotently, and asserts after disposal', () async {
+      final Finalizer originalFinalizer = UniqueRef.finalizer;
+      final mockFinalizer = _MockFinalizer();
+      UniqueRef.finalizer = mockFinalizer;
+      try {
+        final skwasmRenderer = renderer as SkwasmRenderer;
+        final Uint8List ahemBytes = (await httpFetchByteBuffer(ahemFontUrl)).asUint8List();
+        final int baseline = _liveTypefaceCount();
+
+        final typeface =
+            (await skwasmRenderer.skwasmFontCollection.createTypeface(ahemBytes))!
+                as SkwasmTypeface;
+        try {
+          expect(mockFinalizer.attachedPairs, isEmpty);
+          expect(_liveTypefaceCount(), baseline + 1);
+          expect(typeface.familyName, 'Ahem');
+        } finally {
+          typeface.dispose();
+        }
+        expect(_liveTypefaceCount(), baseline);
+
+        // Second dispose must be a no-op and not underflow the native counter.
+        typeface.dispose();
+        expect(_liveTypefaceCount(), baseline);
+
+        expect(() => typeface.familyName, throwsA(isA<AssertionError>()));
+        expect(
+          () => skwasmRenderer.skwasmFontCollection.registerTypeface(typeface, 'DisposedFamily'),
+          throwsA(isA<AssertionError>()),
+        );
+
+        expect(
+          await skwasmRenderer.fontCollection.loadFontFromBytes(
+            ahemBytes,
+            fontFamily: 'NativeMemoryTestAhem',
+          ),
+          isTrue,
+        );
+        expect(await skwasmRenderer.fontCollection.loadFontFromBytes(ahemBytes), isTrue);
+        expect(mockFinalizer.attachedPairs, isEmpty);
+        expect(_liveTypefaceCount(), baseline);
+      } finally {
+        UniqueRef.finalizer = originalFinalizer;
+      }
+    });
+
+    test(
+      'EngineFontCollection disposes typeface when familyName or registerTypeface throws',
+      () async {
+        final familyNameErrorTypeface = _FakeTypeface(throwOnFamilyName: true);
+        final familyNameCollection = EngineFontCollection(
+          _FakeBackendFontCollection(typeface: familyNameErrorTypeface),
+        );
+        await expectLater(familyNameCollection.loadFontFromBytes(Uint8List(4)), throwsStateError);
+        expect(familyNameErrorTypeface.disposeCount, greaterThanOrEqualTo(1));
+
+        final registerErrorTypeface = _FakeTypeface();
+        final registerCollection = EngineFontCollection(
+          _FakeBackendFontCollection(typeface: registerErrorTypeface, throwOnRegister: true),
+        );
+        final FakeAssetScope scope = fakeAssetManager.pushAssetScope();
+        try {
+          const assetPath = 'assets/failing_register.ttf';
+          scope.setAsset(assetPath, ByteData(4));
+          final manifest = FontManifest(<FontFamily>[
+            FontFamily(robotoFontFamily, <FontAsset>[FontAsset(assetPath, <String, String>{})]),
+          ]);
+          await expectLater(registerCollection.loadAssetFonts(manifest), throwsStateError);
+        } finally {
+          fakeAssetManager.popAssetScope(scope);
+        }
+        expect(registerErrorTypeface.disposeCount, greaterThanOrEqualTo(1));
+      },
+    );
+
+    test('SkwasmNativeTextStyle skips finalizer registration, disposes idempotently, and asserts after disposal', () {
+      final Finalizer originalFinalizer = UniqueRef.finalizer;
+      final mockFinalizer = _MockFinalizer();
+      UniqueRef.finalizer = mockFinalizer;
+      try {
+        final int baseline = _liveTextStyleCount();
+        final defaultStyle = SkwasmNativeTextStyle.defaultTextStyle();
+        SkwasmNativeTextStyle? copiedStyle;
+        try {
+          copiedStyle = defaultStyle.copy();
+          expect(mockFinalizer.attachedPairs, isEmpty);
+          expect(_liveTextStyleCount(), baseline + 2);
+
+          copiedStyle.dispose();
+          expect(_liveTextStyleCount(), baseline + 1);
+
+          // Second dispose must be a no-op and not underflow the native counter.
+          copiedStyle.dispose();
+          expect(_liveTextStyleCount(), baseline + 1);
+          expect(copiedStyle.copy, throwsA(isA<AssertionError>()));
+        } finally {
+          copiedStyle?.dispose();
+          defaultStyle.dispose();
+        }
+        expect(_liveTextStyleCount(), baseline);
+      } finally {
+        UniqueRef.finalizer = originalFinalizer;
+      }
+    });
+
+    test('ParagraphBuilder skips text style finalizers and frees scratch text styles', () {
+      final Finalizer originalFinalizer = UniqueRef.finalizer;
+      final mockFinalizer = _MockFinalizer();
+      UniqueRef.finalizer = mockFinalizer;
+      try {
+        final skwasmRenderer = renderer as SkwasmRenderer;
+        final int baseline = _liveTextStyleCount();
+
+        final rawBuilder = SkwasmParagraphBuilder(
+          const EngineParagraphStyle(fontSize: 16),
+          skwasmRenderer.skwasmFontCollection,
+        );
+        try {
+          rawBuilder.pushStyle(EngineTextStyle(fontSize: 20));
+          rawBuilder.addText('hello');
+          final SkwasmParagraph rawParagraph = rawBuilder.build();
+          rawParagraph.dispose();
+        } finally {
+          rawBuilder.dispose();
+        }
+        expect(mockFinalizer.attachedPairs, isEmpty);
+        expect(_liveTextStyleCount(), baseline);
+
+        final builder = EngineParagraphBuilder(const EngineParagraphStyle(fontSize: 16));
+        expect(mockFinalizer.attachedPairs, hasLength(1));
+        expect(mockFinalizer.attachedPairs.single.target, same(builder));
+
+        builder.pushStyle(EngineTextStyle(fontSize: 20));
+        expect(mockFinalizer.attachedPairs, hasLength(1));
+        builder.addText('hello');
+        final EngineParagraph paragraph = builder.build();
+        paragraph.dispose();
+        expect(
+          mockFinalizer.attachedPairs.where((pair) => pair.target is SkwasmNativeTextStyle),
+          isEmpty,
+        );
+        expect(_liveTextStyleCount(), baseline);
+
+        // Scratch text styles must still be freed when applying style properties throws.
+        expect(
+          () => SkwasmParagraphBuilder(
+            _ThrowingParagraphStyle(),
+            skwasmRenderer.skwasmFontCollection,
+          ),
+          throwsStateError,
+        );
+        expect(_liveTextStyleCount(), baseline);
+
+        final errorBuilder = SkwasmParagraphBuilder(
+          const EngineParagraphStyle(),
+          skwasmRenderer.skwasmFontCollection,
+        );
+        try {
+          expect(() => errorBuilder.pushStyle(_ThrowingTextStyle()), throwsStateError);
+        } finally {
+          errorBuilder.dispose();
+        }
+        expect(_liveTextStyleCount(), baseline);
+      } finally {
+        UniqueRef.finalizer = originalFinalizer;
+      }
+    });
   });
+}
+
+class _FakeTypeface implements BackendTypeface {
+  _FakeTypeface({this.throwOnFamilyName = false});
+
+  final bool throwOnFamilyName;
+  int disposeCount = 0;
+
+  @override
+  String get familyName {
+    if (throwOnFamilyName) {
+      throw StateError('familyName failed');
+    }
+    return 'FakeFont';
+  }
+
+  @override
+  void dispose() {
+    disposeCount++;
+  }
+}
+
+class _FakeBackendFontCollection implements BackendFontCollection {
+  _FakeBackendFontCollection({required this.typeface, this.throwOnRegister = false});
+
+  final BackendTypeface typeface;
+  final bool throwOnRegister;
+
+  @override
+  Future<BackendTypeface?> createTypeface(Uint8List bytes) async => typeface;
+
+  @override
+  void registerTypeface(BackendTypeface typeface, String family) {
+    if (throwOnRegister) {
+      throw StateError('registerTypeface failed');
+    }
+  }
+
+  @override
+  void setFallbackFontFamilies(List<String> families) {}
+
+  @override
+  void clear() {}
+}
+
+class _ThrowingTextStyle implements EngineTextStyle {
+  @override
+  ui.Color? get color => throw StateError('text style failed');
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+class _ThrowingParagraphStyle extends EngineParagraphStyle {
+  @override
+  EngineTextStyle getTextStyle() => _ThrowingTextStyle();
 }
 
 class _MockFinalizer extends NativeMemoryFinalizer {
   _MockFinalizer() : super((_) {});
+  final List<({Object target, Object value, Object? detach})> attachedPairs =
+      <({Object target, Object value, Object? detach})>[];
   final List<({Object target, Object value, Object? detach})> registeredPairs =
       <({Object target, Object value, Object? detach})>[];
 
   @override
   void attach(Object target, Object value, {Object? detach}) {
+    attachedPairs.add((target: target, value: value, detach: detach));
     registeredPairs.add((target: target, value: value, detach: detach));
   }
 
