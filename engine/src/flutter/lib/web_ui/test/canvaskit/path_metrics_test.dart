@@ -253,8 +253,124 @@ void testMain() {
       expect(_deleteCount(deleted, skContourMeasure), 1);
       expect((skContourMeasure as SkDeletable).isDeleted(), isTrue);
       expect(() => measure.length, throwsA(isA<AssertionError>()));
+      expect(() => measure.isClosed, throwsA(isA<AssertionError>()));
+      expect(() => measure.getTangentForOffset(5), throwsA(isA<AssertionError>()));
+      expect(() => measure.extractPath(0, 10), throwsA(isA<AssertionError>()));
       expect(() => measure.dispose(), throwsA(isA<AssertionError>()));
       expect(_deleteCount(deleted, skContourMeasure), 1);
+    });
+
+    test('disposing a CkContourMeasure whose SkContourMeasure was already deleted does not '
+        'delete it again', () {
+      final ui.Path path = _twoContourPath();
+      final iterator = SkContourMeasureIter(
+        ((path as EnginePath).backendPath as CkPath).skiaObject,
+        false,
+        1.0,
+      );
+      addTearDown(() => iterator.delete());
+      final SkContourMeasure skContourMeasure = iterator.next()!;
+      final List<JSObject> deleted = _spyOnContourMeasureDelete();
+
+      final measure = CkContourMeasure(ui.PathFillType.nonZero, skContourMeasure);
+      skContourMeasure.delete();
+      expect(_deleteCount(deleted, skContourMeasure), 1);
+
+      measure.dispose();
+      expect(_deleteCount(deleted, skContourMeasure), 1);
+      expect(() => measure.dispose(), throwsA(isA<AssertionError>()));
+    });
+
+    test('empty paths and zero-length contours create no extra contour measures', () {
+      EnginePlatformDispatcher.instance.frameArena.collect();
+      final List<Object> finalizerTargets = _recordFinalizerTargets();
+      final List<JSObject> deleted = _spyOnContourMeasureDelete();
+
+      final ui.PathMetrics emptyMetrics = ui.Path().computeMetrics();
+      expect(emptyMetrics, isEmpty);
+      final Iterator<ui.PathMetric> emptyIterator = emptyMetrics.iterator;
+      expect(emptyIterator.moveNext(), isFalse);
+      expect(() => emptyIterator.current, throwsRangeError);
+      EnginePlatformDispatcher.instance.frameArena.collect();
+      expect(deleted, isEmpty);
+
+      final degeneratePath = ui.Path()
+        ..moveTo(5, 5)
+        ..moveTo(0, 0)
+        ..lineTo(10, 0)
+        ..moveTo(20, 20)
+        ..lineTo(20, 20);
+      final List<ui.PathMetric> metrics = degeneratePath.computeMetrics().toList();
+      expect(metrics.map((ui.PathMetric metric) => metric.length), <double>[10]);
+      final SkContourMeasure measure = _skContourMeasureOf(metrics.single);
+
+      EnginePlatformDispatcher.instance.frameArena.collect();
+      expect(deleted, hasLength(1));
+      expect(_deleteCount(deleted, measure), 1);
+      expect(finalizerTargets, isEmpty);
+    });
+
+    test('frame arena deletes only the contour measures materialized before iteration was '
+        'abandoned, and iteration resumes in the next frame', () {
+      EnginePlatformDispatcher.instance.frameArena.collect();
+      final List<JSObject> deleted = _spyOnContourMeasureDelete();
+
+      final ui.Path path = _twoContourPath()
+        ..moveTo(0, 100)
+        ..lineTo(20, 100);
+      final Iterator<ui.PathMetric> iterator = path.computeMetrics().iterator;
+      expect(iterator.moveNext(), isTrue);
+      final ui.PathMetric first = iterator.current;
+      expect(first.length, 40);
+      final SkContourMeasure firstMeasure = _skContourMeasureOf(first);
+
+      EnginePlatformDispatcher.instance.frameArena.collect();
+      expect(deleted, hasLength(1));
+      expect(_deleteCount(deleted, firstMeasure), 1);
+
+      final resumed = <ui.PathMetric>[];
+      while (iterator.moveNext()) {
+        resumed.add(iterator.current);
+      }
+      expect(resumed.map((ui.PathMetric metric) => metric.contourIndex), <int>[1, 2]);
+      expect(resumed.map((ui.PathMetric metric) => metric.length), <double>[30, 20]);
+      expect(first.length, 40);
+      final List<SkContourMeasure> secondFrame = <ui.PathMetric>[
+        first,
+        ...resumed,
+      ].map(_skContourMeasureOf).toList();
+      expect(deleted, hasLength(1));
+
+      EnginePlatformDispatcher.instance.frameArena.collect();
+      expect(deleted, hasLength(4));
+      for (final measure in secondFrame) {
+        expect(_deleteCount(deleted, measure), 1);
+      }
+    });
+
+    test('idle frames do not delete contour measures again, and a lazily extracted path '
+        're-materializes its metric in a later frame', () {
+      EnginePlatformDispatcher.instance.frameArena.collect();
+      final List<JSObject> deleted = _spyOnContourMeasureDelete();
+
+      final ui.PathMetric metric = _twoContourPath().computeMetrics().first;
+      final ui.Path extracted = metric.extractPath(5, 15);
+      final SkContourMeasure firstMeasure = _skContourMeasureOf(metric);
+
+      EnginePlatformDispatcher.instance.frameArena.collect();
+      EnginePlatformDispatcher.instance.frameArena.collect();
+      expect(deleted, hasLength(1));
+      expect(_deleteCount(deleted, firstMeasure), 1);
+
+      expect(extracted.getBounds(), const ui.Rect.fromLTRB(15, 10, 20, 15));
+      final SkContourMeasure rematerialized = _skContourMeasureOf(metric);
+      expect(_deleteCount(deleted, rematerialized), 0);
+
+      for (var frame = 0; frame < 3; frame++) {
+        EnginePlatformDispatcher.instance.frameArena.collect();
+      }
+      expect(deleted, hasLength(2));
+      expect(_deleteCount(deleted, rematerialized), 1);
     });
   });
 }
