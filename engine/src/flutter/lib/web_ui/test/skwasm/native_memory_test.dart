@@ -508,6 +508,167 @@ void testMain() {
         UniqueRef.finalizer = originalFinalizer;
       }
     });
+
+    test(
+      'SkwasmFontCollection handles empty font bytes and empty fallback families without leaks',
+      () async {
+        final Finalizer originalFinalizer = UniqueRef.finalizer;
+        final void Function(String) originalPrintWarning = printWarning;
+        final mockFinalizer = _MockFinalizer();
+        UniqueRef.finalizer = mockFinalizer;
+        printWarning = (_) {};
+        try {
+          final skwasmRenderer = renderer as SkwasmRenderer;
+          final int typefacesBefore = _liveTypefaceCount();
+          final int textStylesBefore = _liveTextStyleCount();
+          final int stringsBefore = _liveStringCount();
+
+          expect(await skwasmRenderer.skwasmFontCollection.createTypeface(Uint8List(0)), isNull);
+          expect(
+            await skwasmRenderer.fontCollection.loadFontFromBytes(
+              Uint8List(0),
+              fontFamily: 'EmptyBytes',
+            ),
+            isFalse,
+          );
+
+          skwasmRenderer.skwasmFontCollection.setFallbackFontFamilies(const <String>[]);
+          expect(_liveTypefaceCount(), typefacesBefore);
+          expect(_liveTextStyleCount(), textStylesBefore);
+          expect(_liveStringCount(), stringsBefore);
+          expect(mockFinalizer.attachedPairs, isEmpty);
+        } finally {
+          (renderer as SkwasmRenderer).fontCollection.debugResetFallbackFonts();
+          printWarning = originalPrintWarning;
+          UniqueRef.finalizer = originalFinalizer;
+        }
+      },
+    );
+
+    test('EngineFontCollection.loadFontFromBytes disposes typeface when register or debug familyName throws with explicit fontFamily', () async {
+      final registerErrorTypeface = _FakeTypeface();
+      final registerCollection = EngineFontCollection(
+        _FakeBackendFontCollection(typeface: registerErrorTypeface, throwOnRegister: true),
+      );
+      await expectLater(
+        registerCollection.loadFontFromBytes(Uint8List(4), fontFamily: 'ExplicitFamily'),
+        throwsStateError,
+      );
+      expect(registerErrorTypeface.disposeCount, greaterThanOrEqualTo(1));
+      expect(registerCollection.debugRegisteredFonts, isEmpty);
+
+      final debugFamilyErrorTypeface = _FakeTypeface(throwOnFamilyName: true);
+      final debugFamilyCollection = EngineFontCollection(
+        _FakeBackendFontCollection(typeface: debugFamilyErrorTypeface),
+      );
+      await expectLater(
+        debugFamilyCollection.loadFontFromBytes(Uint8List(4), fontFamily: 'ExplicitFamily'),
+        throwsStateError,
+      );
+      expect(debugFamilyErrorTypeface.disposeCount, greaterThanOrEqualTo(1));
+      expect(debugFamilyCollection.debugRegisteredFonts, isEmpty);
+    });
+
+    test('Disposing a parent SkwasmNativeTextStyle leaves its copied child alive and copyable', () {
+      final Finalizer originalFinalizer = UniqueRef.finalizer;
+      final mockFinalizer = _MockFinalizer();
+      UniqueRef.finalizer = mockFinalizer;
+      try {
+        final int baseline = _liveTextStyleCount();
+        final parent = SkwasmNativeTextStyle.defaultTextStyle();
+        SkwasmNativeTextStyle? child;
+        SkwasmNativeTextStyle? grandchild;
+        try {
+          child = parent.copy();
+          expect(_liveTextStyleCount(), baseline + 2);
+
+          parent.dispose();
+          expect(_liveTextStyleCount(), baseline + 1);
+          expect(parent.copy, throwsA(isA<AssertionError>()));
+
+          grandchild = child.copy();
+          expect(_liveTextStyleCount(), baseline + 2);
+          expect(mockFinalizer.attachedPairs, isEmpty);
+        } finally {
+          grandchild?.dispose();
+          child?.dispose();
+          parent.dispose();
+        }
+        expect(_liveTextStyleCount(), baseline);
+      } finally {
+        UniqueRef.finalizer = originalFinalizer;
+      }
+    });
+
+    test(
+      'SkwasmParagraphBuilder frees scratch text styles across nested pushStyle and pop cycles',
+      () {
+        final Finalizer originalFinalizer = UniqueRef.finalizer;
+        final mockFinalizer = _MockFinalizer();
+        UniqueRef.finalizer = mockFinalizer;
+        try {
+          final skwasmRenderer = renderer as SkwasmRenderer;
+          final int baseline = _liveTextStyleCount();
+          final builder = SkwasmParagraphBuilder(
+            const EngineParagraphStyle(fontSize: 14),
+            skwasmRenderer.skwasmFontCollection,
+          );
+          try {
+            for (var i = 0; i < 4; i++) {
+              builder.pushStyle(EngineTextStyle(fontSize: 14.0 + i));
+            }
+            builder.pop();
+            builder.pop();
+            builder.pushStyle(EngineTextStyle(fontSize: 22));
+            for (var i = 0; i < 4; i++) {
+              builder.pop();
+            }
+            final SkwasmParagraph paragraph = builder.build();
+            paragraph.dispose();
+          } finally {
+            builder.dispose();
+          }
+          expect(mockFinalizer.attachedPairs, isEmpty);
+          expect(_liveTextStyleCount(), baseline);
+        } finally {
+          UniqueRef.finalizer = originalFinalizer;
+        }
+      },
+    );
+
+    test('Concurrent loadFontFromBytes calls keep live SkwasmTypeface count balanced', () async {
+      final Finalizer originalFinalizer = UniqueRef.finalizer;
+      final void Function(String) originalPrintWarning = printWarning;
+      final mockFinalizer = _MockFinalizer();
+      UniqueRef.finalizer = mockFinalizer;
+      printWarning = (_) {};
+      try {
+        final skwasmRenderer = renderer as SkwasmRenderer;
+        final Uint8List ahemBytes = (await httpFetchByteBuffer(ahemFontUrl)).asUint8List();
+        final int baseline = _liveTypefaceCount();
+
+        final List<bool> results = await Future.wait<bool>(<Future<bool>>[
+          skwasmRenderer.fontCollection.loadFontFromBytes(ahemBytes, fontFamily: 'ConcurrentAhem1'),
+          skwasmRenderer.fontCollection.loadFontFromBytes(ahemBytes),
+          skwasmRenderer.fontCollection.loadFontFromBytes(
+            Uint8List(0),
+            fontFamily: 'ConcurrentEmpty',
+          ),
+          skwasmRenderer.fontCollection.loadFontFromBytes(ahemBytes, fontFamily: 'ConcurrentAhem2'),
+          skwasmRenderer.fontCollection.loadFontFromBytes(
+            Uint8List.fromList(utf8.encode('invalid font bytes')),
+            fontFamily: 'ConcurrentInvalid',
+          ),
+        ]);
+
+        expect(results, <bool>[true, true, false, true, false]);
+        expect(mockFinalizer.attachedPairs, isEmpty);
+        expect(_liveTypefaceCount(), baseline);
+      } finally {
+        printWarning = originalPrintWarning;
+        UniqueRef.finalizer = originalFinalizer;
+      }
+    });
   });
 }
 
