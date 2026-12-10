@@ -48,11 +48,12 @@ class CkContourMeasureIter implements BackendPathMetricIterator {
   }
 }
 
-/// A [BackendPathMetric] backed by a CanvasKit `SkContourMeasure`.
+/// A [BackendPathMetric] backed by a CanvasKit [SkContourMeasure].
 ///
 /// Instances are owned by [EnginePathMetricIterator], which disposes them when
 /// the frame arena is collected, so no finalizer is attached.
 class CkContourMeasure implements BackendPathMetric {
+  /// Creates a [CkContourMeasure] owning [skiaObject].
   CkContourMeasure(this._fillType, this.skiaObject);
 
   final ui.PathFillType _fillType;

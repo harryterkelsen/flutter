@@ -145,6 +145,7 @@ SkContourMeasure _firstSkContourMeasure() {
 void testMain() {
   group('CkContourMeasure', () {
     setUpCanvasKitTest();
+    tearDown(() => EnginePlatformDispatcher.instance.frameArena.collect());
 
     test('extractPath deletes temporary SkPath and preserves extracted segment', () {
       final List<SkDeletable> segments = _spyOnGetSegment();
@@ -221,8 +222,6 @@ void testMain() {
     });
 
     test('frame arena deletes every SkContourMeasure, including re-materialized ones', () {
-      // Flush collectables left over from earlier tests.
-      EnginePlatformDispatcher.instance.frameArena.collect();
       final List<JSObject> deleted = _spyOnContourMeasureDelete();
 
       final List<ui.PathMetric> metrics = _twoContourPath().computeMetrics().toList();
@@ -280,7 +279,6 @@ void testMain() {
     });
 
     test('empty paths and zero-length contours create no extra contour measures', () {
-      EnginePlatformDispatcher.instance.frameArena.collect();
       final List<Object> finalizerTargets = _recordFinalizerTargets();
       final List<JSObject> deleted = _spyOnContourMeasureDelete();
 
@@ -309,7 +307,6 @@ void testMain() {
     });
 
     test('abandoned iteration deletes only materialized measures and resumes next frame', () {
-      EnginePlatformDispatcher.instance.frameArena.collect();
       final List<JSObject> deleted = _spyOnContourMeasureDelete();
 
       final ui.Path path = _twoContourPath()
@@ -346,7 +343,6 @@ void testMain() {
     });
 
     test('idle frames do not re-delete measures; lazy extractPath re-materializes', () {
-      EnginePlatformDispatcher.instance.frameArena.collect();
       final List<JSObject> deleted = _spyOnContourMeasureDelete();
 
       final ui.PathMetric metric = _twoContourPath().computeMetrics().first;
