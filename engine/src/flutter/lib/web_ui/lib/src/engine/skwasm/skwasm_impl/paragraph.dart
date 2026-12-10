@@ -242,16 +242,22 @@ void _withScopedFontList(
 class SkwasmNativeTextStyle {
   SkwasmNativeTextStyle(this.handle);
 
+  /// Creates a native text style initialized with default Skia values.
   factory SkwasmNativeTextStyle.defaultTextStyle() => SkwasmNativeTextStyle(textStyleCreate());
 
+  /// The native pointer to the text style inside the Skwasm module.
   final TextStyleHandle handle;
   bool _isDisposed = false;
 
+  /// Returns a newly allocated native copy of this text style.
   SkwasmNativeTextStyle copy() {
     assert(!_isDisposed);
     return SkwasmNativeTextStyle(textStyleCopy(handle));
   }
 
+  /// Releases the underlying native text style handle.
+  ///
+  /// Safe to call more than once; subsequent calls are no-ops.
   void dispose() {
     if (_isDisposed) {
       return;
@@ -401,52 +407,57 @@ ParagraphStyleHandle _createNativeParagraphStyle(
   SkwasmFontCollection collection,
 ) {
   final ParagraphStyleHandle handle = paragraphStyleCreate();
-  if (style.textAlign != null) {
-    paragraphStyleSetTextAlign(handle, style.textAlign!.index);
-  }
-  if (style.textDirection != null) {
-    paragraphStyleSetTextDirection(handle, style.textDirection!.index);
-  }
-  if (style.maxLines != null) {
-    paragraphStyleSetMaxLines(handle, style.maxLines!);
-  }
-  if (style.height != null) {
-    paragraphStyleSetHeight(handle, style.height!);
-  }
-  if (style.textHeightBehavior != null) {
-    paragraphStyleSetTextHeightBehavior(
-      handle,
-      style.textHeightBehavior!.applyHeightToFirstAscent,
-      style.textHeightBehavior!.applyHeightToLastDescent,
-    );
-  }
-  if (style.ellipsis != null) {
-    final SkStringHandle ellipsisHandle = skStringFromDartString(style.ellipsis!);
-    paragraphStyleSetEllipsis(handle, ellipsisHandle);
-    skStringFree(ellipsisHandle);
-  }
-  final EngineStrutStyle? strutStyle = style.effectiveStrutStyle;
-  if (strutStyle != null) {
-    final StrutStyleHandle strutStyleHandle = _createNativeStrutStyle(strutStyle);
-    paragraphStyleSetStrutStyle(handle, strutStyleHandle);
-    strutStyleDispose(strutStyleHandle);
-  }
-  final SkwasmNativeTextStyle textStyle = collection.defaultTextStyle.copy();
   try {
-    _applyTextStyleToNative(style.getTextStyle(), textStyle);
-    paragraphStyleSetTextStyle(handle, textStyle.handle);
-  } finally {
-    textStyle.dispose();
+    if (style.textAlign != null) {
+      paragraphStyleSetTextAlign(handle, style.textAlign!.index);
+    }
+    if (style.textDirection != null) {
+      paragraphStyleSetTextDirection(handle, style.textDirection!.index);
+    }
+    if (style.maxLines != null) {
+      paragraphStyleSetMaxLines(handle, style.maxLines!);
+    }
+    if (style.height != null) {
+      paragraphStyleSetHeight(handle, style.height!);
+    }
+    if (style.textHeightBehavior != null) {
+      paragraphStyleSetTextHeightBehavior(
+        handle,
+        style.textHeightBehavior!.applyHeightToFirstAscent,
+        style.textHeightBehavior!.applyHeightToLastDescent,
+      );
+    }
+    if (style.ellipsis != null) {
+      final SkStringHandle ellipsisHandle = skStringFromDartString(style.ellipsis!);
+      paragraphStyleSetEllipsis(handle, ellipsisHandle);
+      skStringFree(ellipsisHandle);
+    }
+    final EngineStrutStyle? strutStyle = style.effectiveStrutStyle;
+    if (strutStyle != null) {
+      final StrutStyleHandle strutStyleHandle = _createNativeStrutStyle(strutStyle);
+      paragraphStyleSetStrutStyle(handle, strutStyleHandle);
+      strutStyleDispose(strutStyleHandle);
+    }
+    final SkwasmNativeTextStyle textStyle = collection.defaultTextStyle.copy();
+    try {
+      _applyTextStyleToNative(style.getTextStyle(), textStyle);
+      paragraphStyleSetTextStyle(handle, textStyle.handle);
+    } finally {
+      textStyle.dispose();
+    }
+    paragraphStyleSetApplyRoundingHack(handle, false);
+    // Like the native engine, render soft hyphens unless they are hidden.
+    paragraphStyleSetRenderSoftHyphens(handle, style.hyphens != ui.Hyphens.hidden);
+    if (style.hyphenCharacter != null) {
+      final SkStringHandle hyphenCharacterHandle = skStringFromDartString(style.hyphenCharacter!);
+      paragraphStyleSetSoftHyphenString(handle, hyphenCharacterHandle);
+      skStringFree(hyphenCharacterHandle);
+    }
+    return handle;
+  } catch (_) {
+    paragraphStyleDispose(handle);
+    rethrow;
   }
-  paragraphStyleSetApplyRoundingHack(handle, false);
-  // Like the native engine, render soft hyphens unless they are hidden.
-  paragraphStyleSetRenderSoftHyphens(handle, style.hyphens != ui.Hyphens.hidden);
-  if (style.hyphenCharacter != null) {
-    final SkStringHandle hyphenCharacterHandle = skStringFromDartString(style.hyphenCharacter!);
-    paragraphStyleSetSoftHyphenString(handle, hyphenCharacterHandle);
-    skStringFree(hyphenCharacterHandle);
-  }
-  return handle;
 }
 
 class SkwasmParagraphBuilder implements BackendParagraphBuilder {

@@ -10,9 +10,12 @@ import 'package:ui/src/engine.dart';
 import 'package:ui/src/engine/skwasm/skwasm_impl.dart';
 
 /// A WebAssembly-backed implementation of [BackendTypeface] using Skwasm.
+///
+/// Ownership is synchronous; callers must invoke [dispose] when finished.
 class SkwasmTypeface implements BackendTypeface {
   SkwasmTypeface(this.handle);
 
+  /// The native pointer to the Skia typeface inside the Skwasm module.
   final TypefaceHandle handle;
   bool _isDisposed = false;
 

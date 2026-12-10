@@ -83,6 +83,9 @@ class EngineFontCollection implements FlutterFontCollection {
       printWarning('Failed to parse font family "$fontFamily"');
       return false;
     }
+    // Ensure `typeface` is disposed if `typeface.familyName` throws before
+    // `_register` runs; on success both `finally` blocks run, relying on
+    // `BackendTypeface.dispose()` being idempotent.
     try {
       _register(list, fontFamily ?? typeface.familyName, typeface);
     } finally {
