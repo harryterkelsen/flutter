@@ -48,17 +48,25 @@ class CkContourMeasureIter implements BackendPathMetricIterator {
   }
 }
 
+/// A [BackendPathMetric] backed by a CanvasKit `SkContourMeasure`.
+///
+/// Instances are owned by [EnginePathMetricIterator], which disposes them when
+/// the frame arena is collected, so no finalizer is attached.
 class CkContourMeasure implements BackendPathMetric {
   CkContourMeasure(this._fillType, this.skiaObject);
 
   final ui.PathFillType _fillType;
 
+  /// The underlying CanvasKit contour measure.
+  ///
+  /// Deleted by [dispose]; must not be used afterwards.
   final SkContourMeasure skiaObject;
   bool _isDisposed = false;
 
   @override
   void dispose() {
     assert(!_isDisposed, 'CkContourMeasure has already been disposed.');
+    // The `SkContourMeasure` binding exposes `delete()` but not `isDeleted()`.
     if (!(skiaObject as SkDeletable).isDeleted()) {
       skiaObject.delete();
     }

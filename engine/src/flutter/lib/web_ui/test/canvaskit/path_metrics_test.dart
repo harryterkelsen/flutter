@@ -129,6 +129,19 @@ ui.Path _twoContourPath() {
     ..lineTo(30, 50);
 }
 
+/// Returns the first `SkContourMeasure` of [_twoContourPath] (the closed
+/// square, length 40), deleting its `SkContourMeasureIter` in [addTearDown].
+SkContourMeasure _firstSkContourMeasure() {
+  final ui.Path path = _twoContourPath();
+  final iterator = SkContourMeasureIter(
+    ((path as EnginePath).backendPath as CkPath).skiaObject,
+    false,
+    1.0,
+  );
+  addTearDown(() => iterator.delete());
+  return iterator.next()!;
+}
+
 void testMain() {
   group('CkContourMeasure', () {
     setUpCanvasKitTest();
@@ -236,14 +249,7 @@ void testMain() {
     });
 
     test('disposing a CkContourMeasure twice throws without deleting twice', () {
-      final ui.Path path = _twoContourPath();
-      final iterator = SkContourMeasureIter(
-        ((path as EnginePath).backendPath as CkPath).skiaObject,
-        false,
-        1.0,
-      );
-      addTearDown(() => iterator.delete());
-      final SkContourMeasure skContourMeasure = iterator.next()!;
+      final SkContourMeasure skContourMeasure = _firstSkContourMeasure();
       final List<JSObject> deleted = _spyOnContourMeasureDelete();
 
       final measure = CkContourMeasure(ui.PathFillType.nonZero, skContourMeasure);
@@ -260,16 +266,8 @@ void testMain() {
       expect(_deleteCount(deleted, skContourMeasure), 1);
     });
 
-    test('disposing a CkContourMeasure whose SkContourMeasure was already deleted does not '
-        'delete it again', () {
-      final ui.Path path = _twoContourPath();
-      final iterator = SkContourMeasureIter(
-        ((path as EnginePath).backendPath as CkPath).skiaObject,
-        false,
-        1.0,
-      );
-      addTearDown(() => iterator.delete());
-      final SkContourMeasure skContourMeasure = iterator.next()!;
+    test('dispose skips delete when the SkContourMeasure is already deleted', () {
+      final SkContourMeasure skContourMeasure = _firstSkContourMeasure();
       final List<JSObject> deleted = _spyOnContourMeasureDelete();
 
       final measure = CkContourMeasure(ui.PathFillType.nonZero, skContourMeasure);
@@ -310,8 +308,7 @@ void testMain() {
       expect(finalizerTargets, isEmpty);
     });
 
-    test('frame arena deletes only the contour measures materialized before iteration was '
-        'abandoned, and iteration resumes in the next frame', () {
+    test('abandoned iteration deletes only materialized measures and resumes next frame', () {
       EnginePlatformDispatcher.instance.frameArena.collect();
       final List<JSObject> deleted = _spyOnContourMeasureDelete();
 
@@ -348,8 +345,7 @@ void testMain() {
       }
     });
 
-    test('idle frames do not delete contour measures again, and a lazily extracted path '
-        're-materializes its metric in a later frame', () {
+    test('idle frames do not re-delete measures; lazy extractPath re-materializes', () {
       EnginePlatformDispatcher.instance.frameArena.collect();
       final List<JSObject> deleted = _spyOnContourMeasureDelete();
 
