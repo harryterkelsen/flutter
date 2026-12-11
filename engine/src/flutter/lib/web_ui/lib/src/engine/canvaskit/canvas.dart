@@ -296,13 +296,17 @@ class CkCanvas implements BackendCanvas {
 
   @override
   void drawRect(ui.Rect rect, BackendPaint paint) {
-    _skCanvas.drawRect4f(
-      rect.left,
-      rect.top,
-      rect.right,
-      rect.bottom,
-      (paint as CkPaint).skiaObject,
-    );
+    final SkPaint skPaint = (paint as CkPaint).skiaObject;
+    // On dart2wasm, `drawRect4f` lowers to a single unboxed Wasm->JS call,
+    // avoiding five separate boundary crossings (toTypedArray + 4 writes +
+    // drawRect). On dart2js, external JS methods with >=5 arguments box their
+    // args into a temporary JS Array via `.apply`, so the 2-arg `drawRectJs`
+    // call with the malloc'd scratch buffer avoids per-call allocation.
+    if (isWasm) {
+      _skCanvas.drawRect4f(rect.left, rect.top, rect.right, rect.bottom, skPaint);
+    } else {
+      _skCanvas.drawRectJs(_scratch.writeRect(rect), skPaint);
+    }
   }
 
   @override
