@@ -1225,6 +1225,14 @@ external void free(MallocObj list);
 
 extension type MallocObj(JSObject _) implements JSObject {}
 
+/// A JS array or typed array of numbers (such as the 16-element matrix returned
+/// by `Canvas.getLocalToDevice`), typed with a non-generic index operator so
+/// `dart2wasm` reads elements as unboxed `double` values without intermediate
+/// `JSNumber` boxing.
+extension type SkFloatArray(JSObject _) implements JSObject {
+  external double operator [](int index);
+}
+
 /// Wraps a [Float32List] backed by WASM memory.
 ///
 /// This wrapper is necessary because the raw [Float32List] will get detached
@@ -1234,16 +1242,28 @@ extension type SkFloat32List(JSObject _) implements MallocObj {
   /// The number of objects this pointer refers to.
   external double length;
 
-  /// Returns the [Float32List] object backed by WASM memory.
+  /// Returns the [JSFloat32Array] object backed by WASM memory.
   ///
   /// Do not reuse the returned array across multiple WASM function/method
-  /// invocations that may lead to WASM memory to grow. When WASM memory
-  /// grows, the returned [Float32List] object becomes "detached" and is no
-  /// longer usable. Instead, call this method every time you need to read from
-  /// or write to the list.
+  /// invocations that may lead to WASM memory growth. When WASM memory
+  /// grows, the returned array becomes detached and is no longer usable.
+  /// Instead, call this method every time you need to read from or write to
+  /// the list.
   @JS('toTypedArray')
-  external JSFloat32Array _toTypedArray();
-  Float32List toTypedArray() => _toTypedArray().toDart;
+  external JSFloat32Array toJsTypedArray();
+
+  /// Returns the [Float32List] object backed by WASM memory.
+  ///
+  /// See [toJsTypedArray] for detachment caveats.
+  Float32List toTypedArray() => toJsTypedArray().toDart;
+
+  /// Returns a [JSFloat32Array] view over `[start, end)` backed by this
+  /// CanvasKit WASM allocation, marked with `_ck = true` so CanvasKit skips
+  /// copying and freeing it.
+  ///
+  /// See [toJsTypedArray] for detachment caveats.
+  @JS('subarray')
+  external JSFloat32Array subarrayJs(int start, int end);
 }
 
 /// Wraps a [Uint32List] backed by WASM memory.
@@ -1576,21 +1596,32 @@ extension type SkCanvas(JSObject _) implements JSObject {
       _clipPath(path, clipOp, doAntiAlias);
 
   @JS('clipRRect')
-  external void _clipRRect(JSFloat32Array rrect, SkClipOp clipOp, bool doAntiAlias);
+  external void clipRRectJs(JSFloat32Array rrect, SkClipOp clipOp, bool doAntiAlias);
   void clipRRect(Float32List rrect, SkClipOp clipOp, bool doAntiAlias) =>
-      _clipRRect(rrect.toJS, clipOp, doAntiAlias);
+      clipRRectJs(rrect.toJS, clipOp, doAntiAlias);
 
   @JS('clipRect')
-  external void _clipRect(JSFloat32Array rect, SkClipOp clipOp, bool doAntiAlias);
+  external void clipRectJs(JSFloat32Array rect, SkClipOp clipOp, bool doAntiAlias);
   void clipRect(Float32List rect, SkClipOp clipOp, bool doAntiAlias) =>
-      _clipRect(rect.toJS, clipOp, doAntiAlias);
+      clipRectJs(rect.toJS, clipOp, doAntiAlias);
 
+  /// Returns the current device clip bounds as a 4-element `Int32Array`
+  /// `[left, top, right, bottom]`.
+  ///
+  /// When [outputRect] is supplied, CanvasKit writes into it and returns it
+  /// instead of allocating a new `Int32Array`.
   @JS('getDeviceClipBounds')
-  external JSInt32Array _getDeviceClipBounds();
-  Int32List getDeviceClipBounds() => _getDeviceClipBounds().toDart;
+  external JSInt32Array getDeviceClipBoundsJs([JSInt32Array? outputRect]);
+
+  /// Writes the current device clip bounds `[left, top, right, bottom]` into
+  /// [outputRect] without returning the JS array wrapper to Dart.
+  @JS('getDeviceClipBounds')
+  external void getDeviceClipBoundsIntoJs(JSInt32Array outputRect);
+
+  Int32List getDeviceClipBounds() => getDeviceClipBoundsJs().toDart;
 
   @JS('drawArc')
-  external void _drawArc(
+  external void drawArcJs(
     JSFloat32Array oval,
     double startAngleDegrees,
     double sweepAngleDegrees,
@@ -1603,7 +1634,7 @@ extension type SkCanvas(JSObject _) implements JSObject {
     double sweepAngleDegrees,
     bool useCenter,
     SkPaint paint,
-  ) => _drawArc(oval.toJS, startAngleDegrees, sweepAngleDegrees, useCenter, paint);
+  ) => drawArcJs(oval.toJS, startAngleDegrees, sweepAngleDegrees, useCenter, paint);
 
   @JS('drawAtlas')
   external void _drawAtlas(
@@ -1629,9 +1660,9 @@ extension type SkCanvas(JSObject _) implements JSObject {
   external void drawColorInt(double color, SkBlendMode blendMode);
 
   @JS('drawDRRect')
-  external void _drawDRRect(JSFloat32Array outer, JSFloat32Array inner, SkPaint paint);
+  external void drawDRRectJs(JSFloat32Array outer, JSFloat32Array inner, SkPaint paint);
   void drawDRRect(Float32List outer, Float32List inner, SkPaint paint) =>
-      _drawDRRect(outer.toJS, inner.toJS, paint);
+      drawDRRectJs(outer.toJS, inner.toJS, paint);
 
   external void drawImageCubic(
     SkImage image,
@@ -1651,8 +1682,14 @@ extension type SkCanvas(JSObject _) implements JSObject {
     SkPaint paint,
   );
 
+  /// Draws the [src] region of [image] into [dst] using cubic resampling.
+  ///
+  /// Callers must pass plain (non-`CanvasKit.Malloc`) `Float32Array`s for
+  /// [src] and [dst]: Skia's `interface.js` discards `copyRectToWasm`'s return
+  /// pointer and reads its internal scratch pointers directly, so passing a
+  /// `_ck`-tagged malloc buffer would skip the copy and render stale data.
   @JS('drawImageRectCubic')
-  external void _drawImageRectCubic(
+  external void drawImageRectCubicJs(
     SkImage image,
     JSFloat32Array src,
     JSFloat32Array dst,
@@ -1667,10 +1704,16 @@ extension type SkCanvas(JSObject _) implements JSObject {
     double B,
     double C,
     SkPaint paint,
-  ) => _drawImageRectCubic(image, src.toJS, dst.toJS, B, C, paint);
+  ) => drawImageRectCubicJs(image, src.toJS, dst.toJS, B, C, paint);
 
+  /// Draws the [src] region of [image] into [dst] using [filterMode] and
+  /// [mipmapMode].
+  ///
+  /// Callers must pass plain (non-`CanvasKit.Malloc`) `Float32Array`s for
+  /// [src] and [dst]; see [drawImageRectCubicJs] for the Skia `interface.js`
+  /// scratch-pointer requirement.
   @JS('drawImageRectOptions')
-  external void _drawImageRectOptions(
+  external void drawImageRectOptionsJs(
     SkImage image,
     JSFloat32Array src,
     JSFloat32Array dst,
@@ -1685,10 +1728,15 @@ extension type SkCanvas(JSObject _) implements JSObject {
     SkFilterMode filterMode,
     SkMipmapMode mipmapMode,
     SkPaint paint,
-  ) => _drawImageRectOptions(image, src.toJS, dst.toJS, filterMode, mipmapMode, paint);
+  ) => drawImageRectOptionsJs(image, src.toJS, dst.toJS, filterMode, mipmapMode, paint);
 
+  /// Draws [image] as a nine-patch with stretchable [center] rect into [dst].
+  ///
+  /// Callers must NOT pass a `CanvasKit.Malloc` `Float32Array` for [center]:
+  /// Skia copies [center] into `HEAP32` (`SkIRect`), where a `_ck`-tagged
+  /// float buffer would skip conversion and be read as raw IEEE-754 bits.
   @JS('drawImageNine')
-  external void _drawImageNine(
+  external void drawImageNineJs(
     SkImage image,
     JSFloat32Array center,
     JSFloat32Array dst,
@@ -1701,29 +1749,33 @@ extension type SkCanvas(JSObject _) implements JSObject {
     Float32List dst,
     SkFilterMode filterMode,
     SkPaint paint,
-  ) => _drawImageNine(image, center.toJS, dst.toJS, filterMode, paint);
+  ) => drawImageNineJs(image, center.toJS, dst.toJS, filterMode, paint);
 
   external void drawLine(double x1, double y1, double x2, double y2, SkPaint paint);
 
   @JS('drawOval')
-  external void _drawOval(JSFloat32Array rect, SkPaint paint);
-  void drawOval(Float32List rect, SkPaint paint) => _drawOval(rect.toJS, paint);
+  external void drawOvalJs(JSFloat32Array rect, SkPaint paint);
+  void drawOval(Float32List rect, SkPaint paint) => drawOvalJs(rect.toJS, paint);
 
   external void drawPaint(SkPaint paint);
   external void drawPath(SkPath path, SkPaint paint);
 
   @JS('drawPoints')
-  external void _drawPoints(SkPointMode pointMode, JSFloat32Array points, SkPaint paint);
+  external void drawPointsJs(SkPointMode pointMode, JSFloat32Array points, SkPaint paint);
   void drawPoints(SkPointMode pointMode, Float32List points, SkPaint paint) =>
-      _drawPoints(pointMode, points.toJS, paint);
+      drawPointsJs(pointMode, points.toJS, paint);
 
   @JS('drawRRect')
-  external void _drawRRect(JSFloat32Array rrect, SkPaint paint);
-  void drawRRect(Float32List rrect, SkPaint paint) => _drawRRect(rrect.toJS, paint);
+  external void drawRRectJs(JSFloat32Array rrect, SkPaint paint);
+  void drawRRect(Float32List rrect, SkPaint paint) => drawRRectJs(rrect.toJS, paint);
 
   @JS('drawRect')
-  external void _drawRect(JSFloat32Array rect, SkPaint paint);
-  void drawRect(Float32List rect, SkPaint paint) => _drawRect(rect.toJS, paint);
+  external void drawRectJs(JSFloat32Array rect, SkPaint paint);
+  void drawRect(Float32List rect, SkPaint paint) => drawRectJs(rect.toJS, paint);
+
+  /// Draws the axis-aligned rectangle `(left, top, right, bottom)` without a
+  /// typed-array wrapper.
+  external void drawRect4f(double left, double top, double right, double bottom, SkPaint paint);
 
   @JS('drawShadow')
   external void _drawShadow(
@@ -1757,21 +1809,26 @@ extension type SkCanvas(JSObject _) implements JSObject {
   external double save();
   external double getSaveCount();
 
+  /// Saves a new layer with optional [bounds], [backdrop], [flags], and
+  /// [backdropTileMode].
+  ///
+  /// Trailing arguments may be omitted; Skia's `interface.js` defaults them to
+  /// `null`, `0`, and `CanvasKit.TileMode.Clamp`.
   @JS('saveLayer')
-  external void _saveLayer(
+  external void saveLayerJs(
     SkPaint? paint,
-    JSFloat32Array? bounds,
+    JSFloat32Array? bounds, [
     SkImageFilter? backdrop,
     int? flags,
-    SkTileMode backdropTileMode,
-  );
+    SkTileMode? backdropTileMode,
+  ]);
   void saveLayer(
     SkPaint? paint,
     Float32List? bounds,
     SkImageFilter? backdrop,
     int? flags,
     SkTileMode backdropTileMode,
-  ) => _saveLayer(paint, bounds?.toJS, backdrop, flags, backdropTileMode);
+  ) => saveLayerJs(paint, bounds?.toJS, backdrop, flags, backdropTileMode);
 
   external void restore();
   external void restoreToCount(double count);
@@ -1780,18 +1837,29 @@ extension type SkCanvas(JSObject _) implements JSObject {
   external void skew(double x, double y);
 
   @JS('concat')
-  external void _concat(JSFloat32Array matrix);
-  void concat(Float32List matrix) => _concat(matrix.toJS);
+  external void concatJs(JSFloat32Array matrix);
+  void concat(Float32List matrix) => concatJs(matrix.toJS);
 
   external void translate(double x, double y);
 
+  /// Returns the current 4x4 local-to-device matrix in row-major order as a
+  /// 16-element JS array of floats.
   @JS('getLocalToDevice')
-  external JSAny _getLocalToDevice();
-  List<dynamic> getLocalToDevice() => _getLocalToDevice().toObjectShallow as List<dynamic>;
+  external SkFloatArray getLocalToDeviceJs();
+
+  /// Returns the current 4x4 local-to-device matrix in row-major order.
+  List<double> getLocalToDevice() {
+    final SkFloatArray jsArray = getLocalToDeviceJs();
+    final result = Float32List(16);
+    for (var i = 0; i < 16; i++) {
+      result[i] = jsArray[i];
+    }
+    return result;
+  }
 
   @JS('quickReject')
-  external bool _quickReject(JSFloat32Array rect);
-  bool quickReject(Float32List rect) => _quickReject(rect.toJS);
+  external bool quickRejectJs(JSFloat32Array rect);
+  bool quickReject(Float32List rect) => quickRejectJs(rect.toJS);
 
   external void drawPicture(SkPicture picture);
   external void drawParagraph(SkParagraph paragraph, double x, double y);
