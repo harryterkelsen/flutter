@@ -2,6 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+import 'dart:js_interop';
 import 'dart:math' as math;
 import 'dart:typed_data';
 
@@ -11,6 +12,122 @@ import 'package:ui/ui.dart' as ui;
 /// Memoized value for ClipOp.Intersect, so we don't have to hit JS-interop
 /// every time we need it.
 final SkClipOp _clipOpIntersect = canvasKit.ClipOp.Intersect;
+
+/// Reusable scratch buffers for [CkCanvas] JS-interop calls.
+///
+/// Grouping all fixed-size `CanvasKit.Malloc` allocations into a single lazy
+/// holder ensures they are allocated together once on first use, so a two-arg
+/// call like `drawDRRect` never triggers a lazy `_malloc` (and potential WASM
+/// memory growth / typed-array detachment) between populating its two buffers.
+class _CkCanvasScratchBuffers {
+  static const int _kInitialPointsFloats = 256;
+  static const int _kMaxPointsFloats = 8192;
+
+  final SkFloat32List rect = mallocFloat32List(4);
+  final SkFloat32List rrect1 = mallocFloat32List(12);
+  final SkFloat32List rrect2 = mallocFloat32List(12);
+  final SkFloat32List matrix = mallocFloat32List(16);
+
+  // Plain JS typed arrays (intentionally NOT CanvasKit.Malloc'd):
+  // - Skia's `drawImageRectOptions` and `drawImageRectCubic` ignore the pointer
+  //   returned by `copyRectToWasm` and read `_scratchFourFloatsA/B`, so passing
+  //   a `_ck`-tagged buffer would skip the copy and render stale scratch data.
+  // - `drawImageNine` passes `center` to `copyIRectToWasm` (`HEAP32`), where a
+  //   malloc'd Float32Array would have its raw float bits misinterpreted as
+  //   int32.
+  final JSFloat32Array plainRect1 = JSFloat32Array.withLength(4);
+  final JSFloat32Array plainRect2 = JSFloat32Array.withLength(4);
+  final JSInt32Array deviceClipBounds = JSInt32Array.withLength(4);
+
+  SkFloat32List? _points;
+  int _pointsCapacity = 0;
+
+  JSFloat32Array writeRect(ui.Rect r) {
+    final JSFloat32Array arr = rect.toJsTypedArray();
+    arr[0] = r.left;
+    arr[1] = r.top;
+    arr[2] = r.right;
+    arr[3] = r.bottom;
+    return arr;
+  }
+
+  JSFloat32Array writePlainRect1(ui.Rect r) {
+    plainRect1[0] = r.left;
+    plainRect1[1] = r.top;
+    plainRect1[2] = r.right;
+    plainRect1[3] = r.bottom;
+    return plainRect1;
+  }
+
+  JSFloat32Array writePlainRect2(ui.Rect r) {
+    plainRect2[0] = r.left;
+    plainRect2[1] = r.top;
+    plainRect2[2] = r.right;
+    plainRect2[3] = r.bottom;
+    return plainRect2;
+  }
+
+  JSFloat32Array writeRRect(SkFloat32List target, ui.RRect r) {
+    final JSFloat32Array arr = target.toJsTypedArray();
+    arr[0] = r.left;
+    arr[1] = r.top;
+    arr[2] = r.right;
+    arr[3] = r.bottom;
+    arr[4] = r.tlRadiusX;
+    arr[5] = r.tlRadiusY;
+    arr[6] = r.trRadiusX;
+    arr[7] = r.trRadiusY;
+    arr[8] = r.brRadiusX;
+    arr[9] = r.brRadiusY;
+    arr[10] = r.blRadiusX;
+    arr[11] = r.blRadiusY;
+    return arr;
+  }
+
+  JSFloat32Array writeMatrix4(Float64List matrix4) {
+    final JSFloat32Array arr = matrix.toJsTypedArray();
+    for (var r = 0; r < 4; r++) {
+      for (var c = 0; c < 4; c++) {
+        arr[c * 4 + r] = matrix4[r * 4 + c];
+      }
+    }
+    return arr;
+  }
+
+  JSFloat32Array? writePoints(Float32List points) {
+    final int len = points.length;
+    if (len > _kMaxPointsFloats) {
+      return null;
+    }
+    if (_points == null || len > _pointsCapacity) {
+      int newCapacity = _pointsCapacity == 0 ? _kInitialPointsFloats : _pointsCapacity * 2;
+      while (newCapacity < len) {
+        newCapacity *= 2;
+      }
+      if (newCapacity > _kMaxPointsFloats) {
+        newCapacity = _kMaxPointsFloats;
+      }
+      if (_points != null) {
+        free(_points!);
+        _points = null;
+        _pointsCapacity = 0;
+      }
+      _points = mallocFloat32List(newCapacity);
+      _pointsCapacity = newCapacity;
+    }
+    final JSFloat32Array target = len == _pointsCapacity
+        ? _points!.toJsTypedArray()
+        : _points!.subarrayJs(0, len);
+    if (isWasm) {
+      for (var i = 0; i < len; i++) {
+        target[i] = points[i];
+      }
+    } else {
+      target.set(points.toJS, 0);
+    }
+    return target;
+  }
+}
 
 /// The CanvasKit [BackendCanvas]: translates canvas operations into calls on
 /// an [SkCanvas].
@@ -29,6 +146,8 @@ class CkCanvas implements BackendCanvas {
   static const double _kMitchellNetravali_B = 1.0 / 3.0;
   static const double _kMitchellNetravali_C = 1.0 / 3.0;
 
+  static final _CkCanvasScratchBuffers _scratch = _CkCanvasScratchBuffers();
+
   final SkCanvas _skCanvas;
 
   static SkImage _getSkImage(BackendImage image) {
@@ -45,9 +164,9 @@ class CkCanvas implements BackendCanvas {
 
   @override
   void saveLayer(ui.Rect? bounds, BackendPaint paint) {
-    _skCanvas.saveLayer(
+    _skCanvas.saveLayerJs(
       (paint as CkPaint).skiaObject,
-      bounds == null ? null : toSkRect(bounds),
+      bounds == null ? null : _scratch.writeRect(bounds),
       null,
       0,
       canvasKit.TileMode.Clamp,
@@ -61,9 +180,9 @@ class CkCanvas implements BackendCanvas {
     BackendImageFilter backdropFilter,
     ui.TileMode backdropTileMode,
   ) {
-    _skCanvas.saveLayer(
+    _skCanvas.saveLayerJs(
       (paint as CkPaint).skiaObject,
-      bounds == null ? null : toSkRect(bounds),
+      bounds == null ? null : _scratch.writeRect(bounds),
       (backdropFilter as CkImageFilter).nativeFilter,
       0,
       toSkTileMode(backdropTileMode),
@@ -107,20 +226,16 @@ class CkCanvas implements BackendCanvas {
 
   @override
   void transform(Float64List matrix4) {
-    _skCanvas.concat(toSkM44FromFloat32(toMatrix32(matrix4)));
+    _skCanvas.concatJs(_scratch.writeMatrix4(matrix4));
   }
 
   @override
   Float64List getTransform() {
-    return toMatrix64(_getLocalToDevice());
-  }
-
-  Float32List _getLocalToDevice() {
-    final List<dynamic> list = _skCanvas.getLocalToDevice();
-    final matrix4 = Float32List(16);
+    final JSArray<JSNumber> list = _skCanvas.getLocalToDeviceJs();
+    final matrix4 = Float64List(16);
     for (var r = 0; r < 4; r++) {
       for (var c = 0; c < 4; c++) {
-        matrix4[c * 4 + r] = (list[r * 4 + c] as num).toDouble();
+        matrix4[c * 4 + r] = list[r * 4 + c].toDartDouble;
       }
     }
     return matrix4;
@@ -128,12 +243,13 @@ class CkCanvas implements BackendCanvas {
 
   @override
   void clipRect(ui.Rect rect, ui.ClipOp clipOp, bool doAntiAlias) {
-    _skCanvas.clipRect(toSkRect(rect), toSkClipOp(clipOp), doAntiAlias);
+    _skCanvas.clipRectJs(_scratch.writeRect(rect), toSkClipOp(clipOp), doAntiAlias);
   }
 
   @override
   void clipRRect(ui.RRect rrect, bool doAntiAlias) {
-    _skCanvas.clipRRect(toSkRRect(rrect), _clipOpIntersect, doAntiAlias);
+    final _CkCanvasScratchBuffers scratch = _scratch;
+    _skCanvas.clipRRectJs(scratch.writeRRect(scratch.rrect1, rrect), _clipOpIntersect, doAntiAlias);
   }
 
   @override
@@ -143,7 +259,14 @@ class CkCanvas implements BackendCanvas {
 
   @override
   ui.Rect getDestinationClipBounds() {
-    return rectFromSkIRect(_skCanvas.getDeviceClipBounds());
+    final JSInt32Array bounds = _scratch.deviceClipBounds;
+    _skCanvas.getDeviceClipBoundsJs(bounds);
+    return ui.Rect.fromLTRB(
+      bounds[0].toDouble(),
+      bounds[1].toDouble(),
+      bounds[2].toDouble(),
+      bounds[3].toDouble(),
+    );
   }
 
   @override
@@ -153,7 +276,7 @@ class CkCanvas implements BackendCanvas {
 
   @override
   bool quickReject(ui.Rect rect) {
-    return _skCanvas.quickReject(toSkRect(rect));
+    return _skCanvas.quickRejectJs(_scratch.writeRect(rect));
   }
 
   @override
@@ -173,22 +296,34 @@ class CkCanvas implements BackendCanvas {
 
   @override
   void drawRect(ui.Rect rect, BackendPaint paint) {
-    _skCanvas.drawRect(toSkRect(rect), (paint as CkPaint).skiaObject);
+    _skCanvas.drawRect4f(
+      rect.left,
+      rect.top,
+      rect.right,
+      rect.bottom,
+      (paint as CkPaint).skiaObject,
+    );
   }
 
   @override
   void drawRRect(ui.RRect rrect, BackendPaint paint) {
-    _skCanvas.drawRRect(toSkRRect(rrect), (paint as CkPaint).skiaObject);
+    final _CkCanvasScratchBuffers scratch = _scratch;
+    _skCanvas.drawRRectJs(scratch.writeRRect(scratch.rrect1, rrect), (paint as CkPaint).skiaObject);
   }
 
   @override
   void drawDRRect(ui.RRect outer, ui.RRect inner, BackendPaint paint) {
-    _skCanvas.drawDRRect(toSkRRect(outer), toSkRRect(inner), (paint as CkPaint).skiaObject);
+    final _CkCanvasScratchBuffers scratch = _scratch;
+    _skCanvas.drawDRRectJs(
+      scratch.writeRRect(scratch.rrect1, outer),
+      scratch.writeRRect(scratch.rrect2, inner),
+      (paint as CkPaint).skiaObject,
+    );
   }
 
   @override
   void drawOval(ui.Rect rect, BackendPaint paint) {
-    _skCanvas.drawOval(toSkRect(rect), (paint as CkPaint).skiaObject);
+    _skCanvas.drawOvalJs(_scratch.writeRect(rect), (paint as CkPaint).skiaObject);
   }
 
   @override
@@ -205,8 +340,8 @@ class CkCanvas implements BackendCanvas {
     BackendPaint paint,
   ) {
     const double toDegrees = 180 / math.pi;
-    _skCanvas.drawArc(
-      toSkRect(rect),
+    _skCanvas.drawArcJs(
+      _scratch.writeRect(rect),
       startAngle * toDegrees,
       sweepAngle * toDegrees,
       useCenter,
@@ -259,20 +394,23 @@ class CkCanvas implements BackendCanvas {
   ) {
     final SkImage skImage = _getSkImage(image);
     final SkPaint skPaint = (paint as CkPaint).skiaObject;
+    final _CkCanvasScratchBuffers scratch = _scratch;
+    final JSFloat32Array skSrc = scratch.writePlainRect1(src);
+    final JSFloat32Array skDst = scratch.writePlainRect2(dst);
     if (filterQuality == ui.FilterQuality.high) {
-      _skCanvas.drawImageRectCubic(
+      _skCanvas.drawImageRectCubicJs(
         skImage,
-        toSkRect(src),
-        toSkRect(dst),
+        skSrc,
+        skDst,
         _kMitchellNetravali_B,
         _kMitchellNetravali_C,
         skPaint,
       );
     } else {
-      _skCanvas.drawImageRectOptions(
+      _skCanvas.drawImageRectOptionsJs(
         skImage,
-        toSkRect(src),
-        toSkRect(dst),
+        skSrc,
+        skDst,
         toSkFilterMode(filterQuality),
         toSkMipmapMode(filterQuality),
         skPaint,
@@ -288,10 +426,11 @@ class CkCanvas implements BackendCanvas {
     BackendPaint paint,
     ui.FilterQuality filterQuality,
   ) {
-    _skCanvas.drawImageNine(
+    final _CkCanvasScratchBuffers scratch = _scratch;
+    _skCanvas.drawImageNineJs(
       _getSkImage(image),
-      toSkRect(center),
-      toSkRect(dst),
+      scratch.writePlainRect1(center),
+      scratch.writeRect(dst),
       toSkFilterMode(filterQuality),
       (paint as CkPaint).skiaObject,
     );
@@ -309,7 +448,17 @@ class CkCanvas implements BackendCanvas {
 
   @override
   void drawPoints(ui.PointMode pointMode, Float32List points, BackendPaint paint) {
-    _skCanvas.drawPoints(toSkPointMode(pointMode), points, (paint as CkPaint).skiaObject);
+    if (points.isEmpty) {
+      return;
+    }
+    final SkPointMode skPointMode = toSkPointMode(pointMode);
+    final SkPaint skPaint = (paint as CkPaint).skiaObject;
+    final JSFloat32Array? scratchPoints = _scratch.writePoints(points);
+    if (scratchPoints != null) {
+      _skCanvas.drawPointsJs(skPointMode, scratchPoints, skPaint);
+    } else {
+      _skCanvas.drawPoints(skPointMode, points, skPaint);
+    }
   }
 
   @override
