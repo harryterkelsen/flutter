@@ -236,6 +236,18 @@ Future<ui.Image> _createImage(int width, int height, void Function(ui.Canvas can
 
 List<double> _rectValues(ui.Rect r) => <double>[r.left, r.top, r.right, r.bottom];
 
+ui.Paint _pointPaint(ui.Color color) => ui.Paint()
+  ..color = color
+  ..strokeWidth = 4
+  ..strokeCap = ui.StrokeCap.square;
+
+Float64List _translateM4(double tx, double ty) => Float64List.fromList(<double>[
+  1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, tx, ty, 0, 1, //
+]);
+
+ui.RRect _rrect(double l, double t, double r, double b, [double rad = 0]) =>
+    ui.RRect.fromLTRBXY(l, t, r, b, rad, rad);
+
 List<double> _rrectValues(ui.RRect r) => <double>[
   r.left,
   r.top,
@@ -1195,5 +1207,269 @@ void testMain() {
         }
       },
     );
+
+    test('recovers from WASM linear memory growth without detached scratch buffers', () async {
+      final red = ui.Paint()..color = _kRed;
+      final ui.Paint ptPaint = _pointPaint(_kGreen);
+      final ninePaint = ui.Paint()..filterQuality = ui.FilterQuality.none;
+      const center4 = ui.Rect.fromLTRB(4, 4, 8, 8);
+      final ui.Image nineSlice = await _createImage(12, 12, (ui.Canvas c) {
+        c.drawRect(const ui.Rect.fromLTRB(0, 0, 12, 12), ui.Paint()..color = _kGray);
+        c.drawRect(const ui.Rect.fromLTRB(0, 0, 4, 4), red);
+        c.drawRect(center4, ui.Paint()..color = _kWhite);
+      });
+
+      // Warm up every CanvasKit.Malloc-backed scratch buffer before growing memory.
+      final warmup = ui.PictureRecorder();
+      final wc = ui.Canvas(warmup, const ui.Rect.fromLTRB(0, 0, 24, 24))
+        ..clipRect(const ui.Rect.fromLTRB(0, 0, 24, 24))
+        ..saveLayer(const ui.Rect.fromLTRB(0, 0, 12, 12), red)
+        ..restore()
+        ..drawRRect(_rrect(0, 0, 8, 8, 2), red)
+        ..drawDRRect(_rrect(0, 0, 8, 8, 2), _rrect(2, 2, 6, 6, 1), red)
+        ..transform(_translateM4(1, 1))
+        ..drawRawPoints(ui.PointMode.points, Float32List.fromList(<double>[2, 2]), ptPaint)
+        ..drawImageNine(nineSlice, center4, const ui.Rect.fromLTRB(0, 0, 12, 12), ninePaint);
+      (wc as EngineCanvas).quickReject(const ui.Rect.fromLTRB(0, 0, 4, 4));
+      warmup.endRecording().dispose();
+
+      // Grow CanvasKit WASM linear memory until existing ArrayBuffer views detach.
+      final SkFloat32List probe = mallocFloat32List(4);
+      final JSObject beforeView = probe.toJsTypedArray();
+      JSAny currentBuffer() => probe.toJsTypedArray().getProperty<JSAny>('buffer'.toJS);
+      final JSAny beforeBuf = beforeView.getProperty<JSAny>('buffer'.toJS);
+      final chunks = <SkFloat32List>[];
+      try {
+        for (var i = 0; i < 64 && beforeBuf.strictEquals(currentBuffer()).toDart; i++) {
+          chunks.add(mallocFloat32List(1024 * 1024));
+        }
+        expect(beforeBuf.strictEquals(currentBuffer()).toDart, isFalse);
+        expect((beforeView['byteLength']! as JSNumber).toDartInt, 0);
+      } finally {
+        for (var i = 0; i < chunks.length; i++) {
+          free(chunks[i]);
+        }
+        free(probe);
+      }
+
+      // Exercise every malloc-backed scratch op after growth and verify exact output.
+      final Float64List tx4 = _translateM4(4, 4);
+      final _PixelReader px = await _renderPixels(24, 24, (ui.Canvas c) {
+        c.clipRect(const ui.Rect.fromLTRB(2, 2, 22, 22));
+        expect(c.getDestinationClipBounds(), const ui.Rect.fromLTRB(2, 2, 22, 22));
+        expect((c as EngineCanvas).quickReject(const ui.Rect.fromLTRB(23, 23, 24, 24)), isTrue);
+        expect(c.quickReject(const ui.Rect.fromLTRB(4, 4, 10, 10)), isFalse);
+        c
+          ..save()
+          ..transform(tx4);
+        expect(c.getTransform(), tx4);
+        const blueFilter = ui.ColorFilter.mode(_kBlue, ui.BlendMode.srcIn);
+        c
+          ..saveLayer(const ui.Rect.fromLTRB(0, 0, 10, 10), ui.Paint()..colorFilter = blueFilter)
+          ..drawRRect(_rrect(0, 0, 10, 10, 2), red)
+          ..restore()
+          ..restore()
+          ..drawDRRect(_rrect(14, 2, 22, 10, 1), _rrect(16, 4, 20, 8, 1), red)
+          ..drawImageNine(nineSlice, center4, const ui.Rect.fromLTRB(2, 12, 14, 24), ninePaint)
+          ..drawRawPoints(ui.PointMode.points, Float32List.fromList(<double>[19, 19]), ptPaint);
+      });
+      expect(px(9, 9), _rgba(_kBlue));
+      expect(px(15, 6), _rgba(_kRed));
+      expect(px(18, 6), _rgba(_kTransparent));
+      expect(px(4, 14), _rgba(_kRed));
+      expect(px(8, 18), _rgba(_kWhite));
+      expect(px(19, 19), _rgba(_kGreen));
+      expect(px(0, 0), _rgba(_kTransparent));
+    });
+
+    test('drawRawPoints handles empty, exact-cap, and oversized point lists', () async {
+      final mallocSpy = _MallocSpy.install();
+      final calls = <_TypedArraySnapshot>[];
+      _spyCanvasMethod('drawPoints', 3, (args) => calls.add(_TypedArraySnapshot.fromJs(args[1])));
+      final ui.Paint redPt = _pointPaint(_kRed);
+
+      // Warm up scratch points allocation, then verify empty list is a zero-alloc no-op.
+      final rec = ui.PictureRecorder();
+      final c = ui.Canvas(rec, const ui.Rect.fromLTRB(0, 0, 32, 32));
+      c.drawRawPoints(ui.PointMode.points, Float32List.fromList(<double>[2, 2]), redPt);
+      calls.clear();
+      mallocSpy.reset();
+      c.drawRawPoints(ui.PointMode.points, Float32List(0), redPt);
+      expect(calls, isEmpty);
+      expect((mallocSpy.mallocCount, mallocSpy.freeCount), (0, 0));
+      rec.endRecording().dispose();
+
+      // Exact cap (8192 floats): hits toJsTypedArray() path with _ck == true and zero leak.
+      const kMaxFloats = 8192;
+      final capPts = Float32List(kMaxFloats)..fillRange(0, kMaxFloats - 2, 4);
+      capPts[kMaxFloats - 2] = 24;
+      capPts[kMaxFloats - 1] = 24;
+      late _TypedArraySnapshot capFirst;
+      final _PixelReader capPx = await _renderPixels(32, 32, (ui.Canvas canvas) {
+        calls.clear();
+        mallocSpy.reset();
+        canvas.drawRawPoints(ui.PointMode.points, capPts, redPt);
+        expect(mallocSpy.freeCount, mallocSpy.mallocCount);
+        capFirst = calls.single;
+        calls.clear();
+        mallocSpy.reset();
+        canvas.drawRawPoints(ui.PointMode.points, capPts, redPt);
+        expect((mallocSpy.mallocCount, mallocSpy.freeCount), (0, 0));
+        expect((capFirst.isCkMalloc, capFirst.length), (true, kMaxFloats));
+        expect(calls.single.byteOffset, capFirst.byteOffset);
+      });
+      expect((capPx(4, 4), capPx(24, 24), capPx(14, 14)), (_rgba(_kRed), _rgba(_kRed), 0));
+
+      // Oversized (10000 floats): fallback renders accurately without leaking or replacing scratch.
+      final overPts = Float32List(10000)..fillRange(0, 9998, 4);
+      overPts[9998] = 20;
+      overPts[9999] = 12;
+      final _PixelReader overPx = await _renderPixels(32, 32, (ui.Canvas canvas) {
+        calls.clear();
+        mallocSpy.reset();
+        canvas.drawRawPoints(ui.PointMode.points, overPts, _pointPaint(_kBlue));
+        expect((calls.single.isCkMalloc, calls.single.length), (false, 10000));
+        expect(mallocSpy.freeCount, mallocSpy.mallocCount);
+      });
+      expect((overPx(4, 4), overPx(20, 12), overPx(24, 24)), (_rgba(_kBlue), _rgba(_kBlue), 0));
+
+      // Subsequent small call still reuses cached scratch with zero allocations and exact pixels.
+      final _PixelReader afterPx = await _renderPixels(32, 32, (ui.Canvas canvas) {
+        calls.clear();
+        mallocSpy.reset();
+        final pts = Float32List.fromList(<double>[12, 24, 24, 4]);
+        canvas.drawRawPoints(ui.PointMode.points, pts, _pointPaint(_kGreen));
+        expect((mallocSpy.mallocCount, mallocSpy.freeCount), (0, 0));
+        expect((calls.single.isCkMalloc, calls.single.length), (true, 4));
+        expect(calls.single.byteOffset, capFirst.byteOffset);
+      });
+      expect(
+        (afterPx(12, 24), afterPx(24, 4), afterPx(4, 4), afterPx(20, 12)),
+        (_rgba(_kGreen), _rgba(_kGreen), 0, 0),
+      );
+    });
+
+    test('drawRawPoints and transform respect non-zero typed-data view offsets', () async {
+      final ui.Paint ptPaint = _pointPaint(_kRed);
+      final backingPts = Float32List(12)..fillRange(0, 12, 2);
+      backingPts.setRange(4, 8, <double>[12, 12, 20, 20]);
+      final ptsView = Float32List.sublistView(backingPts, 4, 8);
+      final backingOver = Float32List(10008)..fillRange(0, 10008, 2);
+      backingOver.fillRange(4, 10002, 16);
+      backingOver[10002] = 22;
+      backingOver[10003] = 8;
+      final overView = Float32List.sublistView(backingOver, 4, 10004);
+      expect((ptsView.offsetInBytes, overView.offsetInBytes), (16, 16));
+
+      final calls = <_TypedArraySnapshot>[];
+      _spyCanvasMethod('drawPoints', 3, (args) => calls.add(_TypedArraySnapshot.fromJs(args[1])));
+
+      final _PixelReader smallPx = await _renderPixels(28, 28, (ui.Canvas c) {
+        c.drawRawPoints(ui.PointMode.points, ptsView, ptPaint);
+      });
+      expect(calls.single.values, <double>[12, 12, 20, 20]);
+      expect((smallPx(12, 12), smallPx(20, 20), smallPx(2, 2)), (_rgba(_kRed), _rgba(_kRed), 0));
+
+      calls.clear();
+      final _PixelReader overPx = await _renderPixels(28, 28, (ui.Canvas c) {
+        c.drawRawPoints(ui.PointMode.points, overView, ptPaint);
+      });
+      expect(calls.single.length, 10000);
+      expect((overPx(16, 16), overPx(22, 8), overPx(2, 2)), (_rgba(_kRed), _rgba(_kRed), 0));
+
+      final backingMat = Float64List(24)..fillRange(0, 24, 99);
+      const expectedMat = <double>[2, 0, 0, 0, 0, 3, 0, 0, 0, 0, 1, 0, 6, 8, 0, 1];
+      backingMat.setRange(4, 20, expectedMat);
+      final matView = Float64List.sublistView(backingMat, 4, 20);
+      expect(matView.offsetInBytes, 32);
+
+      final _PixelReader matPx = await _renderPixels(28, 28, (ui.Canvas c) {
+        c.transform(matView);
+        expect(c.getTransform(), expectedMat);
+        c.drawRect(const ui.Rect.fromLTRB(0, 0, 4, 4), ui.Paint()..color = _kBlue);
+      });
+      expect((matPx(10, 14), matPx(2, 2), matPx(16, 14)), (_rgba(_kBlue), 0, 0));
+    });
+
+    test('handles null saveLayer bounds, degenerate geometry, and concurrent canvases', () async {
+      final red = ui.Paint()..color = _kRed;
+      final blue = ui.Paint()..color = _kBlue;
+
+      // Null saveLayer / saveLayerWithFilter bounds must pass null, never a stale scratch rect.
+      final saveBoundsArgs = <JSAny?>[];
+      _spyCanvasMethod('saveLayer', 5, (args) => saveBoundsArgs.add(args[1]));
+      final _PixelReader nullPx = await _renderPixels(24, 24, (ui.Canvas c) {
+        const blueFilter = ui.ColorFilter.mode(_kBlue, ui.BlendMode.srcIn);
+        const greenFilter = ui.ColorFilter.mode(_kGreen, ui.BlendMode.srcIn);
+        c
+          ..save()
+          ..clipRect(const ui.Rect.fromLTRB(0, 0, 1, 1))
+          ..restore()
+          ..saveLayer(null, ui.Paint()..colorFilter = blueFilter)
+          ..drawPaint(red)
+          ..restore();
+        (c as LayerCanvas).saveLayerWithFilter(null, ui.Paint(), greenFilter);
+        c.restore();
+      });
+      expect(saveBoundsArgs, <JSAny?>[null, null]);
+      expect(nullPx(18, 18), _rgba(_kGreen));
+
+      // Negative, zero-size, and inverted rects and degenerate rrects.
+      final _PixelReader degenPx = await _renderPixels(24, 24, (ui.Canvas c) {
+        final ui.RRect sameRR = _rrect(0, 0, 6, 6, 2);
+        c
+          ..save()
+          ..translate(12, 12)
+          ..drawRect(const ui.Rect.fromLTRB(-10, -10, -4, -4), red)
+          ..drawRect(ui.Rect.zero, blue)
+          ..drawOval(ui.Rect.zero, blue)
+          ..drawArc(ui.Rect.zero, 0, math.pi, true, blue)
+          ..drawRRect(ui.RRect.zero, blue)
+          ..drawDRRect(sameRR, sameRR, blue)
+          ..restore()
+          ..drawRect(const ui.Rect.fromLTRB(22, 22, 14, 14), blue)
+          ..save()
+          ..clipRect(const ui.Rect.fromLTRB(10, 10, 10, 10));
+        expect(c.getDestinationClipBounds().isEmpty, isTrue);
+        expect((c as EngineCanvas).quickReject(const ui.Rect.fromLTRB(0, 0, 24, 24)), isTrue);
+        c.restore();
+      });
+      expect((degenPx(5, 5), degenPx(18, 18), degenPx(14, 4)), (_rgba(_kRed), _rgba(_kBlue), 0));
+
+      // Two concurrently recording canvases sharing static scratch buffers stay isolated.
+      final recA = ui.PictureRecorder();
+      final recB = ui.PictureRecorder();
+      final cA = ui.Canvas(recA, const ui.Rect.fromLTRB(0, 0, 24, 24));
+      final cB = ui.Canvas(recB, const ui.Rect.fromLTRB(0, 0, 24, 24));
+      final Float64List matA = _translateM4(2, 2);
+      final Float64List matB = _translateM4(12, 12);
+      final ui.RRect r10 = _rrect(0, 0, 10, 10, 1);
+      final ui.RRect ringOut = _rrect(2, 2, 9, 9, 0.5);
+      final ui.RRect ringIn = _rrect(4, 4, 7, 7);
+      cA.transform(matA);
+      cB.transform(matB);
+      cA.clipRect(const ui.Rect.fromLTRB(0, 0, 10, 10));
+      cB.clipRect(const ui.Rect.fromLTRB(0, 0, 10, 10));
+      cA.drawRRect(r10, red);
+      cB.drawRRect(r10, blue);
+      cA.drawDRRect(ringOut, ringIn, ui.Paint()..color = _kGreen);
+      cB.drawDRRect(ringOut, ringIn, ui.Paint()..color = _kYellow);
+      expect(cA.getTransform(), matA);
+      expect(cB.getTransform(), matB);
+      expect(
+        (cA.getDestinationClipBounds(), cB.getDestinationClipBounds()),
+        (const ui.Rect.fromLTRB(2, 2, 12, 12), const ui.Rect.fromLTRB(12, 12, 22, 22)),
+      );
+      final _PixelReader pxA = await _rasterizePicture(recA.endRecording(), 24, 24);
+      final _PixelReader pxB = await _rasterizePicture(recB.endRecording(), 24, 24);
+      expect(
+        (pxA(3, 7), pxA(5, 7), pxA(7, 7), pxA(17, 17)),
+        (_rgba(_kRed), _rgba(_kGreen), _rgba(_kRed), 0),
+      );
+      expect(
+        (pxB(13, 17), pxB(15, 17), pxB(17, 17), pxB(7, 7)),
+        (_rgba(_kBlue), _rgba(_kYellow), _rgba(_kBlue), 0),
+      );
+    });
   });
 }
