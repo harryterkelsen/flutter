@@ -1392,7 +1392,9 @@ void _canvasTests() {
 
   test('translate', () {
     canvas.translate(4, 5);
-    expect(canvas.getLocalToDevice(), <double>[1, 0, 0, 4, 0, 1, 0, 5, 0, 0, 1, 0, 0, 0, 0, 1]);
+    final Object localToDevice = canvas.getLocalToDevice();
+    expect(localToDevice, isA<List<double>>());
+    expect(localToDevice, <double>[1, 0, 0, 4, 0, 1, 0, 5, 0, 0, 1, 0, 0, 0, 0, 1]);
   });
 
   test('quickReject', () {

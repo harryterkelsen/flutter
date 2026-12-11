@@ -23,10 +23,10 @@ class _CkCanvasScratchBuffers {
   static const int _kInitialPointsFloats = 256;
   static const int _kMaxPointsFloats = 8192;
 
-  final SkFloat32List rect = mallocFloat32List(4);
-  final SkFloat32List rrect1 = mallocFloat32List(12);
-  final SkFloat32List rrect2 = mallocFloat32List(12);
-  final SkFloat32List matrix = mallocFloat32List(16);
+  final SkFloat32List _rect = mallocFloat32List(4);
+  final SkFloat32List _rrect1 = mallocFloat32List(12);
+  final SkFloat32List _rrect2 = mallocFloat32List(12);
+  final SkFloat32List _matrix = mallocFloat32List(16);
 
   // Plain JS typed arrays (intentionally NOT CanvasKit.Malloc'd):
   // - Skia's `drawImageRectOptions` and `drawImageRectCubic` ignore the pointer
@@ -35,39 +35,31 @@ class _CkCanvasScratchBuffers {
   // - `drawImageNine` passes `center` to `copyIRectToWasm` (`HEAP32`), where a
   //   malloc'd Float32Array would have its raw float bits misinterpreted as
   //   int32.
-  final JSFloat32Array plainRect1 = JSFloat32Array.withLength(4);
-  final JSFloat32Array plainRect2 = JSFloat32Array.withLength(4);
+  // - `getDeviceClipBounds` writes output directly into a caller-supplied JS
+  //   `Int32Array` (not read from WASM memory), avoiding a fresh `Int32Array`
+  //   allocation per call.
+  final JSFloat32Array _plainRect1 = JSFloat32Array.withLength(4);
+  final JSFloat32Array _plainRect2 = JSFloat32Array.withLength(4);
   final JSInt32Array deviceClipBounds = JSInt32Array.withLength(4);
 
   SkFloat32List? _points;
   int _pointsCapacity = 0;
 
-  JSFloat32Array writeRect(ui.Rect r) {
-    final JSFloat32Array arr = rect.toJsTypedArray();
-    arr[0] = r.left;
-    arr[1] = r.top;
-    arr[2] = r.right;
-    arr[3] = r.bottom;
-    return arr;
+  JSFloat32Array _writeRect(JSFloat32Array target, ui.Rect r) {
+    target[0] = r.left;
+    target[1] = r.top;
+    target[2] = r.right;
+    target[3] = r.bottom;
+    return target;
   }
 
-  JSFloat32Array writePlainRect1(ui.Rect r) {
-    plainRect1[0] = r.left;
-    plainRect1[1] = r.top;
-    plainRect1[2] = r.right;
-    plainRect1[3] = r.bottom;
-    return plainRect1;
-  }
+  JSFloat32Array writeRect(ui.Rect r) => _writeRect(_rect.toJsTypedArray(), r);
 
-  JSFloat32Array writePlainRect2(ui.Rect r) {
-    plainRect2[0] = r.left;
-    plainRect2[1] = r.top;
-    plainRect2[2] = r.right;
-    plainRect2[3] = r.bottom;
-    return plainRect2;
-  }
+  JSFloat32Array writePlainRect1(ui.Rect r) => _writeRect(_plainRect1, r);
 
-  JSFloat32Array writeRRect(SkFloat32List target, ui.RRect r) {
+  JSFloat32Array writePlainRect2(ui.Rect r) => _writeRect(_plainRect2, r);
+
+  JSFloat32Array _writeRRect(SkFloat32List target, ui.RRect r) {
     final JSFloat32Array arr = target.toJsTypedArray();
     arr[0] = r.left;
     arr[1] = r.top;
@@ -84,8 +76,12 @@ class _CkCanvasScratchBuffers {
     return arr;
   }
 
+  JSFloat32Array writeRRect1(ui.RRect r) => _writeRRect(_rrect1, r);
+
+  JSFloat32Array writeRRect2(ui.RRect r) => _writeRRect(_rrect2, r);
+
   JSFloat32Array writeMatrix4(Float64List matrix4) {
-    final JSFloat32Array arr = matrix.toJsTypedArray();
+    final JSFloat32Array arr = _matrix.toJsTypedArray();
     for (var r = 0; r < 4; r++) {
       for (var c = 0; c < 4; c++) {
         arr[c * 4 + r] = matrix4[r * 4 + c];
@@ -118,6 +114,10 @@ class _CkCanvasScratchBuffers {
     final JSFloat32Array target = len == _pointsCapacity
         ? _points!.toJsTypedArray()
         : _points!.subarrayJs(0, len);
+    // On dart2wasm, `points.toJS` allocates a fresh JS typed-array copy of the
+    // Dart `Float32List`, whereas direct element writes copy into the WASM
+    // scratch buffer without extra JS allocations. On dart2js, `points` is
+    // already a JS `Float32Array`, so `target.set` performs a single bulk copy.
     if (isWasm) {
       for (var i = 0; i < len; i++) {
         target[i] = points[i];
@@ -167,9 +167,6 @@ class CkCanvas implements BackendCanvas {
     _skCanvas.saveLayerJs(
       (paint as CkPaint).skiaObject,
       bounds == null ? null : _scratch.writeRect(bounds),
-      null,
-      0,
-      canvasKit.TileMode.Clamp,
     );
   }
 
@@ -231,11 +228,11 @@ class CkCanvas implements BackendCanvas {
 
   @override
   Float64List getTransform() {
-    final JSArray<JSNumber> list = _skCanvas.getLocalToDeviceJs();
+    final SkFloatArray list = _skCanvas.getLocalToDeviceJs();
     final matrix4 = Float64List(16);
     for (var r = 0; r < 4; r++) {
       for (var c = 0; c < 4; c++) {
-        matrix4[c * 4 + r] = list[r * 4 + c].toDartDouble;
+        matrix4[c * 4 + r] = list[r * 4 + c];
       }
     }
     return matrix4;
@@ -248,8 +245,7 @@ class CkCanvas implements BackendCanvas {
 
   @override
   void clipRRect(ui.RRect rrect, bool doAntiAlias) {
-    final _CkCanvasScratchBuffers scratch = _scratch;
-    _skCanvas.clipRRectJs(scratch.writeRRect(scratch.rrect1, rrect), _clipOpIntersect, doAntiAlias);
+    _skCanvas.clipRRectJs(_scratch.writeRRect1(rrect), _clipOpIntersect, doAntiAlias);
   }
 
   @override
@@ -260,7 +256,7 @@ class CkCanvas implements BackendCanvas {
   @override
   ui.Rect getDestinationClipBounds() {
     final JSInt32Array bounds = _scratch.deviceClipBounds;
-    _skCanvas.getDeviceClipBoundsJs(bounds);
+    _skCanvas.getDeviceClipBoundsIntoJs(bounds);
     return ui.Rect.fromLTRB(
       bounds[0].toDouble(),
       bounds[1].toDouble(),
@@ -298,10 +294,11 @@ class CkCanvas implements BackendCanvas {
   void drawRect(ui.Rect rect, BackendPaint paint) {
     final SkPaint skPaint = (paint as CkPaint).skiaObject;
     // On dart2wasm, `drawRect4f` lowers to a single unboxed Wasm->JS call,
-    // avoiding five separate boundary crossings (toTypedArray + 4 writes +
-    // drawRect). On dart2js, external JS methods with >=5 arguments box their
-    // args into a temporary JS Array via `.apply`, so the 2-arg `drawRectJs`
-    // call with the malloc'd scratch buffer avoids per-call allocation.
+    // avoiding five extra boundary crossings (6 total: `toJsTypedArray`, 4
+    // element writes, and `drawRectJs`). On dart2js, external JS methods with
+    // >=5 arguments box their args into a temporary JS Array via `.apply`, so
+    // the 2-arg `drawRectJs` call with the malloc'd scratch buffer avoids
+    // per-call allocation.
     if (isWasm) {
       _skCanvas.drawRect4f(rect.left, rect.top, rect.right, rect.bottom, skPaint);
     } else {
@@ -311,16 +308,15 @@ class CkCanvas implements BackendCanvas {
 
   @override
   void drawRRect(ui.RRect rrect, BackendPaint paint) {
-    final _CkCanvasScratchBuffers scratch = _scratch;
-    _skCanvas.drawRRectJs(scratch.writeRRect(scratch.rrect1, rrect), (paint as CkPaint).skiaObject);
+    _skCanvas.drawRRectJs(_scratch.writeRRect1(rrect), (paint as CkPaint).skiaObject);
   }
 
   @override
   void drawDRRect(ui.RRect outer, ui.RRect inner, BackendPaint paint) {
     final _CkCanvasScratchBuffers scratch = _scratch;
     _skCanvas.drawDRRectJs(
-      scratch.writeRRect(scratch.rrect1, outer),
-      scratch.writeRRect(scratch.rrect2, inner),
+      scratch.writeRRect1(outer),
+      scratch.writeRRect2(inner),
       (paint as CkPaint).skiaObject,
     );
   }

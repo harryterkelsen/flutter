@@ -1225,17 +1225,12 @@ external void free(MallocObj list);
 
 extension type MallocObj(JSObject _) implements JSObject {}
 
-/// Low-level element access on [JSFloat32Array] that avoids `.toDart` wrapper
-/// allocation on `dart2wasm`.
-extension JSFloat32ArrayExtension on JSFloat32Array {
+/// A JS array or typed array of numbers (such as the 16-element matrix returned
+/// by `Canvas.getLocalToDevice`), typed with a non-generic index operator so
+/// `dart2wasm` reads elements as unboxed `double` values without intermediate
+/// `JSNumber` boxing.
+extension type SkFloatArray(JSObject _) implements JSObject {
   external double operator [](int index);
-  external void operator []=(int index, double value);
-}
-
-/// Low-level element access on [JSInt32Array] that avoids `.toDart` wrapper
-/// allocation on `dart2wasm`.
-extension JSInt32ArrayExtension on JSInt32Array {
-  external int operator [](int index);
 }
 
 /// Wraps a [Float32List] backed by WASM memory.
@@ -1610,8 +1605,19 @@ extension type SkCanvas(JSObject _) implements JSObject {
   void clipRect(Float32List rect, SkClipOp clipOp, bool doAntiAlias) =>
       clipRectJs(rect.toJS, clipOp, doAntiAlias);
 
+  /// Returns the current device clip bounds as a 4-element `Int32Array`
+  /// `[left, top, right, bottom]`.
+  ///
+  /// When [outputRect] is supplied, CanvasKit writes into it and returns it
+  /// instead of allocating a new `Int32Array`.
   @JS('getDeviceClipBounds')
   external JSInt32Array getDeviceClipBoundsJs([JSInt32Array? outputRect]);
+
+  /// Writes the current device clip bounds `[left, top, right, bottom]` into
+  /// [outputRect] without returning the JS array wrapper to Dart.
+  @JS('getDeviceClipBounds')
+  external void getDeviceClipBoundsIntoJs(JSInt32Array outputRect);
+
   Int32List getDeviceClipBounds() => getDeviceClipBoundsJs().toDart;
 
   @JS('drawArc')
@@ -1676,6 +1682,12 @@ extension type SkCanvas(JSObject _) implements JSObject {
     SkPaint paint,
   );
 
+  /// Draws the [src] region of [image] into [dst] using cubic resampling.
+  ///
+  /// Callers must pass plain (non-`CanvasKit.Malloc`) `Float32Array`s for
+  /// [src] and [dst]: Skia's `interface.js` discards `copyRectToWasm`'s return
+  /// pointer and reads its internal scratch pointers directly, so passing a
+  /// `_ck`-tagged malloc buffer would skip the copy and render stale data.
   @JS('drawImageRectCubic')
   external void drawImageRectCubicJs(
     SkImage image,
@@ -1694,6 +1706,12 @@ extension type SkCanvas(JSObject _) implements JSObject {
     SkPaint paint,
   ) => drawImageRectCubicJs(image, src.toJS, dst.toJS, B, C, paint);
 
+  /// Draws the [src] region of [image] into [dst] using [filterMode] and
+  /// [mipmapMode].
+  ///
+  /// Callers must pass plain (non-`CanvasKit.Malloc`) `Float32Array`s for
+  /// [src] and [dst]; see [drawImageRectCubicJs] for the Skia `interface.js`
+  /// scratch-pointer requirement.
   @JS('drawImageRectOptions')
   external void drawImageRectOptionsJs(
     SkImage image,
@@ -1712,6 +1730,11 @@ extension type SkCanvas(JSObject _) implements JSObject {
     SkPaint paint,
   ) => drawImageRectOptionsJs(image, src.toJS, dst.toJS, filterMode, mipmapMode, paint);
 
+  /// Draws [image] as a nine-patch with stretchable [center] rect into [dst].
+  ///
+  /// Callers must NOT pass a `CanvasKit.Malloc` `Float32Array` for [center]:
+  /// Skia copies [center] into `HEAP32` (`SkIRect`), where a `_ck`-tagged
+  /// float buffer would skip conversion and be read as raw IEEE-754 bits.
   @JS('drawImageNine')
   external void drawImageNineJs(
     SkImage image,
@@ -1750,6 +1773,8 @@ extension type SkCanvas(JSObject _) implements JSObject {
   external void drawRectJs(JSFloat32Array rect, SkPaint paint);
   void drawRect(Float32List rect, SkPaint paint) => drawRectJs(rect.toJS, paint);
 
+  /// Draws the axis-aligned rectangle `(left, top, right, bottom)` without a
+  /// typed-array wrapper.
   external void drawRect4f(double left, double top, double right, double bottom, SkPaint paint);
 
   @JS('drawShadow')
@@ -1784,14 +1809,19 @@ extension type SkCanvas(JSObject _) implements JSObject {
   external double save();
   external double getSaveCount();
 
+  /// Saves a new layer with optional [bounds], [backdrop], [flags], and
+  /// [backdropTileMode].
+  ///
+  /// Trailing arguments may be omitted; Skia's `interface.js` defaults them to
+  /// `null`, `0`, and `CanvasKit.TileMode.Clamp`.
   @JS('saveLayer')
   external void saveLayerJs(
     SkPaint? paint,
-    JSFloat32Array? bounds,
+    JSFloat32Array? bounds, [
     SkImageFilter? backdrop,
     int? flags,
-    SkTileMode backdropTileMode,
-  );
+    SkTileMode? backdropTileMode,
+  ]);
   void saveLayer(
     SkPaint? paint,
     Float32List? bounds,
@@ -1812,13 +1842,17 @@ extension type SkCanvas(JSObject _) implements JSObject {
 
   external void translate(double x, double y);
 
+  /// Returns the current 4x4 local-to-device matrix in row-major order as a
+  /// 16-element JS array of floats.
   @JS('getLocalToDevice')
-  external JSArray<JSNumber> getLocalToDeviceJs();
+  external SkFloatArray getLocalToDeviceJs();
+
+  /// Returns the current 4x4 local-to-device matrix in row-major order.
   List<double> getLocalToDevice() {
-    final JSArray<JSNumber> jsArray = getLocalToDeviceJs();
+    final SkFloatArray jsArray = getLocalToDeviceJs();
     final result = Float32List(16);
     for (var i = 0; i < 16; i++) {
-      result[i] = jsArray[i].toDartDouble;
+      result[i] = jsArray[i];
     }
     return result;
   }
