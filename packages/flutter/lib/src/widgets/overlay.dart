@@ -22,6 +22,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/scheduler.dart';
 
+import '../rendering/hit_test_regions.dart';
 import 'basic.dart';
 import 'framework.dart';
 import 'layout_builder.dart';
@@ -1217,6 +1218,12 @@ class _RenderTheater extends RenderBox
   }) : assert(skipCount >= 0),
        _skipCount = skipCount {
     addAll(children);
+    // Mirrors [paint]. For a theater, this skips the offstage children and
+    // includes the children of OverlayPortals right after the onstage child
+    // they are painted on top of.
+    registerHitTestRegionPaintOrderVisitor(this, (RenderObjectVisitor visitor) {
+      _childrenInPaintOrder().forEach(visitor);
+    });
   }
 
   @override

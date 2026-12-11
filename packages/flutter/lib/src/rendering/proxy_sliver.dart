@@ -9,6 +9,7 @@ import 'package:flutter/animation.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/semantics.dart';
 
+import 'hit_test_regions.dart';
 import 'layer.dart';
 import 'object.dart';
 import 'proxy_box.dart';
@@ -171,6 +172,12 @@ class RenderSliverOpacity extends RenderProxySliver {
   }
 
   @override
+  bool paintsChild(RenderSliver child) {
+    assert(child.parent == this);
+    return _alpha > 0;
+  }
+
+  @override
   void paint(PaintingContext context, Offset offset) {
     if (child != null && child!.geometry!.visible) {
       if (_alpha == 0) {
@@ -241,6 +248,7 @@ class RenderSliverIgnorePointer extends RenderProxySliver {
     }
     _ignoring = value;
     markNeedsSemanticsUpdate();
+    requestHitTestRegionsUpdate(owner);
   }
 
   @override
