@@ -197,6 +197,13 @@ void main() {
     flushHitTestRegions(owner);
   }
 
+  void compositeOwner(PipelineOwner owner) {
+    owner.flushLayout();
+    owner.flushCompositingBits();
+    owner.flushPaint();
+    (owner.rootNode! as RenderView).compositeFrame();
+  }
+
   ({RenderStack root, RenderBox leader}) followerOverPlatformView({
     required Offset leaderOffset,
     required Offset followerOffset,
@@ -1355,6 +1362,107 @@ void main() {
       binding.pumpCompleteFrame();
       expect(debugLastHitTestRegionsFor(owner1), expected1);
       expect(debugLastHitTestRegionsFor(owner2), isNull);
+    });
+
+    test('RenderView.compositeFrame attaches computed hit-test regions to the rendered Scene before FlutterView.render', () {
+      final events = <String>[];
+      final attached = <(ui.Scene, Float64List?)>[];
+      final renderedScenes = <ui.Scene>[];
+
+      debugAttachHitTestRegionsToSceneOverride = (ui.Scene scene, Float64List? regions) {
+        events.add('attach');
+        attached.add((scene, regions));
+      };
+      addTearDown(() => debugAttachHitTestRegionsToSceneOverride = null);
+
+      const claim = Rect.fromLTWH(10, 20, 100, 50);
+      final PlatformViewRenderBox pv = _platformView(1);
+      final RenderStack root = _stack(<RenderBox>[
+        _at(const Rect.fromLTWH(0, 0, 400, 400), pv),
+        _at(claim, _hitTarget()),
+      ]);
+      final PipelineOwner owner = createViewOwner(
+        root,
+        onRender: (ui.Scene scene) {
+          events.add('render');
+          renderedScenes.add(scene);
+        },
+      );
+      compositeOwner(owner);
+      expect(events, <String>['attach', 'render']);
+      expect(attached, hasLength(1));
+      expect(renderedScenes, hasLength(1));
+      expect(identical(attached.single.$1, renderedScenes.single), isTrue);
+      expect(
+        attached.single.$2,
+        _payload(<(int, List<Rect>)>[
+          (1, <Rect>[claim]),
+        ]),
+      );
+
+      // Removing the platform view clears the scene's hit-test regions
+      // (passing null or an empty Float64List) before _view.render runs.
+      root.remove(pv);
+      compositeOwner(owner);
+      expect(events, <String>['attach', 'render', 'attach', 'render']);
+      expect(attached, hasLength(2));
+      expect(renderedScenes, hasLength(2));
+      expect(identical(attached.last.$1, renderedScenes.last), isTrue);
+      expect(attached.last.$2, anyOf(isNull, isEmpty));
+    });
+
+    test('disabling and re-enabling the flag across compositeFrame clears and re-attaches regions before render', () {
+      enableTimelineCollection();
+
+      final events = <String>[];
+      final attached = <(ui.Scene, Float64List?)>[];
+      debugAttachHitTestRegionsToSceneOverride = (ui.Scene scene, Float64List? regions) {
+        events.add('attach');
+        attached.add((scene, regions));
+      };
+      addTearDown(() => debugAttachHitTestRegionsToSceneOverride = null);
+
+      const claim = Rect.fromLTWH(10, 20, 80, 40);
+      final PlatformViewRenderBox pv = _platformView(1);
+      final RenderStack root = _stack(<RenderBox>[
+        _at(const Rect.fromLTWH(0, 0, 200, 200), pv),
+        _at(claim, _hitTarget()),
+      ]);
+      final PipelineOwner owner = createViewOwner(root, onRender: (_) => events.add('render'));
+      final Float64List expected = _payload(<(int, List<Rect>)>[
+        (1, <Rect>[claim]),
+      ]);
+
+      FlutterTimeline.debugReset();
+      compositeOwner(owner);
+      expect(events, <String>['attach', 'render']);
+      expect(debugLastHitTestRegionsFor(owner), expected);
+      expect(attached.single.$2, expected);
+      expect(hitTestRegionTimelineCount(), 1);
+
+      // Turning the flag off and compositing clears cached state and attaches
+      // null to the scene without running the walk.
+      events.clear();
+      attached.clear();
+      FlutterTimeline.debugReset();
+      isAutomaticPointerInterceptorsEnabled = false;
+      compositeOwner(owner);
+      expect(events, <String>['attach', 'render']);
+      expect(debugLastHitTestRegionsFor(owner), isNull);
+      expect(attached.single.$2, isNull);
+      expect(hitTestRegionTimelineCount(), 0);
+
+      // Re-enabling and compositing recomputes and attaches the regions before
+      // render.
+      events.clear();
+      attached.clear();
+      FlutterTimeline.debugReset();
+      isAutomaticPointerInterceptorsEnabled = true;
+      compositeOwner(owner);
+      expect(events, <String>['attach', 'render']);
+      expect(debugLastHitTestRegionsFor(owner), expected);
+      expect(attached.single.$2, expected);
+      expect(hitTestRegionTimelineCount(), 1);
     });
   });
 

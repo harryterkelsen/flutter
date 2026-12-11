@@ -30,6 +30,9 @@ import 'package:flutter/foundation.dart';
 import 'package:vector_math/vector_math_64.dart';
 
 import '../foundation/_features.dart';
+import '_hit_test_regions_io.dart'
+    if (dart.library.js_interop) '_hit_test_regions_web.dart'
+    as hit_test_regions_platform;
 import 'box.dart';
 import 'debug.dart';
 import 'object.dart';
@@ -148,10 +151,10 @@ Iterable<PlatformViewRenderBox> attachedPlatformViewsFor(PipelineOwner owner) {
 }
 
 // Recomputes (or clears) the cached payload for [root], which belongs to
-// [owner].
-void _flushHitTestRegionsForRoot(PipelineOwner owner, RenderObject? root) {
+// [owner], and returns the resulting payload.
+Float64List? _flushHitTestRegionsForRoot(PipelineOwner owner, RenderObject? root) {
   if (root == null) {
-    return;
+    return null;
   }
   Float64List? regions;
   if (isAutomaticPointerInterceptorsEnabled && hasAttachedPlatformViews(owner)) {
@@ -175,18 +178,21 @@ void _flushHitTestRegionsForRoot(PipelineOwner owner, RenderObject? root) {
     _lastHitTestRegions[root] = null;
     _cachedHitTestRegionCount -= 1;
   }
+  return regions;
 }
 
 /// Computes the hit-test regions that overlap the interceptable platform views
-/// attached to [owner] in [view], and caches the encoded payload for [view].
+/// attached to [owner] in [view], caches the encoded payload for [view], and
+/// attaches it to [scene].
 ///
 /// Called by [RenderView.compositeFrame] immediately after building [scene]
 /// and before rendering it, so that render objects whose paint depends on
 /// layers resolved while building the scene (such as followers of a
-/// `LayerLink`) are in their current-frame position. The [scene] is unused for
-/// now; a follow-up change attaches the computed regions to it.
+/// `LayerLink`) are in their current-frame position. Attaching the payload
+/// directly to [scene] pairs it atomically with that frame in the web engine's
+/// render queue.
 ///
-/// Clears the cached payload instead if the internal
+/// Clears the cached payload and attaches `null` instead if the internal
 /// `isAutomaticPointerInterceptorsEnabled` feature flag is off, if no
 /// interceptable platform view is attached to [owner], or if
 /// [computeHitTestRegions] returns null. Does nothing if [owner] is null, and
@@ -197,7 +203,8 @@ void flushViewHitTestRegions(PipelineOwner? owner, RenderView view, ui.Scene sce
     return;
   }
   assert(view.owner == owner);
-  _flushHitTestRegionsForRoot(owner, view);
+  final Float64List? regions = _flushHitTestRegionsForRoot(owner, view);
+  attachHitTestRegionsToScene(scene, regions);
 }
 
 /// Computes (or clears, as described in [flushViewHitTestRegions]) the cached
@@ -233,6 +240,22 @@ Float64List? debugLastHitTestRegionsFor(PipelineOwner owner) {
     });
   }
   return regions;
+}
+
+/// Test override for [attachHitTestRegionsToScene].
+///
+/// Only consulted when [kDebugMode] is true. Reset to `null` in test teardown.
+@visibleForTesting
+void Function(ui.Scene scene, Float64List? regions)? debugAttachHitTestRegionsToSceneOverride;
+
+/// Attaches [regions] to [scene] on the web so the engine pairs them
+/// atomically with [scene] when rendering.
+void attachHitTestRegionsToScene(ui.Scene scene, Float64List? regions) {
+  if (kDebugMode && debugAttachHitTestRegionsToSceneOverride != null) {
+    debugAttachHitTestRegionsToSceneOverride!(scene, regions);
+    return;
+  }
+  hit_test_regions_platform.attachHitTestRegionsToScene(scene, regions);
 }
 
 /// The hit-test regions collected for a single [PlatformViewRenderBox].
