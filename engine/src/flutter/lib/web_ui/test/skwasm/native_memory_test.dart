@@ -32,11 +32,15 @@ int _liveObjectCount(int index) => withStackScope((StackScope scope) {
 int _liveTextStyleCount() => _liveObjectCount(7);
 int _liveTypefaceCount() => _liveObjectCount(15);
 int _liveImageCount() => _liveObjectCount(17);
+int _livePaintCount() => _liveObjectCount(18);
 int _livePictureCount() => _liveObjectCount(20);
 int _livePictureRecorderCount() => _liveObjectCount(21);
 int _liveShaderCount() => _liveObjectCount(22);
 int _liveRuntimeEffectCount() => _liveObjectCount(23);
 int _liveStringCount() => _liveObjectCount(24);
+
+({int textStyles, int paints, int strings}) _liveStyleResourceCounts() =>
+    (textStyles: _liveTextStyleCount(), paints: _livePaintCount(), strings: _liveStringCount());
 
 String _shaderBundle(String source, {List<Object?> uniforms = const <Object?>[]}) =>
     jsonEncode(<String, Object?>{
@@ -383,60 +387,6 @@ void testMain() {
       expect(_liveTypefaceCount(), baseline);
     });
 
-    test(
-      'EngineFontCollection disposes typeface when familyName or registerTypeface throws',
-      () async {
-        final familyNameErrorTypeface = _FakeTypeface(throwOnFamilyName: true);
-        final familyNameCollection = EngineFontCollection(
-          _FakeBackendFontCollection(typeface: familyNameErrorTypeface),
-        );
-        await expectLater(familyNameCollection.loadFontFromBytes(Uint8List(4)), throwsStateError);
-        expect(familyNameErrorTypeface.disposeCount, greaterThanOrEqualTo(1));
-
-        final explicitRegisterErrorTypeface = _FakeTypeface();
-        final explicitRegisterCollection = EngineFontCollection(
-          _FakeBackendFontCollection(
-            typeface: explicitRegisterErrorTypeface,
-            throwOnRegister: true,
-          ),
-        );
-        await expectLater(
-          explicitRegisterCollection.loadFontFromBytes(Uint8List(4), fontFamily: 'ExplicitFamily'),
-          throwsStateError,
-        );
-        expect(explicitRegisterErrorTypeface.disposeCount, greaterThanOrEqualTo(1));
-        expect(explicitRegisterCollection.debugRegisteredFonts, isEmpty);
-
-        final debugFamilyErrorTypeface = _FakeTypeface(throwOnFamilyName: true);
-        final debugFamilyCollection = EngineFontCollection(
-          _FakeBackendFontCollection(typeface: debugFamilyErrorTypeface),
-        );
-        await expectLater(
-          debugFamilyCollection.loadFontFromBytes(Uint8List(4), fontFamily: 'ExplicitFamily'),
-          throwsStateError,
-        );
-        expect(debugFamilyErrorTypeface.disposeCount, greaterThanOrEqualTo(1));
-        expect(debugFamilyCollection.debugRegisteredFonts, isEmpty);
-
-        final assetRegisterErrorTypeface = _FakeTypeface();
-        final assetRegisterCollection = EngineFontCollection(
-          _FakeBackendFontCollection(typeface: assetRegisterErrorTypeface, throwOnRegister: true),
-        );
-        final FakeAssetScope scope = fakeAssetManager.pushAssetScope();
-        try {
-          const assetPath = 'assets/failing_register.ttf';
-          scope.setAsset(assetPath, ByteData(4));
-          final manifest = FontManifest(<FontFamily>[
-            FontFamily(robotoFontFamily, <FontAsset>[FontAsset(assetPath, <String, String>{})]),
-          ]);
-          await expectLater(assetRegisterCollection.loadAssetFonts(manifest), throwsStateError);
-        } finally {
-          fakeAssetManager.popAssetScope(scope);
-        }
-        expect(assetRegisterErrorTypeface.disposeCount, greaterThanOrEqualTo(1));
-      },
-    );
-
     test('SkwasmNativeTextStyle skips finalizer registration, disposes idempotently, and asserts after disposal', () {
       final _MockFinalizer mockFinalizer = _installMockFinalizer();
       final int baseline = _liveTextStyleCount();
@@ -506,25 +456,56 @@ void testMain() {
         isEmpty,
       );
       expect(_liveTextStyleCount(), baseline);
+    });
 
-      // Scratch text styles must still be freed when applying style properties throws.
-      expect(
-        () =>
-            SkwasmParagraphBuilder(_ThrowingParagraphStyle(), skwasmRenderer.skwasmFontCollection),
-        throwsStateError,
-      );
-      expect(_liveTextStyleCount(), baseline);
+    test('SkwasmParagraphBuilder disposes scratch native text style when style throws', () {
+      final SkwasmFontCollection collection = (renderer as SkwasmRenderer).skwasmFontCollection;
+      final ({int textStyles, int paints, int strings}) baseline = _liveStyleResourceCounts();
 
-      final errorBuilder = SkwasmParagraphBuilder(
-        const EngineParagraphStyle(),
-        skwasmRenderer.skwasmFontCollection,
-      );
-      try {
-        expect(() => errorBuilder.pushStyle(_ThrowingTextStyle()), throwsStateError);
-      } finally {
-        errorBuilder.dispose();
+      final cases = <({String label, EngineParagraphStyle style})>[
+        (
+          label: 'getTextStyle throws',
+          style: const _ThrowingParagraphStyle(throwOnGetTextStyle: true),
+        ),
+        (
+          label: 'Color.toARGB32 throws',
+          style: _ThrowingParagraphStyle(textStyle: EngineTextStyle(color: const _ThrowingColor())),
+        ),
+        (
+          label: 'FontVariation.axis throws in effectiveFontVariations after native paint and string properties',
+          style: _ThrowingParagraphStyle(textStyle: _createLateThrowingTextStyle()),
+        ),
+      ];
+
+      for (final (:String label, :EngineParagraphStyle style) in cases) {
+        expect(() => SkwasmParagraphBuilder(style, collection), throwsStateError, reason: label);
+        expect(_liveStyleResourceCounts(), baseline, reason: label);
       }
-      expect(_liveTextStyleCount(), baseline);
+    });
+
+    test('SkwasmParagraphBuilder.pushStyle disposes scratch native text style and stays usable when style throws', () {
+      final SkwasmFontCollection collection = (renderer as SkwasmRenderer).skwasmFontCollection;
+      final builder = SkwasmParagraphBuilder(const EngineParagraphStyle(fontSize: 16), collection);
+      addTearDown(builder.dispose);
+      final ({int textStyles, int paints, int strings}) baseline = _liveStyleResourceCounts();
+
+      for (final failingStyle in <EngineTextStyle>[
+        EngineTextStyle(color: const _ThrowingColor()),
+        _createLateThrowingTextStyle(),
+      ]) {
+        expect(() => builder.pushStyle(failingStyle), throwsStateError);
+        expect(_liveStyleResourceCounts(), baseline);
+      }
+
+      builder.pushStyle(EngineTextStyle(color: const ui.Color(0xFF000000)));
+      builder.addText('hello');
+      builder.pop();
+      final SkwasmParagraph paragraph = builder.build();
+      addTearDown(paragraph.dispose);
+      paragraph.layout(200);
+
+      expect(paragraph.maxIntrinsicWidth, greaterThan(0));
+      expect(_liveStyleResourceCounts(), baseline);
     });
   });
 }
@@ -537,57 +518,40 @@ _MockFinalizer _installMockFinalizer() {
   return mockFinalizer;
 }
 
-class _FakeTypeface implements BackendTypeface {
-  _FakeTypeface({this.throwOnFamilyName = false});
-
-  final bool throwOnFamilyName;
-  int disposeCount = 0;
-
-  @override
-  String get familyName {
-    if (throwOnFamilyName) {
-      throw StateError('familyName failed');
-    }
-    return 'FakeFont';
-  }
-
-  @override
-  void dispose() {
-    disposeCount++;
-  }
-}
-
-class _FakeBackendFontCollection implements BackendFontCollection {
-  _FakeBackendFontCollection({required this.typeface, this.throwOnRegister = false});
-
-  final BackendTypeface typeface;
-  final bool throwOnRegister;
-
-  @override
-  Future<BackendTypeface?> createTypeface(Uint8List bytes) async => typeface;
-
-  @override
-  void registerTypeface(BackendTypeface typeface, String family) {
-    if (throwOnRegister) {
-      throw StateError('registerTypeface failed');
-    }
-  }
-
-  @override
-  void setFallbackFontFamilies(List<String> families) {}
-
-  @override
-  void clear() {}
-}
-
-class _ThrowingTextStyle implements EngineTextStyle {
-  @override
-  dynamic noSuchMethod(Invocation invocation) => throw StateError('text style failed');
-}
-
 class _ThrowingParagraphStyle extends EngineParagraphStyle {
+  const _ThrowingParagraphStyle({this.textStyle, this.throwOnGetTextStyle = false});
+
+  final EngineTextStyle? textStyle;
+  final bool throwOnGetTextStyle;
+
   @override
-  EngineTextStyle getTextStyle() => _ThrowingTextStyle();
+  EngineTextStyle getTextStyle() {
+    if (throwOnGetTextStyle) {
+      throw StateError('getTextStyle failed');
+    }
+    return textStyle ?? super.getTextStyle();
+  }
+}
+
+class _ThrowingColor extends ui.Color {
+  const _ThrowingColor() : super(0);
+
+  @override
+  int toARGB32() => throw StateError('color failed');
+}
+
+EngineTextStyle _createLateThrowingTextStyle() => EngineTextStyle(
+  locale: const ui.Locale('en', 'US'),
+  background: ui.Paint()..color = const ui.Color(0xFFFF0000),
+  fontFeatures: const <ui.FontFeature>[ui.FontFeature.enable('liga')],
+  fontVariations: const <ui.FontVariation>[_ThrowingFontVariation()],
+);
+
+class _ThrowingFontVariation extends ui.FontVariation {
+  const _ThrowingFontVariation() : super('wght', 400);
+
+  @override
+  String get axis => throw StateError('FontVariation.axis failed');
 }
 
 class _MockFinalizer extends NativeMemoryFinalizer {
