@@ -111,10 +111,12 @@ Widget _followerOverPlatformView({
 void configureTestView(WidgetTester tester) {
   final bool initialAutomaticPointerInterceptorsEnabled = isAutomaticPointerInterceptorsEnabled;
   debugEnableHitTestRegionsOnAllPlatforms = true;
+  debugCheckHitTestRegions = true;
   isAutomaticPointerInterceptorsEnabled = true;
   tester.view.physicalSize = const Size(800, 600);
   tester.view.devicePixelRatio = 1.0;
   addTearDown(() {
+    debugCheckHitTestRegions = false;
     isAutomaticPointerInterceptorsEnabled = initialAutomaticPointerInterceptorsEnabled;
     debugEnableHitTestRegionsOnAllPlatforms = false;
     tester.view.reset();
@@ -174,10 +176,12 @@ void main() {
   void enablePass(WidgetTester tester) {
     final bool wasEnabled = isAutomaticPointerInterceptorsEnabled;
     debugEnableHitTestRegionsOnAllPlatforms = true;
+    debugCheckHitTestRegions = true;
     isAutomaticPointerInterceptorsEnabled = true;
     tester.view.devicePixelRatio = _devicePixelRatio;
     tester.view.physicalSize = const Size(800, 600) * _devicePixelRatio;
     addTearDown(() {
+      debugCheckHitTestRegions = false;
       isAutomaticPointerInterceptorsEnabled = wasEnabled;
       debugEnableHitTestRegionsOnAllPlatforms = false;
       tester.view.reset();
@@ -2290,6 +2294,70 @@ void main() {
       expect(_lastRegions(), <int, Set<Rect>>{2: <Rect>{}});
     },
   );
+
+  // Web test shards run many test files in one process, so the helpers must
+  // leave the automatic pointer interceptor flag as they found it instead of
+  // forcing it off.
+  group('with automatic pointer interceptors initially enabled', () {
+    late bool originalFlag;
+    setUpAll(() {
+      originalFlag = isAutomaticPointerInterceptorsEnabled;
+      isAutomaticPointerInterceptorsEnabled = true;
+    });
+    tearDownAll(() {
+      isAutomaticPointerInterceptorsEnabled = originalFlag;
+    });
+
+    for (final (String name, void Function(WidgetTester) helper)
+        in <(String, void Function(WidgetTester))>[
+          ('configureTestView', configureTestView),
+          ('enablePass', enablePass),
+        ]) {
+      testWidgets('$name restores the initial flag value on teardown', (WidgetTester tester) async {
+        final bool initialFlag = isAutomaticPointerInterceptorsEnabled;
+        expect(initialFlag, isTrue);
+        // Registered before the helper's teardown, so it runs after it.
+        addTearDown(() {
+          final bool flagAfterHelper = isAutomaticPointerInterceptorsEnabled;
+          final bool checkAfterHelper = debugCheckHitTestRegions;
+          isAutomaticPointerInterceptorsEnabled = initialFlag;
+          expect(flagAfterHelper, isTrue, reason: 'the helper must restore the initial flag');
+          expect(checkAfterHelper, isFalse, reason: 'the helper must turn the cross-check off');
+        });
+
+        helper(tester);
+        isAutomaticPointerInterceptorsEnabled = false;
+        expect(debugCheckHitTestRegions, isTrue);
+      });
+    }
+  });
+
+  // The second call sees the flag that the first call (or the test) turned on,
+  // so only the first call's teardown may decide the final value.
+  for (final (String name, void Function(WidgetTester) helper)
+      in <(String, void Function(WidgetTester))>[
+        ('configureTestView', configureTestView),
+        ('enablePass', enablePass),
+      ]) {
+    testWidgets('$name called twice restores the flag from before the first call', (
+      WidgetTester tester,
+    ) async {
+      final bool originalFlag = isAutomaticPointerInterceptorsEnabled;
+      isAutomaticPointerInterceptorsEnabled = false;
+      // Registered before both helper teardowns, so it runs after them.
+      addTearDown(() {
+        final bool flagAfterHelpers = isAutomaticPointerInterceptorsEnabled;
+        isAutomaticPointerInterceptorsEnabled = originalFlag;
+        expect(flagAfterHelpers, isFalse, reason: 'the helpers must restore the initial flag');
+      });
+
+      helper(tester);
+      isAutomaticPointerInterceptorsEnabled = true;
+      helper(tester);
+      expect(isAutomaticPointerInterceptorsEnabled, isTrue);
+      expect(debugCheckHitTestRegions, isTrue);
+    });
+  }
 }
 
 class _VisitCounter extends SingleChildRenderObjectWidget {
