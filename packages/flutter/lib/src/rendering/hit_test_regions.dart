@@ -179,21 +179,43 @@ Float64List? _flushHitTestRegionsForRoot(PipelineOwner owner, RenderObject? root
       }
     }
   }
-  if (regions != null) {
-    if (_lastHitTestRegions[root] == null) {
-      _cachedHitTestRegionCount += 1;
+  if (regions == null) {
+    if (_cachedHitTestRegionCount > 0 && _lastHitTestRegions[root] != null) {
+      _lastHitTestRegions[root] = null;
+      _cachedHitTestRegionCount -= 1;
     }
-    _lastHitTestRegions[root] = regions;
-  } else if (_cachedHitTestRegionCount > 0 && _lastHitTestRegions[root] != null) {
-    _lastHitTestRegions[root] = null;
-    _cachedHitTestRegionCount -= 1;
+    return null;
   }
+  final Float64List? previous = _lastHitTestRegions[root];
+  if (_float64ListEquals(regions, previous)) {
+    return previous;
+  }
+  if (previous == null) {
+    _cachedHitTestRegionCount += 1;
+  }
+  _lastHitTestRegions[root] = regions;
   return regions;
 }
 
+// Monomorphic equality check to avoid generic List<T> double boxing under
+// dart2wasm.
+bool _float64ListEquals(Float64List a, Float64List? b) {
+  if (b == null || a.length != b.length) {
+    return false;
+  }
+  for (var i = 0; i < a.length; i++) {
+    if (a[i] != b[i]) {
+      return false;
+    }
+  }
+  return true;
+}
+
 /// Computes the hit-test regions that overlap the interceptable platform views
-/// attached to [owner] in [view], caches the encoded payload for [view], and
-/// attaches it to [scene].
+/// attached to [owner] in [view], caches the encoded payload for [view]
+/// (reusing the previous [Float64List] reference when values are unchanged so
+/// the engine can take an `O(1)` identity fast path), and attaches it to
+/// [scene].
 ///
 /// Called by [RenderView.compositeFrame] immediately after building [scene]
 /// and before rendering it, so that render objects whose paint depends on
@@ -637,7 +659,15 @@ void visitChildrenInPaintOrder(RenderObject node, RenderObjectVisitor visitor) {
 // Whether [transform] is finite and invertible both in 3D (matching
 // RenderTransform.paint and Matrix4.zero() skip cases) and in its 2D
 // perspective-removed projection (matching BoxHitTestResult.addWithPaintTransform).
-bool _hasInvertiblePaintTransform(Matrix4 transform) {
+// For a positive 2D scale and translation (by far the most common case,
+// since the root applies the device pixel ratio and most descendants only
+// add offsets), both determinants equal the product of the two scales.
+bool _hasInvertiblePaintTransform(Matrix4 transform, {required bool isSimple}) {
+  if (isSimple) {
+    final Float64List s = transform.storage;
+    final double scaleProduct = s[0] * s[5];
+    return scaleProduct != 0.0 && scaleProduct.isFinite;
+  }
   final double det = transform.determinant();
   if (det == 0.0 || !det.isFinite) {
     return false;
@@ -669,6 +699,74 @@ Float64List _encodeHitTestRegionGroups(List<_PlatformViewHitTestGroup> groups) {
     }
   }
   return payload;
+}
+
+// Whether [outer] completely contains [inner] (including its edges).
+bool _rectContains(Rect outer, Rect inner) {
+  return outer.left <= inner.left &&
+      outer.top <= inner.top &&
+      outer.right >= inner.right &&
+      outer.bottom >= inner.bottom;
+}
+
+// Whether [transform] only scales by positive finite factors along the x and y
+// axes and translates by finite offsets in the plane.
+//
+// Such a transform maps a rect to a rect without perspective, rotation, shear
+// or mirroring, so its 2D determinant is simply the product of its x and y
+// scales. Mirrored (negative) scales and non-finite entries are rejected.
+bool _isSimple2dScaleTranslate(Matrix4 transform) {
+  final Float64List s = transform.storage;
+  final double sx = s[0];
+  final double sy = s[5];
+  return sx > 0.0 &&
+      sx.isFinite &&
+      sy > 0.0 &&
+      sy.isFinite &&
+      s[12].isFinite &&
+      s[13].isFinite &&
+      s[1] == 0.0 &&
+      s[2] == 0.0 &&
+      s[3] == 0.0 &&
+      s[4] == 0.0 &&
+      s[6] == 0.0 &&
+      s[7] == 0.0 &&
+      s[8] == 0.0 &&
+      s[9] == 0.0 &&
+      s[11] == 0.0 &&
+      s[14] == 0.0 &&
+      s[10] == 1.0 &&
+      s[15] == 1.0;
+}
+
+/// Whether [transform] only scales by positive finite factors along the x and
+/// y axes and translates by finite offsets in the plane, which lets
+/// [computeHitTestRegions] map rects through it without a general [Matrix4]
+/// transform.
+@visibleForTesting
+bool debugIsSimple2dScaleTranslate(Matrix4 transform) => _isSimple2dScaleTranslate(transform);
+
+// Maps [localRect] by [transform] into the root coordinate space, using a fast
+// path when [isSimple] (from [_isSimple2dScaleTranslate]) is true and
+// [localRect] is finite.
+Rect _toGlobal(Rect localRect, Matrix4 transform, {required bool isSimple}) {
+  if (isSimple && localRect.isFinite) {
+    final Float64List s = transform.storage;
+    final double sx = s[0];
+    final double sy = s[5];
+    final double dx = s[12];
+    final double dy = s[13];
+    if (sx == 1.0 && sy == 1.0 && dx == 0.0 && dy == 0.0) {
+      return localRect;
+    }
+    return Rect.fromLTRB(
+      dx + sx * localRect.left,
+      dy + sy * localRect.top,
+      dx + sx * localRect.right,
+      dy + sy * localRect.bottom,
+    );
+  }
+  return MatrixUtils.transformRect(transform, localRect);
 }
 
 /// Walks the render tree rooted at [root] in paint order and encodes the
@@ -766,7 +864,16 @@ Float64List _encodeHitTestRegionGroups(List<_PlatformViewHitTestGroup> groups) {
 ///   clipping and overlaps at least one platform view painted before it. It is
 ///   attributed to the most recently painted platform view (even if it only
 ///   overlaps an earlier one), because that is the platform view directly
-///   beneath it in paint order.
+///   beneath it in paint order. Within each group, rectangles contained inside
+///   another rectangle in the same group are deduplicated.
+/// * When [enableEarlyStop] is true (the default), once a claimed rectangle in
+///   the current group covers all earlier platform views, subsequent render
+///   boxes skip pre- and post-order region visitors until another platform view
+///   starts a new group; descendants of a box that only hit-tests within its
+///   own bounds and has already claimed those bounds are likewise skipped in
+///   the current group; and once all registered non-transparent platform views
+///   have been visited, covered or clip-missed subtrees are pruned without
+///   descending.
 /// * Platform views whose [PlatformViewRenderBox.hitTestSelf] returns false
 ///   (such as [PlatformViewHitTestBehavior.transparent] platform views) do not
 ///   receive pointer events, so they are skipped and do not start a group.
@@ -793,8 +900,52 @@ Float64List _encodeHitTestRegionGroups(List<_PlatformViewHitTestGroup> groups) {
 /// Returns `null` if no non-transparent [PlatformViewRenderBox] with a
 /// non-empty size is encountered during the walk.
 @internal
-Float64List? computeHitTestRegions(RenderObject root) {
+Float64List? computeHitTestRegions(RenderObject root, {bool enableEarlyStop = true}) {
   final groups = <_PlatformViewHitTestGroup>[];
+  final PipelineOwner? owner = root.owner;
+  final Set<PlatformViewRenderBox>? attachedPlatformViews = owner == null
+      ? null
+      : _attachedPlatformViews[owner];
+  final int? totalPlatformViews = attachedPlatformViews?.length;
+  var visitedPlatformViews = 0;
+  var currentGroupFullyCovered = false;
+
+  bool allPlatformViewsVisited() {
+    return enableEarlyStop &&
+        totalPlatformViews != null &&
+        visitedPlatformViews >= totalPlatformViews;
+  }
+
+  bool overlapsAnyPlatformView(Rect rect) {
+    if (!rect.isFinite || rect.isEmpty) {
+      return false;
+    }
+    for (var i = 0; i < groups.length; i++) {
+      final Rect platformViewRect = groups[i].platformViewRect;
+      if (platformViewRect.isFinite &&
+          !platformViewRect.isEmpty &&
+          rect.overlaps(platformViewRect)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // Non-finite clips (such as single-axis infinite clips or clips whose scaled
+  // edge overflows to infinity) must not prune subtrees because intersecting
+  // them with a finite child rect can still overlap a platform view. NaN clips
+  // fall through conservatively and drop child claims individually.
+  bool clipMissesAllPlatformViews(Rect clip) {
+    return clip.isEmpty || (clip.isFinite && !overlapsAnyPlatformView(clip));
+  }
+
+  bool canClaimInCurrentGroup(RenderBox? box, bool canClaim, int? skippedAtGroupCount) {
+    return groups.isNotEmpty &&
+        canClaim &&
+        box != null &&
+        !(enableEarlyStop && currentGroupFullyCovered) &&
+        skippedAtGroupCount != groups.length;
+  }
 
   // Returns the clip, in [parent]'s coordinate space, that [parent] applies
   // when painting [child], or null if it does not clip it.
@@ -810,6 +961,12 @@ Float64List? computeHitTestRegions(RenderObject root) {
     return parent.describeApproximatePaintClip(child);
   }
 
+  // Maps [localRect] by [transform] into the root coordinate space, or returns
+  // [Rect.zero] if [localRect] is empty.
+  Rect toGlobalOrZero(Rect localRect, Matrix4 transform, {required bool isSimple}) {
+    return localRect.isEmpty ? Rect.zero : _toGlobal(localRect, transform, isSimple: isSimple);
+  }
+
   // Intersects [clip] (null meaning unclipped) with [globalRect], avoiding a
   // new Rect allocation when one already contains the other (NaN coordinates
   // fail the comparisons and fall through to Rect.intersect).
@@ -817,29 +974,56 @@ Float64List? computeHitTestRegions(RenderObject root) {
     if (clip == null) {
       return globalRect;
     }
-    if (globalRect.left <= clip.left &&
-        globalRect.top <= clip.top &&
-        globalRect.right >= clip.right &&
-        globalRect.bottom >= clip.bottom) {
+    if (_rectContains(globalRect, clip)) {
       return clip;
     }
-    if (clip.left <= globalRect.left &&
-        clip.top <= globalRect.top &&
-        clip.right >= globalRect.right &&
-        clip.bottom >= globalRect.bottom) {
+    if (_rectContains(clip, globalRect)) {
       return globalRect;
     }
     return clip.intersect(globalRect);
   }
 
-  // The transform and hit-test clip of the node whose regions are currently
-  // being collected by [claimRegion]. A single visitor is shared by the whole
-  // walk so that no closure is allocated per node; this is safe because
-  // pre- and post-order region visitors report synchronously and never
-  // re-enter the walk.
-  final rootTransform = Matrix4.identity();
-  var currentTransform = rootTransform;
+  // Per-depth Matrix4 stack reused across the walk so only one Matrix4 per tree
+  // depth is allocated.
+  final transformStack = <Matrix4>[Matrix4.identity()];
+
+  // State of the node whose regions are currently being collected by
+  // [claimRegion]. A single visitor is shared by the whole walk so that no
+  // closure is allocated per node; this is safe because pre- and post-order
+  // region visitors report synchronously and never re-enter the walk.
+  Matrix4 currentTransform = transformStack[0];
+  var currentTransformIsSimple = true;
   Rect? currentHitTestClip;
+  RenderBox? currentClaimingBox;
+  _HitTestRegionHooks? currentClaimingHooks;
+  bool? currentClaimingWithinBounds;
+  var claimedOwnBounds = false;
+
+  bool coversOwnBounds(Rect localRect, Rect claimedRect, Size size) {
+    if (localRect.left == 0.0 &&
+        localRect.top == 0.0 &&
+        localRect.right == size.width &&
+        localRect.bottom == size.height) {
+      return true;
+    }
+    if (localRect.left > 0.0 ||
+        localRect.top > 0.0 ||
+        localRect.right < size.width ||
+        localRect.bottom < size.height) {
+      return false;
+    }
+    if (currentTransformIsSimple) {
+      return true;
+    }
+    return _rectContains(
+      claimedRect,
+      intersectClip(
+        currentHitTestClip,
+        toGlobalOrZero(Offset.zero & size, currentTransform, isSimple: false),
+      ),
+    );
+  }
+
   void claimRegion(Rect localRect) {
     // Reject non-finite rects (NaN or infinite edges) and empty/inverted rects
     // up front: an empty or inverted rect's transformed bounding box can be
@@ -854,46 +1038,112 @@ Float64List? computeHitTestRegions(RenderObject root) {
     // can actually be hit.
     final Rect claimedRect = intersectClip(
       currentHitTestClip,
-      MatrixUtils.transformRect(currentTransform, localRect),
+      _toGlobal(localRect, currentTransform, isSimple: currentTransformIsSimple),
     );
     if (!claimedRect.isFinite || claimedRect.isEmpty) {
       return;
     }
-    // Only content that covers a platform view needs a region; everywhere
-    // else Flutter already receives the pointer events.
-    var overlapsAnyPlatformView = false;
-    for (final group in groups) {
-      final Rect platformViewRect = group.platformViewRect;
-      if (platformViewRect.isFinite &&
-          !platformViewRect.isEmpty &&
-          claimedRect.overlaps(platformViewRect)) {
-        overlapsAnyPlatformView = true;
-        break;
+    // Mark own bounds claimed only after the transformed, clipped claim is
+    // finite and non-empty (so a dropped overflowing claim does not hide
+    // finite child targets) and covers the transformed, clipped bounds (a
+    // perspective transform crossing w = 0 can fold a larger local rect inside
+    // a smaller transformed rect). Computed lazily here so non-claiming boxes
+    // avoid allocating a Rect or querying outside-bounds hooks.
+    final claimingBox = currentClaimingBox;
+    if (claimingBox != null && !claimedOwnBounds) {
+      final bool withinBounds = currentClaimingWithinBounds ??= !_hitTestsChildrenOutsideBoundsFor(
+        claimingBox,
+        hooks: currentClaimingHooks,
+      );
+      if (withinBounds && coversOwnBounds(localRect, claimedRect, claimingBox.size)) {
+        claimedOwnBounds = true;
       }
     }
-    if (overlapsAnyPlatformView) {
-      // Attribute the region to the topmost platform view painted so far.
-      groups.last.rects.add(claimedRect);
+    // Only content that covers a platform view needs a region; everywhere
+    // else Flutter already receives the pointer events.
+    if (!overlapsAnyPlatformView(claimedRect)) {
+      return;
+    }
+    // Attribute the region to the topmost platform view painted so far,
+    // deduplicating any rectangles within the group that are contained in
+    // another rectangle in the same group in a single pass.
+    final List<Rect> rects = groups.last.rects;
+    var writeIndex = 0;
+    for (var i = 0; i < rects.length; i++) {
+      final Rect existing = rects[i];
+      if (_rectContains(existing, claimedRect)) {
+        // Stored rects are finite and mutually non-containing, so no earlier
+        // rect can have been subsumed by [claimedRect] if [existing] covers it.
+        assert(writeIndex == i);
+        return;
+      }
+      if (!_rectContains(claimedRect, existing)) {
+        if (writeIndex != i) {
+          rects[writeIndex] = existing;
+        }
+        writeIndex++;
+      }
+    }
+    rects.length = writeIndex;
+    rects.add(claimedRect);
+
+    if (!currentGroupFullyCovered) {
+      var coversAll = true;
+      for (var i = 0; i < groups.length; i++) {
+        final Rect platformViewRect = groups[i].platformViewRect;
+        if (platformViewRect.isFinite &&
+            !platformViewRect.isEmpty &&
+            !_rectContains(claimedRect, platformViewRect)) {
+          coversAll = false;
+          break;
+        }
+      }
+      if (coversAll) {
+        currentGroupFullyCovered = true;
+      }
     }
   }
 
-  // Visits [node] and its descendants in paint order (see above). [transform] maps
-  // [node]'s local coordinates to the root's, [clip] is the accumulated paint
-  // clip in root coordinates (or null if unclipped), [hitTestClip] is [clip]
-  // further restricted to the bounds of ancestor boxes whose children cannot
-  // be hit outside of their bounds (only kept up to date while [canClaim] is
-  // true), [canClaim] is false when pointer events cannot reach [node] because
-  // an ancestor blocks hits to its children (see [_hitTestsChildrenFor]), and
-  // [isPainted] is false when an ancestor's [RenderObject.paintsChild]
-  // returned false (for example, a zero-opacity [RenderOpacity] or
-  // [RenderSliverOpacity]).
+  // Cursor state hoisted outside [visit] so a single [visitChild] closure is
+  // reused across the entire walk without per-node allocations. [visitChild]
+  // snapshots the fields needed across sibling iterations before recursing to
+  // `depth + 1` and restores them afterwards.
+  late RenderObject currentParent;
+  var currentDepth = 0;
+  var currentParentTransformIsSimple = true;
+  Rect? currentClip;
+  Rect? currentDescendantsHitTestClip;
+  var currentHasDescendantsHitTestClip = false;
+  _HitTestRegionHooks? currentHooks;
+  bool? currentHitTestsWithinBounds;
+  var currentChildrenCanClaim = true;
+  var currentIsPainted = true;
+  int? currentClaimsSkippedAtGroupCount;
+
+  // Visits [node] at tree [depth] and its descendants in paint order (see
+  // above). [transform] maps [node]'s local coordinates to the root's, [clip]
+  // is the accumulated paint clip in root coordinates (or null if unclipped),
+  // [hitTestClip] is [clip] further restricted to the bounds of ancestor boxes
+  // whose children cannot be hit outside of their bounds (only kept up to date
+  // while [canClaim] is true), [canClaim] is false when pointer events cannot
+  // reach [node] because an ancestor blocks hits to its children (see
+  // [_hitTestsChildrenFor]), [isPainted] is false when an ancestor's
+  // [RenderObject.paintsChild] returned false (for example, a zero-opacity
+  // [RenderOpacity] or [RenderSliverOpacity]), and [claimsSkippedAtGroupCount]
+  // records the `groups.length` at which an ancestor's hit-test clip missed all
+  // earlier platform views (or was already covered by the ancestor's own
+  // claimed bounds), which automatically invalidates if a descendant platform
+  // view appends a new group.
+  late final void Function(RenderObject child) visitChild;
   void visit(
     RenderObject node,
+    int depth,
     Matrix4 transform,
     Rect? clip,
     Rect? hitTestClip, {
     required bool canClaim,
     required bool isPainted,
+    required int? claimsSkippedAtGroupCount,
   }) {
     // Boxes that have never been laid out are neither painted nor hit tested,
     // and computing clips or transforms may read size.
@@ -902,7 +1152,8 @@ Float64List? computeHitTestRegions(RenderObject root) {
       return;
     }
 
-    if (!_hasInvertiblePaintTransform(transform)) {
+    final bool isSimpleTransform = _isSimple2dScaleTranslate(transform);
+    if (!_hasInvertiblePaintTransform(transform, isSimple: isSimpleTransform)) {
       return;
     }
 
@@ -915,11 +1166,26 @@ Float64List? computeHitTestRegions(RenderObject root) {
     // any hooks.
     if (node is PlatformViewRenderBox) {
       // ignore: invalid_use_of_protected_member
-      if (!isPainted || !node.hitTestSelf(Offset.zero)) {
+      if (!node.hitTestSelf(Offset.zero)) {
+        return;
+      }
+      // Only count views registered in [attachedPlatformViews] so a transparent
+      // subclass overriding hitTestSelf cannot inflate the count past
+      // [totalPlatformViews]. Count before the [isPainted] check because
+      // unpainted views (e.g. under Opacity(0.0)) remain registered.
+      if (attachedPlatformViews != null && attachedPlatformViews.contains(node)) {
+        visitedPlatformViews += 1;
+        assert(visitedPlatformViews <= totalPlatformViews!);
+      }
+      if (!isPainted) {
         return;
       }
       if (!node.size.isEmpty) {
-        final Rect globalRect = MatrixUtils.transformRect(transform, Offset.zero & node.size);
+        final Rect globalRect = _toGlobal(
+          Offset.zero & node.size,
+          transform,
+          isSimple: isSimpleTransform,
+        );
         if (!globalRect.isFinite || globalRect.isEmpty) {
           return;
         }
@@ -929,7 +1195,13 @@ Float64List? computeHitTestRegions(RenderObject root) {
           platformViewRect: platformViewRect,
           rects: <Rect>[],
         ));
+        currentGroupFullyCovered = false;
       }
+      return;
+    }
+
+    if (allPlatformViewsVisited() &&
+        (currentGroupFullyCovered || !canClaim || claimsSkippedAtGroupCount == groups.length)) {
       return;
     }
 
@@ -947,10 +1219,19 @@ Float64List? computeHitTestRegions(RenderObject root) {
     // Nothing can cover a platform view until one has been painted, and
     // render objects that pointer events cannot reach never claim a region.
     // Only boxes claim; regions on top of the subtree are claimed below.
-    if (groups.isNotEmpty && canClaim && box != null) {
+    bool? hitTestsWithinBounds;
+    var nodeClaimedOwnBounds = false;
+    if (canClaimInCurrentGroup(box, canClaim, claimsSkippedAtGroupCount)) {
       currentTransform = transform;
+      currentTransformIsSimple = isSimpleTransform;
       currentHitTestClip = hitTestClip;
-      _visitHitTestRegionsFor(box, claimRegion, hooks: hooks);
+      currentClaimingBox = enableEarlyStop ? box : null;
+      currentClaimingHooks = hooks;
+      currentClaimingWithinBounds = null;
+      claimedOwnBounds = false;
+      _visitHitTestRegionsFor(box!, claimRegion, hooks: hooks);
+      hitTestsWithinBounds = currentClaimingWithinBounds;
+      nodeClaimedOwnBounds = claimedOwnBounds;
     }
 
     // A box whose hitTest rejects positions outside of its bounds before hit
@@ -959,53 +1240,34 @@ Float64List? computeHitTestRegions(RenderObject root) {
     // child so leaf boxes and skipped containers avoid transforming and
     // intersecting their own bounds, and skipped when nothing in the subtree
     // can claim or [hitTestClip] is already empty.
-    var descendantsHitTestClip = hitTestClip;
-    bool hasDescendantsHitTestClip =
+    final int? descendantsClaimsSkippedAtGroupCount = nodeClaimedOwnBounds
+        ? groups.length
+        : claimsSkippedAtGroupCount;
+    final bool hasDescendantsHitTestClip =
         !childrenCanClaim || box == null || (hitTestClip != null && hitTestClip.isEmpty);
 
     // Descend into the painted children in paint order, accumulating each
-    // child's paint transform and clip.
-    _visitChildrenInPaintOrderFor(node, (RenderObject child) {
-      // A box that has never been laid out (for example, an overlay entry
-      // that has been offstage since it was inserted) is not painted, and
-      // computing its clip or its children's transforms may read its size.
-      if (child is RenderBox && !child.hasSize) {
-        return;
-      }
-      if (box != null && !hasDescendantsHitTestClip) {
-        hasDescendantsHitTestClip = true;
-        if (!_hitTestsChildrenOutsideBoundsFor(box, hooks: hooks)) {
-          descendantsHitTestClip = box.size.isEmpty
-              ? Rect.zero
-              : intersectClip(
-                  hitTestClip,
-                  MatrixUtils.transformRect(transform, Offset.zero & box.size),
-                );
-        }
-      }
-      var childClip = clip;
-      var childHitTestClip = descendantsHitTestClip;
-      final Rect? localClip = paintClipOf(node, child);
-      if (localClip != null) {
-        final Rect globalClip = localClip.isEmpty
-            ? Rect.zero
-            : MatrixUtils.transformRect(transform, localClip);
-        childClip = intersectClip(childClip, globalClip);
-        if (childrenCanClaim) {
-          childHitTestClip = intersectClip(childHitTestClip, globalClip);
-        }
-      }
-      final Matrix4 childTransform = transform.clone();
-      node.applyPaintTransform(child, childTransform);
-      visit(
-        child,
-        childTransform,
-        childClip,
-        childHitTestClip,
-        canClaim: childrenCanClaim,
-        isPainted: isPainted && node.paintsChild(child),
-      );
-    }, hooks: hooks);
+    // child's paint transform and clip, unless all registered platform views
+    // have already been visited and no descendant can add an uncovered region.
+    final bool skipChildren =
+        allPlatformViewsVisited() &&
+        (currentGroupFullyCovered ||
+            !childrenCanClaim ||
+            descendantsClaimsSkippedAtGroupCount == groups.length);
+    if (!skipChildren) {
+      currentParent = node;
+      currentDepth = depth;
+      currentParentTransformIsSimple = isSimpleTransform;
+      currentClip = clip;
+      currentDescendantsHitTestClip = hitTestClip;
+      currentHasDescendantsHitTestClip = hasDescendantsHitTestClip;
+      currentHooks = hooks;
+      currentHitTestsWithinBounds = hitTestsWithinBounds;
+      currentChildrenCanClaim = childrenCanClaim;
+      currentIsPainted = isPainted;
+      currentClaimsSkippedAtGroupCount = descendantsClaimsSkippedAtGroupCount;
+      _visitChildrenInPaintOrderFor(node, visitChild, hooks: hooks);
+    }
 
     // Regions that [node] claims on top of its subtree (for example, an
     // absorbing AbsorbPointer, or a foreground painter) are claimed after its
@@ -1013,14 +1275,130 @@ Float64List? computeHitTestRegions(RenderObject root) {
     // groups are checked again because such a platform view may have just
     // started the first one, and the transform and hit-test clip are reset
     // because visiting the children overwrote them.
-    if (groups.isNotEmpty && canClaim && box != null) {
+    if (canClaimInCurrentGroup(box, canClaim, claimsSkippedAtGroupCount)) {
       currentTransform = transform;
+      currentTransformIsSimple = isSimpleTransform;
       currentHitTestClip = hitTestClip;
-      _visitPostOrderHitTestRegionsFor(box, claimRegion, hooks: hooks);
+      currentClaimingBox = null;
+      _visitPostOrderHitTestRegionsFor(box!, claimRegion, hooks: hooks);
     }
   }
 
-  visit(root, rootTransform, null, null, canClaim: true, isPainted: true);
+  visitChild = (RenderObject child) {
+    if (allPlatformViewsVisited() &&
+        (currentGroupFullyCovered || currentClaimsSkippedAtGroupCount == groups.length)) {
+      return;
+    }
+    // A box that has never been laid out (for example, an overlay entry
+    // that has been offstage since it was inserted) is not painted, and
+    // computing its clip or its children's transforms may read its size.
+    if (child is RenderBox && !child.hasSize) {
+      return;
+    }
+    final node = currentParent;
+    final depth = currentDepth;
+    final Matrix4 transform = transformStack[depth];
+    final parentTransformIsSimple = currentParentTransformIsSimple;
+    final clip = currentClip;
+    var descendantsHitTestClip = currentDescendantsHitTestClip;
+    final childrenCanClaim = currentChildrenCanClaim;
+    final parentIsPainted = currentIsPainted;
+    var claimsSkippedAtGroupCount = currentClaimsSkippedAtGroupCount;
+
+    if (!currentHasDescendantsHitTestClip) {
+      currentHasDescendantsHitTestClip = true;
+      final box = node as RenderBox;
+      final bool withinBounds =
+          currentHitTestsWithinBounds ??
+          !_hitTestsChildrenOutsideBoundsFor(box, hooks: currentHooks);
+      if (withinBounds) {
+        descendantsHitTestClip = box.size.isEmpty
+            ? Rect.zero
+            : intersectClip(
+                descendantsHitTestClip,
+                _toGlobal(Offset.zero & box.size, transform, isSimple: parentTransformIsSimple),
+              );
+        currentDescendantsHitTestClip = descendantsHitTestClip;
+        if (groups.isNotEmpty &&
+            claimsSkippedAtGroupCount != groups.length &&
+            clipMissesAllPlatformViews(descendantsHitTestClip)) {
+          claimsSkippedAtGroupCount = groups.length;
+          currentClaimsSkippedAtGroupCount = claimsSkippedAtGroupCount;
+          if (allPlatformViewsVisited()) {
+            return;
+          }
+        }
+      }
+    }
+
+    var childClip = clip;
+    var childHitTestClip = descendantsHitTestClip;
+    var childClaimsSkippedAtGroupCount = claimsSkippedAtGroupCount;
+    final Rect? localClip = paintClipOf(node, child);
+    if (localClip != null) {
+      final Rect globalClip = toGlobalOrZero(
+        localClip,
+        transform,
+        isSimple: parentTransformIsSimple,
+      );
+      childClip = intersectClip(childClip, globalClip);
+      if (childrenCanClaim) {
+        childHitTestClip = intersectClip(childHitTestClip, globalClip);
+      }
+      if (groups.isNotEmpty &&
+          childClaimsSkippedAtGroupCount != groups.length &&
+          childHitTestClip != null &&
+          clipMissesAllPlatformViews(childHitTestClip)) {
+        childClaimsSkippedAtGroupCount = groups.length;
+      }
+    } else if (childClaimsSkippedAtGroupCount != null &&
+        childClaimsSkippedAtGroupCount != groups.length &&
+        childHitTestClip != null &&
+        clipMissesAllPlatformViews(childHitTestClip)) {
+      childClaimsSkippedAtGroupCount = groups.length;
+    }
+
+    final int nextDepth = depth + 1;
+    final Matrix4 childTransform;
+    if (nextDepth < transformStack.length) {
+      childTransform = transformStack[nextDepth]..setFrom(transform);
+    } else {
+      childTransform = Matrix4.copy(transform);
+      transformStack.add(childTransform);
+    }
+    node.applyPaintTransform(child, childTransform);
+    visit(
+      child,
+      nextDepth,
+      childTransform,
+      childClip,
+      childHitTestClip,
+      canClaim: childrenCanClaim,
+      isPainted: parentIsPainted && node.paintsChild(child),
+      claimsSkippedAtGroupCount: childClaimsSkippedAtGroupCount,
+    );
+
+    currentParent = node;
+    currentDepth = depth;
+    currentParentTransformIsSimple = parentTransformIsSimple;
+    currentClip = clip;
+    currentDescendantsHitTestClip = descendantsHitTestClip;
+    currentHasDescendantsHitTestClip = true;
+    currentChildrenCanClaim = childrenCanClaim;
+    currentIsPainted = parentIsPainted;
+    currentClaimsSkippedAtGroupCount = claimsSkippedAtGroupCount;
+  };
+
+  visit(
+    root,
+    0,
+    transformStack[0],
+    null,
+    null,
+    canClaim: true,
+    isPainted: true,
+    claimsSkippedAtGroupCount: null,
+  );
 
   if (groups.isEmpty) {
     return null;
