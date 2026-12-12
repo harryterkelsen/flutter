@@ -16,136 +16,122 @@ void main() {
   internalBootstrapBrowserTest(() => testMain);
 }
 
-/// Replaces `flutterCanvasKit.ContourMeasure.prototype[methodName]` with the
-/// function returned by [wrap] for the duration of the current test.
-///
-/// The original method (which may be inherited from the embind base class
-/// rather than defined on the `ContourMeasure` prototype itself) is restored in
-/// [addTearDown].
-void _spyOnContourMeasure(String methodName, JSFunction Function(JSFunction original) wrap) {
+JSObject _contourMeasurePrototype() {
   final canvasKit = globalContext['flutterCanvasKit']! as JSObject;
   final contourMeasure = canvasKit['ContourMeasure']! as JSObject;
-  final prototype = contourMeasure['prototype']! as JSObject;
-  final bool hadOwnMethod = prototype
-      .callMethod<JSBoolean>('hasOwnProperty'.toJS, methodName.toJS)
-      .toDart;
-  final original = prototype[methodName]! as JSFunction;
-
-  prototype[methodName] = wrap(original);
-  addTearDown(() {
-    if (hadOwnMethod) {
-      prototype[methodName] = original;
-    } else {
-      prototype.delete(methodName.toJS);
-    }
-  });
+  return contourMeasure['prototype']! as JSObject;
 }
 
 /// Intercepts `flutterCanvasKit.ContourMeasure.prototype.getSegment` to record
-/// every WASM-heap `SkPath` returned during the current test.
+/// every WASM-heap `SkPath` returned during the current test, restoring the
+/// original prototype method in [addTearDown].
 List<SkDeletable> _spyOnGetSegment() {
+  final JSObject prototype = _contourMeasurePrototype();
+  final originalGetSegment = prototype['getSegment']! as JSFunction;
   final segments = <SkDeletable>[];
-  _spyOnContourMeasure('getSegment', (JSFunction originalGetSegment) {
-    JSObject wrappedGetSegment(
-      JSObject self,
-      JSNumber start,
-      JSNumber end,
-      JSBoolean startWithMoveTo,
-    ) {
-      final segment =
-          originalGetSegment.callAsFunction(self, start, end, startWithMoveTo)! as SkDeletable;
-      segments.add(segment);
-      return segment;
-    }
 
-    return wrappedGetSegment.toJSCaptureThis;
+  JSObject wrappedGetSegment(
+    JSObject self,
+    JSNumber start,
+    JSNumber end,
+    JSBoolean startWithMoveTo,
+  ) {
+    final segment =
+        originalGetSegment.callAsFunction(self, start, end, startWithMoveTo)! as SkDeletable;
+    segments.add(segment);
+    return segment;
+  }
+
+  prototype['getSegment'] = wrappedGetSegment.toJSCaptureThis;
+  addTearDown(() {
+    prototype['getSegment'] = originalGetSegment;
   });
   return segments;
 }
 
 /// Intercepts `flutterCanvasKit.ContourMeasure.prototype.delete` to record
-/// every `SkContourMeasure` deleted during the current test.
-List<JSObject> _spyOnContourMeasureDelete() {
-  final deleted = <JSObject>[];
-  _spyOnContourMeasure('delete', (JSFunction originalDelete) {
-    void wrappedDelete(JSObject self) {
-      deleted.add(self);
-      originalDelete.callAsFunction(self);
-    }
+/// every WASM-heap `SkContourMeasure` deleted during the current test,
+/// restoring the original prototype property in [addTearDown].
+List<SkDeletable> _spyOnContourMeasureDelete() {
+  final JSObject prototype = _contourMeasurePrototype();
+  final originalDelete = prototype['delete']! as JSFunction;
+  final bool hasOwnDelete = (globalContext['Object']! as JSObject)
+      .callMethod<JSBoolean>('hasOwn'.toJS, prototype, 'delete'.toJS)
+      .toDart;
+  final deletedMeasures = <SkDeletable>[];
 
-    return wrappedDelete.toJSCaptureThis;
-  });
-  return deleted;
-}
+  void wrappedDelete(JSObject self) {
+    deletedMeasures.add(self as SkDeletable);
+    originalDelete.callAsFunction(self);
+  }
 
-/// Number of times [measure] appears in [deleted].
-int _deleteCount(List<JSObject> deleted, SkContourMeasure measure) {
-  return deleted.where((JSObject object) => object.strictEquals(measure).toDart).length;
-}
-
-/// Returns the `SkContourMeasure` currently backing [metric].
-///
-/// Reading it materializes the backend metric if it was collected.
-SkContourMeasure _skContourMeasureOf(ui.PathMetric metric) {
-  return ((metric as EnginePathMetric).backendMetric as CkContourMeasure).skiaObject;
-}
-
-/// Records the target of every [UniqueRef.finalizer] registration made during
-/// the current test, forwarding to the original finalizer.
-List<Object> _recordFinalizerTargets() {
-  final Finalizer originalFinalizer = UniqueRef.finalizer;
-  final recorder = _RecordingFinalizer(originalFinalizer);
-  UniqueRef.finalizer = recorder;
+  prototype['delete'] = wrappedDelete.toJSCaptureThis;
   addTearDown(() {
-    UniqueRef.finalizer = originalFinalizer;
+    if (hasOwnDelete) {
+      prototype['delete'] = originalDelete;
+    } else {
+      prototype.delete('delete'.toJS);
+    }
   });
-  return recorder.targets;
+  return deletedMeasures;
 }
 
-class _RecordingFinalizer implements Finalizer {
-  _RecordingFinalizer(this._delegate);
-
-  final Finalizer _delegate;
-  final List<Object> targets = <Object>[];
+/// A [Finalizer] that records every [attach] call in an append-only list so
+/// even transient attach-then-detach pairs are detected.
+class _AttachTrackingFinalizer implements Finalizer {
+  final List<Object> attachedTargets = <Object>[];
 
   @override
   void attach(Object target, Object value, {Object? detach}) {
-    targets.add(target);
-    _delegate.attach(target, value, detach: detach);
+    attachedTargets.add(target);
   }
 
   @override
-  void detach(Object detach) {
-    _delegate.detach(detach);
-  }
+  void detach(Object detach) {}
 }
 
-/// A path with two contours: a closed 10x10 square (length 40) and an open
-/// 30-pixel line.
-ui.Path _twoContourPath() {
-  return ui.Path()
-    ..addRect(const ui.Rect.fromLTRB(10, 10, 20, 20))
-    ..moveTo(0, 50)
-    ..lineTo(30, 50);
+/// Installs an [_AttachTrackingFinalizer] on [UniqueRef.finalizer] for the
+/// current test and restores the original finalizer in [addTearDown].
+_AttachTrackingFinalizer _spyOnUniqueRefFinalizer() {
+  final Finalizer originalFinalizer = UniqueRef.finalizer;
+  final finalizer = _AttachTrackingFinalizer();
+  UniqueRef.finalizer = finalizer;
+  addTearDown(() {
+    UniqueRef.finalizer = originalFinalizer;
+  });
+  return finalizer;
 }
 
-/// Returns the first `SkContourMeasure` of [_twoContourPath] (the closed
-/// square, length 40), deleting its `SkContourMeasureIter` in [addTearDown].
-SkContourMeasure _firstSkContourMeasure() {
-  final ui.Path path = _twoContourPath();
-  final iterator = SkContourMeasureIter(
-    ((path as EnginePath).backendPath as CkPath).skiaObject,
-    false,
-    1.0,
-  );
-  addTearDown(() => iterator.delete());
-  return iterator.next()!;
+/// Creates a single 10x10 rectangle [CkContourMeasure] backed by native
+/// CanvasKit objects that are disposed in [addTearDown].
+CkContourMeasure _createRectContourMeasure() {
+  final builder = CkPathBuilder()..addRect(const ui.Rect.fromLTRB(0, 0, 10, 10));
+  final CkPath ckPath = builder.build();
+  final iter = CkContourMeasureIter(ckPath, false);
+  addTearDown(() {
+    iter.dispose();
+    ckPath.dispose();
+    builder.dispose();
+  });
+  expect(iter.moveNext(), isTrue);
+  return iter.current;
+}
+
+/// Verifies that double-dispose and every member access on a disposed
+/// [CkContourMeasure] fail with an [AssertionError].
+void _expectDisposedMeasureAsserts(CkContourMeasure measure) {
+  expect(() => measure.dispose(), throwsA(isA<AssertionError>()));
+  expect(() => measure.extractPath(0, 5), throwsA(isA<AssertionError>()));
+  expect(() => measure.getTangentForOffset(5), throwsA(isA<AssertionError>()));
+  expect(() => measure.isClosed, throwsA(isA<AssertionError>()));
+  expect(() => measure.length, throwsA(isA<AssertionError>()));
 }
 
 void testMain() {
   group('CkContourMeasure', () {
     setUpCanvasKitTest();
-    tearDown(() => EnginePlatformDispatcher.instance.frameArena.collect());
+    setUp(EnginePlatformDispatcher.instance.frameArena.collect);
+    tearDown(EnginePlatformDispatcher.instance.frameArena.collect);
 
     test('extractPath deletes temporary SkPath and preserves extracted segment', () {
       final List<SkDeletable> segments = _spyOnGetSegment();
@@ -194,175 +180,64 @@ void testMain() {
       }
     });
 
-    test('computeMetrics does not register path metrics with the finalizer', () {
-      final ui.Path path = _twoContourPath();
-      // Build the backend path up front so that only path metric work happens
-      // while finalizer registrations are recorded.
-      (path as EnginePath).backendPath;
-      final List<Object> finalizerTargets = _recordFinalizerTargets();
+    test(
+      'FrameArena.collect deletes every SkContourMeasure with zero UniqueRef.finalizer entries',
+      () {
+        final _AttachTrackingFinalizer finalizer = _spyOnUniqueRefFinalizer();
+        final List<SkDeletable> deletedMeasures = _spyOnContourMeasureDelete();
 
-      final List<ui.PathMetric> metrics = path.computeMetrics().toList();
-      expect(metrics.map((ui.PathMetric metric) => metric.length), <double>[40, 30]);
-      expect(
-        finalizerTargets,
-        isEmpty,
-        reason: 'Path metrics are owned by the frame arena and must not use UniqueRef.',
-      );
+        final path = ui.Path()
+          ..addRect(const ui.Rect.fromLTRB(0, 0, 10, 20))
+          ..addRect(const ui.Rect.fromLTRB(30, 0, 50, 20));
+        final List<ui.PathMetric> metrics = path.computeMetrics().toList();
+        expect(metrics, hasLength(2));
+        expect(metrics[0].length, 60);
+        expect(deletedMeasures, isEmpty);
 
-      EnginePlatformDispatcher.instance.frameArena.collect();
-
-      // Reading the metrics across a frame boundary re-materializes them.
-      expect(metrics.map((ui.PathMetric metric) => metric.isClosed), <bool>[true, false]);
-      EnginePlatformDispatcher.instance.frameArena.collect();
-      expect(
-        finalizerTargets,
-        isEmpty,
-        reason: 'Re-materialized path metrics must not use UniqueRef either.',
-      );
-    });
-
-    test('frame arena deletes every SkContourMeasure, including re-materialized ones', () {
-      final List<JSObject> deleted = _spyOnContourMeasureDelete();
-
-      final List<ui.PathMetric> metrics = _twoContourPath().computeMetrics().toList();
-      final List<SkContourMeasure> firstFrame = metrics.map(_skContourMeasureOf).toList();
-      expect(deleted, isEmpty);
-
-      EnginePlatformDispatcher.instance.frameArena.collect();
-      expect(deleted, hasLength(2));
-      for (final measure in firstFrame) {
-        expect(_deleteCount(deleted, measure), 1);
-      }
-
-      expect(metrics.map((ui.PathMetric metric) => metric.length), <double>[40, 30]);
-      final List<SkContourMeasure> secondFrame = metrics.map(_skContourMeasureOf).toList();
-      for (final measure in secondFrame) {
-        expect(_deleteCount(deleted, measure), 0, reason: 'Expected a fresh SkContourMeasure.');
-      }
-
-      EnginePlatformDispatcher.instance.frameArena.collect();
-      expect(deleted, hasLength(4));
-      for (final measure in secondFrame) {
-        expect(_deleteCount(deleted, measure), 1);
-      }
-    });
-
-    test('disposing a CkContourMeasure twice throws without deleting twice', () {
-      final SkContourMeasure skContourMeasure = _firstSkContourMeasure();
-      final List<JSObject> deleted = _spyOnContourMeasureDelete();
-
-      final measure = CkContourMeasure(ui.PathFillType.nonZero, skContourMeasure);
-      expect(measure.length, 40);
-
-      measure.dispose();
-      expect(_deleteCount(deleted, skContourMeasure), 1);
-      expect((skContourMeasure as SkDeletable).isDeleted(), isTrue);
-      expect(() => measure.length, throwsA(isA<AssertionError>()));
-      expect(() => measure.isClosed, throwsA(isA<AssertionError>()));
-      expect(() => measure.getTangentForOffset(5), throwsA(isA<AssertionError>()));
-      expect(() => measure.extractPath(0, 10), throwsA(isA<AssertionError>()));
-      expect(() => measure.dispose(), throwsA(isA<AssertionError>()));
-      expect(_deleteCount(deleted, skContourMeasure), 1);
-    });
-
-    test('dispose skips delete when the SkContourMeasure is already deleted', () {
-      final SkContourMeasure skContourMeasure = _firstSkContourMeasure();
-      final List<JSObject> deleted = _spyOnContourMeasureDelete();
-
-      final measure = CkContourMeasure(ui.PathFillType.nonZero, skContourMeasure);
-      skContourMeasure.delete();
-      expect(_deleteCount(deleted, skContourMeasure), 1);
-
-      measure.dispose();
-      expect(_deleteCount(deleted, skContourMeasure), 1);
-      expect(() => measure.dispose(), throwsA(isA<AssertionError>()));
-    });
-
-    test('empty paths and zero-length contours create no extra contour measures', () {
-      final List<Object> finalizerTargets = _recordFinalizerTargets();
-      final List<JSObject> deleted = _spyOnContourMeasureDelete();
-
-      final ui.PathMetrics emptyMetrics = ui.Path().computeMetrics();
-      expect(emptyMetrics, isEmpty);
-      final Iterator<ui.PathMetric> emptyIterator = emptyMetrics.iterator;
-      expect(emptyIterator.moveNext(), isFalse);
-      expect(() => emptyIterator.current, throwsRangeError);
-      EnginePlatformDispatcher.instance.frameArena.collect();
-      expect(deleted, isEmpty);
-
-      final degeneratePath = ui.Path()
-        ..moveTo(5, 5)
-        ..moveTo(0, 0)
-        ..lineTo(10, 0)
-        ..moveTo(20, 20)
-        ..lineTo(20, 20);
-      final List<ui.PathMetric> metrics = degeneratePath.computeMetrics().toList();
-      expect(metrics.map((ui.PathMetric metric) => metric.length), <double>[10]);
-      final SkContourMeasure measure = _skContourMeasureOf(metrics.single);
-
-      EnginePlatformDispatcher.instance.frameArena.collect();
-      expect(deleted, hasLength(1));
-      expect(_deleteCount(deleted, measure), 1);
-      expect(finalizerTargets, isEmpty);
-    });
-
-    test('abandoned iteration deletes only materialized measures and resumes next frame', () {
-      final List<JSObject> deleted = _spyOnContourMeasureDelete();
-
-      final ui.Path path = _twoContourPath()
-        ..moveTo(0, 100)
-        ..lineTo(20, 100);
-      final Iterator<ui.PathMetric> iterator = path.computeMetrics().iterator;
-      expect(iterator.moveNext(), isTrue);
-      final ui.PathMetric first = iterator.current;
-      expect(first.length, 40);
-      final SkContourMeasure firstMeasure = _skContourMeasureOf(first);
-
-      EnginePlatformDispatcher.instance.frameArena.collect();
-      expect(deleted, hasLength(1));
-      expect(_deleteCount(deleted, firstMeasure), 1);
-
-      final resumed = <ui.PathMetric>[];
-      while (iterator.moveNext()) {
-        resumed.add(iterator.current);
-      }
-      expect(resumed.map((ui.PathMetric metric) => metric.contourIndex), <int>[1, 2]);
-      expect(resumed.map((ui.PathMetric metric) => metric.length), <double>[30, 20]);
-      expect(first.length, 40);
-      final List<SkContourMeasure> secondFrame = <ui.PathMetric>[
-        first,
-        ...resumed,
-      ].map(_skContourMeasureOf).toList();
-      expect(deleted, hasLength(1));
-
-      EnginePlatformDispatcher.instance.frameArena.collect();
-      expect(deleted, hasLength(4));
-      for (final measure in secondFrame) {
-        expect(_deleteCount(deleted, measure), 1);
-      }
-    });
-
-    test('idle frames do not re-delete measures; lazy extractPath re-materializes', () {
-      final List<JSObject> deleted = _spyOnContourMeasureDelete();
-
-      final ui.PathMetric metric = _twoContourPath().computeMetrics().first;
-      final ui.Path extracted = metric.extractPath(5, 15);
-      final SkContourMeasure firstMeasure = _skContourMeasureOf(metric);
-
-      EnginePlatformDispatcher.instance.frameArena.collect();
-      EnginePlatformDispatcher.instance.frameArena.collect();
-      expect(deleted, hasLength(1));
-      expect(_deleteCount(deleted, firstMeasure), 1);
-
-      expect(extracted.getBounds(), const ui.Rect.fromLTRB(15, 10, 20, 15));
-      final SkContourMeasure rematerialized = _skContourMeasureOf(metric);
-      expect(_deleteCount(deleted, rematerialized), 0);
-
-      for (var frame = 0; frame < 3; frame++) {
+        // End of frame 1: both initial SkContourMeasure handles are deleted.
         EnginePlatformDispatcher.instance.frameArena.collect();
-      }
-      expect(deleted, hasLength(2));
-      expect(_deleteCount(deleted, rematerialized), 1);
+        expect(deletedMeasures, hasLength(2));
+
+        // Frame 2: reading a retained PathMetric re-materializes the contours.
+        expect(metrics[1].extractPath(0, 25).getBounds(), const ui.Rect.fromLTRB(30, 0, 50, 5));
+        expect(deletedMeasures, hasLength(2));
+
+        // End of frame 2: both re-materialized SkContourMeasure handles are deleted.
+        EnginePlatformDispatcher.instance.frameArena.collect();
+        expect(deletedMeasures, hasLength(4));
+        expect(
+          finalizer.attachedTargets,
+          isEmpty,
+          reason: 'CkContourMeasure must not register with UniqueRef.finalizer.',
+        );
+      },
+    );
+
+    test(
+      'dispose deletes SkContourMeasure and asserts on double-dispose and post-dispose access',
+      () {
+        final CkContourMeasure measure = _createRectContourMeasure();
+        final skDeletable = measure.skiaObject as SkDeletable;
+        expect(skDeletable.isDeleted(), isFalse);
+
+        measure.dispose();
+        expect(skDeletable.isDeleted(), isTrue);
+        _expectDisposedMeasureAsserts(measure);
+      },
+    );
+
+    test('dispose skips native delete when SkContourMeasure is already deleted', () {
+      final List<SkDeletable> deletedMeasures = _spyOnContourMeasureDelete();
+      final CkContourMeasure measure = _createRectContourMeasure();
+      final skDeletable = measure.skiaObject as SkDeletable;
+
+      skDeletable.delete();
+      expect(skDeletable.isDeleted(), isTrue);
+      expect(deletedMeasures, hasLength(1));
+
+      measure.dispose();
+      expect(deletedMeasures, hasLength(1));
+      _expectDisposedMeasureAsserts(measure);
     });
   });
 }

@@ -48,26 +48,28 @@ class CkContourMeasureIter implements BackendPathMetricIterator {
   }
 }
 
-/// A [BackendPathMetric] backed by a CanvasKit [SkContourMeasure].
+/// The CanvasKit [BackendPathMetric], wrapping an [SkContourMeasure].
 ///
-/// Instances are owned by [EnginePathMetricIterator], which disposes them when
-/// the frame arena is collected, so no finalizer is attached.
+/// Owned by [EnginePathMetricIterator] and disposed when
+/// [EnginePlatformDispatcher.frameArena] collects at the end of the frame.
 class CkContourMeasure implements BackendPathMetric {
-  /// Creates a [CkContourMeasure] owning [skiaObject].
+  /// Wraps [skiaObject] for a path with the given fill type.
+  ///
+  /// This instance owns [skiaObject] and deletes it in [dispose].
   CkContourMeasure(this._fillType, this.skiaObject);
 
   final ui.PathFillType _fillType;
 
   /// The underlying CanvasKit contour measure.
-  ///
-  /// Deleted by [dispose]; must not be used afterwards.
   final SkContourMeasure skiaObject;
+
   bool _isDisposed = false;
 
   @override
   void dispose() {
     assert(!_isDisposed, 'CkContourMeasure has already been disposed.');
-    // The `SkContourMeasure` binding exposes `delete()` but not `isDeleted()`.
+    // SkContourMeasure does not implement SkDeletable in canvaskit_api.dart;
+    // guard against deleting an already-deleted Embind handle.
     if (!(skiaObject as SkDeletable).isDeleted()) {
       skiaObject.delete();
     }
@@ -76,7 +78,7 @@ class CkContourMeasure implements BackendPathMetric {
 
   @override
   CkPathBuilder extractPath(double start, double end, {bool startWithMoveTo = true}) {
-    assert(!_isDisposed, 'CkContourMeasure has already been disposed.');
+    assert(!_isDisposed, 'Cannot use a disposed CkContourMeasure.');
     // `getSegment` allocates a new WASM-heap SkPath; `CkPathBuilder.fromSkPath`
     // copies its geometry into a new SkPathBuilder without taking ownership.
     final SkPath skPath = skiaObject.getSegment(start, end, startWithMoveTo);
@@ -89,20 +91,20 @@ class CkContourMeasure implements BackendPathMetric {
 
   @override
   ui.Tangent getTangentForOffset(double distance) {
-    assert(!_isDisposed, 'CkContourMeasure has already been disposed.');
+    assert(!_isDisposed, 'Cannot use a disposed CkContourMeasure.');
     final Float32List posTan = skiaObject.getPosTan(distance);
     return ui.Tangent(ui.Offset(posTan[0], posTan[1]), ui.Offset(posTan[2], posTan[3]));
   }
 
   @override
   bool get isClosed {
-    assert(!_isDisposed, 'CkContourMeasure has already been disposed.');
+    assert(!_isDisposed, 'Cannot use a disposed CkContourMeasure.');
     return skiaObject.isClosed();
   }
 
   @override
   double get length {
-    assert(!_isDisposed, 'CkContourMeasure has already been disposed.');
+    assert(!_isDisposed, 'Cannot use a disposed CkContourMeasure.');
     return skiaObject.length();
   }
 }
