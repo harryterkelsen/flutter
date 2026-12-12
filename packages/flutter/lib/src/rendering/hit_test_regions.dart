@@ -119,14 +119,24 @@ void unregisterAttachedPlatformView(PipelineOwner owner, PlatformViewRenderBox p
   }
 }
 
-/// Whether any interceptable (non-transparent) platform view is attached to
-/// [owner] (not counting those attached to its child pipeline owners).
+/// Whether any visible, interceptable (non-transparent) platform view is
+/// attached to [owner] (not counting those attached to its child pipeline
+/// owners).
 @internal
 bool hasAttachedPlatformViews(PipelineOwner? owner) {
   if (owner == null || _attachedPlatformViewCount == 0) {
     return false;
   }
-  return _attachedPlatformViews[owner]?.isNotEmpty ?? false;
+  final Set<PlatformViewRenderBox>? platformViews = _attachedPlatformViews[owner];
+  if (platformViews == null || platformViews.isEmpty) {
+    return false;
+  }
+  for (final PlatformViewRenderBox view in platformViews) {
+    if (!isInvisiblePlatformView(view.controller.viewId)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /// Requests a visual update on [owner] so the hit-test regions over platform
@@ -139,7 +149,8 @@ bool hasAttachedPlatformViews(PipelineOwner? owner) {
 ///
 /// Does nothing if the internal `isAutomaticPointerInterceptorsEnabled` feature
 /// flag is off, if the hit-test region pass is not supported on the current
-/// platform, or if no interceptable platform view is attached to [owner].
+/// platform, or if no visible, interceptable platform view is attached to
+/// [owner].
 @internal
 void requestHitTestRegionsUpdate(PipelineOwner? owner) {
   if (hitTestRegionsSupportedOnPlatform &&
@@ -160,6 +171,16 @@ Iterable<PlatformViewRenderBox> attachedPlatformViewsFor(PipelineOwner owner) {
   return UnmodifiableSetView<PlatformViewRenderBox>(platformViews);
 }
 
+int _countVisiblePlatformViews(Set<PlatformViewRenderBox> platformViews) {
+  var visibleCount = 0;
+  for (final view in platformViews) {
+    if (!isInvisiblePlatformView(view.controller.viewId)) {
+      visibleCount += 1;
+    }
+  }
+  return visibleCount;
+}
+
 // Recomputes (or clears) the cached payload for [root], which belongs to
 // [owner], and returns the resulting payload.
 Float64List? _flushHitTestRegionsForRoot(PipelineOwner owner, RenderObject? root) {
@@ -167,12 +188,19 @@ Float64List? _flushHitTestRegionsForRoot(PipelineOwner owner, RenderObject? root
     return null;
   }
   Float64List? regions;
-  if (isAutomaticPointerInterceptorsEnabled && hasAttachedPlatformViews(owner)) {
+  var visiblePlatformViews = 0;
+  if (isAutomaticPointerInterceptorsEnabled && _attachedPlatformViewCount > 0) {
+    final Set<PlatformViewRenderBox>? attached = _attachedPlatformViews[owner];
+    if (attached != null && attached.isNotEmpty) {
+      visiblePlatformViews = _countVisiblePlatformViews(attached);
+    }
+  }
+  if (visiblePlatformViews > 0) {
     if (!kReleaseMode) {
       FlutterTimeline.startSync('HIT TEST REGIONS');
     }
     try {
-      regions = computeHitTestRegions(root);
+      regions = computeHitTestRegions(root, totalVisiblePlatformViews: visiblePlatformViews);
     } finally {
       if (!kReleaseMode) {
         FlutterTimeline.finishSync();
@@ -211,11 +239,11 @@ bool _float64ListEquals(Float64List a, Float64List? b) {
   return true;
 }
 
-/// Computes the hit-test regions that overlap the interceptable platform views
-/// attached to [owner] in [view], caches the encoded payload for [view]
-/// (reusing the previous [Float64List] reference when values are unchanged so
-/// the engine can take an `O(1)` identity fast path), and attaches it to
-/// [scene].
+/// Computes the hit-test regions that overlap the visible, interceptable
+/// platform views attached to [owner] in [view], caches the encoded payload for
+/// [view] (reusing the previous [Float64List] reference when values are
+/// unchanged so the engine can take an `O(1)` identity fast path), and attaches
+/// it to [scene].
 ///
 /// Called by [RenderView.compositeFrame] immediately after building [scene]
 /// and before rendering it, so that render objects whose paint depends on
@@ -225,7 +253,7 @@ bool _float64ListEquals(Float64List a, Float64List? b) {
 /// render queue.
 ///
 /// Clears the cached payload and attaches `null` instead if the internal
-/// `isAutomaticPointerInterceptorsEnabled` feature flag is off, if no
+/// `isAutomaticPointerInterceptorsEnabled` feature flag is off, if no visible,
 /// interceptable platform view is attached to [owner], or if
 /// [computeHitTestRegions] returns null. Does nothing if [owner] is null, and
 /// does not recurse into child pipeline owners (each view flushes its own).
@@ -274,11 +302,27 @@ Float64List? debugLastHitTestRegionsFor(PipelineOwner owner) {
   return regions;
 }
 
+/// Test override for [isInvisiblePlatformView].
+///
+/// Only consulted when [kDebugMode] is true. Reset to `null` in test teardown.
+@visibleForTesting
+bool Function(int viewId)? debugIsInvisiblePlatformViewOverride;
+
 /// Test override for [attachHitTestRegionsToScene].
 ///
 /// Only consulted when [kDebugMode] is true. Reset to `null` in test teardown.
 @visibleForTesting
 void Function(ui.Scene scene, Float64List? regions)? debugAttachHitTestRegionsToSceneOverride;
+
+/// Returns whether the platform view with [viewId] is marked invisible
+/// (`isVisible: false`) by the web platform view registry.
+@internal
+bool isInvisiblePlatformView(int viewId) {
+  if (kDebugMode && debugIsInvisiblePlatformViewOverride != null) {
+    return debugIsInvisiblePlatformViewOverride!(viewId);
+  }
+  return hit_test_regions_platform.isInvisiblePlatformView(viewId);
+}
 
 /// Attaches [regions] to [scene] on the web so the engine pairs them
 /// atomically with [scene] when rendering.
@@ -305,8 +349,8 @@ typedef HitTestRegionVisitor = void Function(Rect localRect);
 
 /// The hit-test regions collected for a single [PlatformViewRenderBox].
 ///
-/// One group is created for every non-empty, non-transparent platform view
-/// encountered during the paint-order walk in [computeHitTestRegions].
+/// One group is created for every non-empty, visible, non-transparent platform
+/// view encountered during the paint-order walk in [computeHitTestRegions].
 ///
 /// * `viewId` is the [PlatformViewController.viewId] of the platform view, so
 ///   the engine can tell which platform view the regions sit on top of.
@@ -871,12 +915,17 @@ Rect _toGlobal(Rect localRect, Matrix4 transform, {required bool isSimple}) {
 ///   boxes skip pre- and post-order region visitors until another platform view
 ///   starts a new group; descendants of a box that only hit-tests within its
 ///   own bounds and has already claimed those bounds are likewise skipped in
-///   the current group; and once all registered non-transparent platform views
-///   have been visited, covered or clip-missed subtrees are pruned without
-///   descending.
+///   the current group; and once all attached visible platform views have been
+///   visited, covered or clip-missed subtrees are pruned without descending.
+///   Callers that have already counted the visible, interceptable platform
+///   views attached to `root.owner` may pass [totalVisiblePlatformViews] to
+///   avoid recounting them; when omitted, the count is derived from
+///   `root.owner`'s attached views (returning `null` immediately when `0`).
 /// * Platform views whose [PlatformViewRenderBox.hitTestSelf] returns false
 ///   (such as [PlatformViewHitTestBehavior.transparent] platform views) do not
-///   receive pointer events, so they are skipped and do not start a group.
+///   receive pointer events, and platform views marked invisible
+///   (`isVisible: false`) on the web cooperate with Flutter rather than
+///   swallowing pointer events; both are skipped and do not start a group.
 /// * Platform views themselves are leaves of the walk; their children (if any)
 ///   are not visited, registered hit-test region hooks on them are ignored, and
 ///   they do not claim regions.
@@ -897,23 +946,32 @@ Rect _toGlobal(Rect localRect, Matrix4 transform, {required bool isSimple}) {
 /// A group with `rectCount == 0` means the platform view is present but no
 /// Flutter content claims pointer events on top of it.
 ///
-/// Returns `null` if no non-transparent [PlatformViewRenderBox] with a
+/// Returns `null` if no visible, non-transparent [PlatformViewRenderBox] with a
 /// non-empty size is encountered during the walk.
 @internal
-Float64List? computeHitTestRegions(RenderObject root, {bool enableEarlyStop = true}) {
-  final groups = <_PlatformViewHitTestGroup>[];
+Float64List? computeHitTestRegions(
+  RenderObject root, {
+  bool enableEarlyStop = true,
+  int? totalVisiblePlatformViews,
+}) {
   final PipelineOwner? owner = root.owner;
   final Set<PlatformViewRenderBox>? attachedPlatformViews = owner == null
       ? null
       : _attachedPlatformViews[owner];
-  final int? totalPlatformViews = attachedPlatformViews?.length;
-  var visitedPlatformViews = 0;
+  if (totalVisiblePlatformViews == null && attachedPlatformViews != null) {
+    totalVisiblePlatformViews = _countVisiblePlatformViews(attachedPlatformViews);
+  }
+  if (enableEarlyStop && totalVisiblePlatformViews == 0) {
+    return null;
+  }
+  final groups = <_PlatformViewHitTestGroup>[];
+  var visitedVisiblePlatformViews = 0;
   var currentGroupFullyCovered = false;
 
   bool allPlatformViewsVisited() {
     return enableEarlyStop &&
-        totalPlatformViews != null &&
-        visitedPlatformViews >= totalPlatformViews;
+        totalVisiblePlatformViews != null &&
+        visitedVisiblePlatformViews >= totalVisiblePlatformViews;
   }
 
   bool overlapsAnyPlatformView(Rect rect) {
@@ -1157,25 +1215,30 @@ Float64List? computeHitTestRegions(RenderObject root, {bool enableEarlyStop = tr
       return;
     }
 
-    // A painted, non-transparent platform view starts a new group. Everything
-    // visited after this point paints on top of it. Unpainted platform views
-    // (such as those inside Opacity(0.0)) and platform views that do not
-    // hit-test themselves (such as PlatformViewHitTestBehavior.transparent
-    // views) do not receive pointer events and are skipped. Platform views are
-    // strictly leaves of the walk, so handle them before looking up or invoking
-    // any hooks.
+    // A painted, visible, non-transparent platform view starts a new group.
+    // Everything visited after this point paints on top of it. Unpainted
+    // platform views (such as those inside Opacity(0.0)) and platform views
+    // that do not hit-test themselves (such as
+    // PlatformViewHitTestBehavior.transparent views) do not receive pointer
+    // events, while invisible (`isVisible: false`) web platform views cooperate
+    // with Flutter rather than swallowing pointer events; all three are
+    // skipped. Platform views are strictly leaves of the walk, so handle them
+    // before looking up or invoking any hooks.
     if (node is PlatformViewRenderBox) {
       // ignore: invalid_use_of_protected_member
-      if (!node.hitTestSelf(Offset.zero)) {
+      if (!node.hitTestSelf(Offset.zero) || isInvisiblePlatformView(node.controller.viewId)) {
         return;
       }
       // Only count views registered in [attachedPlatformViews] so a transparent
       // subclass overriding hitTestSelf cannot inflate the count past
-      // [totalPlatformViews]. Count before the [isPainted] check because
+      // [totalVisiblePlatformViews]. Count before the [isPainted] check because
       // unpainted views (e.g. under Opacity(0.0)) remain registered.
       if (attachedPlatformViews != null && attachedPlatformViews.contains(node)) {
-        visitedPlatformViews += 1;
-        assert(visitedPlatformViews <= totalPlatformViews!);
+        visitedVisiblePlatformViews += 1;
+        assert(
+          totalVisiblePlatformViews == null ||
+              visitedVisiblePlatformViews <= totalVisiblePlatformViews,
+        );
       }
       if (!isPainted) {
         return;
