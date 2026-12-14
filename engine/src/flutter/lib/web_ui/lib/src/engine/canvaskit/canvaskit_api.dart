@@ -1605,20 +1605,15 @@ extension type SkCanvas(JSObject _) implements JSObject {
   void clipRect(Float32List rect, SkClipOp clipOp, bool doAntiAlias) =>
       clipRectJs(rect.toJS, clipOp, doAntiAlias);
 
-  /// Returns the current device clip bounds as a 4-element `Int32Array`
-  /// `[left, top, right, bottom]`.
-  ///
-  /// When [outputRect] is supplied, CanvasKit writes into it and returns it
-  /// instead of allocating a new `Int32Array`.
   @JS('getDeviceClipBounds')
-  external JSInt32Array getDeviceClipBoundsJs([JSInt32Array? outputRect]);
+  external JSInt32Array _getDeviceClipBounds();
 
   /// Writes the current device clip bounds `[left, top, right, bottom]` into
   /// [outputRect] without returning the JS array wrapper to Dart.
   @JS('getDeviceClipBounds')
   external void getDeviceClipBoundsIntoJs(JSInt32Array outputRect);
 
-  Int32List getDeviceClipBounds() => getDeviceClipBoundsJs().toDart;
+  Int32List getDeviceClipBounds() => _getDeviceClipBounds().toDart;
 
   @JS('drawArc')
   external void drawArcJs(
@@ -1772,10 +1767,6 @@ extension type SkCanvas(JSObject _) implements JSObject {
   @JS('drawRect')
   external void drawRectJs(JSFloat32Array rect, SkPaint paint);
   void drawRect(Float32List rect, SkPaint paint) => drawRectJs(rect.toJS, paint);
-
-  /// Draws the axis-aligned rectangle `(left, top, right, bottom)` without a
-  /// typed-array wrapper.
-  external void drawRect4f(double left, double top, double right, double bottom, SkPaint paint);
 
   @JS('drawShadow')
   external void _drawShadow(

@@ -16,10 +16,3 @@ extension TypedArrayExtension on JSTypedArray {
 extension JSFloat32ArrayExtension on JSFloat32Array {
   external void operator []=(int index, double value);
 }
-
-/// Low-level element read/write on [JSInt32Array] that avoids `.toDart` wrapper
-/// allocation on `dart2wasm`.
-extension JSInt32ArrayExtension on JSInt32Array {
-  external int operator [](int index);
-  external void operator []=(int index, int value);
-}
