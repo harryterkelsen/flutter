@@ -32,14 +32,15 @@ class _CkCanvasScratchBuffers {
   // - Skia's `drawImageRectOptions` and `drawImageRectCubic` ignore the pointer
   //   returned by `copyRectToWasm` and read `_scratchFourFloatsA/B`, so passing
   //   a `_ck`-tagged buffer would skip the copy and render stale scratch data.
-  // - `drawImageNine` passes `center` to `copyIRectToWasm` (`HEAP32`), where a
-  //   malloc'd Float32Array would have its raw float bits misinterpreted as
-  //   int32.
+  // - `drawImageNine` copies `Int32List center` into a plain `Int32Array`
+  //   before calling `copyIRectToWasm` (`HEAP32`), avoiding per-call `.toJS`
+  //   allocation on `dart2wasm`.
   // - `getDeviceClipBounds` writes output directly into a caller-supplied JS
   //   `Int32Array` (not read from WASM memory), avoiding a fresh `Int32Array`
   //   allocation per call.
   final JSFloat32Array _plainRect1 = JSFloat32Array.withLength(4);
   final JSFloat32Array _plainRect2 = JSFloat32Array.withLength(4);
+  final JSInt32Array _iRect = JSInt32Array.withLength(4);
   final JSInt32Array deviceClipBounds = JSInt32Array.withLength(4);
 
   SkFloat32List? _points;
@@ -58,6 +59,14 @@ class _CkCanvasScratchBuffers {
   JSFloat32Array writePlainRect1(ui.Rect r) => _writeRect(_plainRect1, r);
 
   JSFloat32Array writePlainRect2(ui.Rect r) => _writeRect(_plainRect2, r);
+
+  JSInt32Array writeIRect(Int32List rect) {
+    _iRect[0] = rect[0];
+    _iRect[1] = rect[1];
+    _iRect[2] = rect[2];
+    _iRect[3] = rect[3];
+    return _iRect;
+  }
 
   JSFloat32Array _writeRRect(SkFloat32List target, ui.RRect r) {
     final JSFloat32Array arr = target.toJsTypedArray();
@@ -421,7 +430,7 @@ class CkCanvas implements BackendCanvas {
   @override
   void drawImageNine(
     BackendImage image,
-    ui.Rect center,
+    Int32List center,
     ui.Rect dst,
     BackendPaint paint,
     ui.FilterQuality filterQuality,
@@ -429,7 +438,7 @@ class CkCanvas implements BackendCanvas {
     final _CkCanvasScratchBuffers scratch = _scratch;
     _skCanvas.drawImageNineJs(
       _getSkImage(image),
-      scratch.writePlainRect1(center),
+      scratch.writeIRect(center),
       scratch.writeRect(dst),
       toSkFilterMode(filterQuality),
       (paint as CkPaint).skiaObject,
