@@ -59,7 +59,7 @@ class _CkCanvasScratchBuffers {
   SkFloat32List? _points;
   int _pointsCapacity = 0;
 
-  JSFloat32Array _writeRect1(JSFloat32Array target, ui.Rect r) {
+  JSFloat32Array _writeRect(JSFloat32Array target, ui.Rect r) {
     target[0] = r.left;
     target[1] = r.top;
     target[2] = r.right;
@@ -67,9 +67,9 @@ class _CkCanvasScratchBuffers {
     return target;
   }
 
-  JSFloat32Array writeRect1(ui.Rect r) => _writeRect1(_rect1, r);
+  JSFloat32Array writeRect1(ui.Rect r) => _writeRect(_rect1, r);
 
-  JSFloat32Array writeRect2(ui.Rect r) => _writeRect1(_rect2, r);
+  JSFloat32Array writeRect2(ui.Rect r) => _writeRect(_rect2, r);
 
   JSInt32Array writeIRect(Int32List rect) {
     _iRectView[0] = rect[0];
