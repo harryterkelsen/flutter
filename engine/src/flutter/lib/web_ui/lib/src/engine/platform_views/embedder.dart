@@ -315,7 +315,6 @@ class PlatformViewEmbedder {
       }
       i++;
     }
-
   }
 
   /// Creates or updates `<flt-hit-test-proxy>` DOM elements for all
