@@ -344,12 +344,18 @@ final Expando<_HitTestRegionHooks> _hitTestRegionHooks = Expando<_HitTestRegionH
   '_hitTestRegionHooks',
 );
 
-// Fast-path flag so [computeHitTestRegions], [visitChildrenInPaintOrder], and
-// [hitTestsChildrenOutsideBoundsFor] skip Expando (JS WeakMap) lookups until
-// at least one hook is registered. Once true, [computeHitTestRegions] looks up
-// each visited non-platform-view render object once and passes the result to
-// the internal dispatch helpers.
+// Fast-path flags so [computeHitTestRegions] and the standalone dispatch
+// forwarders skip Expando (JS WeakMap) lookups until a matching hook is
+// registered. Once [_hasHitTestRegionHooks] is true, [computeHitTestRegions]
+// looks up each visited non-platform-view render object once and passes the
+// result to the internal dispatch helpers, each of which also short-circuits
+// on its per-hook flag.
 bool _hasHitTestRegionHooks = false;
+bool _hasHitTestsChildrenHooks = false;
+bool _hasPaintOrderHooks = false;
+bool _hasOutsideBoundsHooks = false;
+bool _hasVisitRegionsHooks = false;
+bool _hasPostOrderHooks = false;
 
 _HitTestRegionHooks _ensureHooksFor(RenderObject node) {
   _hasHitTestRegionHooks = true;
@@ -371,6 +377,7 @@ void registerHitTestRegionChildrenFilter(RenderObject node, bool Function() hitT
   if (!kIsWeb && !kDebugMode) {
     return;
   }
+  _hasHitTestsChildrenHooks = true;
   _ensureHooksFor(node).hitTestsChildren = hitTestsChildren;
 }
 
@@ -393,6 +400,7 @@ void registerHitTestRegionPaintOrderVisitor(
   if (!kIsWeb && !kDebugMode) {
     return;
   }
+  _hasPaintOrderHooks = true;
   _ensureHooksFor(node).visitChildrenInPaintOrder = visitor;
 }
 
@@ -414,6 +422,7 @@ void registerHitTestRegionOutsideBoundsFilter(
   if (!kIsWeb && !kDebugMode) {
     return;
   }
+  _hasOutsideBoundsHooks = true;
   _ensureHooksFor(node).hitTestsChildrenOutsideBounds = hitTestsChildrenOutsideBounds;
 }
 
@@ -435,6 +444,7 @@ void registerHitTestRegionVisitor(
   if (!kIsWeb && !kDebugMode) {
     return;
   }
+  _hasVisitRegionsHooks = true;
   _ensureHooksFor(node).visitHitTestRegions = visitor;
 }
 
@@ -457,6 +467,7 @@ void registerPostOrderHitTestRegionVisitor(
   if (!kIsWeb && !kDebugMode) {
     return;
   }
+  _hasPostOrderHooks = true;
   _ensureHooksFor(node).visitPostOrderHitTestRegions = visitor;
 }
 
@@ -465,7 +476,7 @@ void registerPostOrderHitTestRegionVisitor(
 // [hooks] must be the result of looking up [node] in [_hitTestRegionHooks]
 // (or null if [node] has none); this function never looks it up itself.
 bool _hitTestsChildrenFor(RenderObject node, {required _HitTestRegionHooks? hooks}) {
-  final bool Function()? hook = hooks?.hitTestsChildren;
+  final bool Function()? hook = _hasHitTestsChildrenHooks ? hooks?.hitTestsChildren : null;
   if (hook != null) {
     return hook();
   }
@@ -483,7 +494,9 @@ bool _hitTestsChildrenFor(RenderObject node, {required _HitTestRegionHooks? hook
 // [hooks] must be the result of looking up [node] in [_hitTestRegionHooks]
 // (or null if [node] has none); this function never looks it up itself.
 bool _hitTestsChildrenOutsideBoundsFor(RenderBox node, {required _HitTestRegionHooks? hooks}) {
-  final bool Function()? hook = hooks?.hitTestsChildrenOutsideBounds;
+  final bool Function()? hook = _hasOutsideBoundsHooks
+      ? hooks?.hitTestsChildrenOutsideBounds
+      : null;
   if (hook != null) {
     return hook();
   }
@@ -514,7 +527,7 @@ void _visitVisibleSlivers(
 bool hitTestsChildrenOutsideBoundsFor(RenderBox node) {
   return _hitTestsChildrenOutsideBoundsFor(
     node,
-    hooks: _hasHitTestRegionHooks ? _hitTestRegionHooks[node] : null,
+    hooks: _hasOutsideBoundsHooks ? _hitTestRegionHooks[node] : null,
   );
 }
 
@@ -530,7 +543,9 @@ void _visitHitTestRegionsFor(
   required _HitTestRegionHooks? hooks,
 }) {
   assert(node.hasSize);
-  final void Function(HitTestRegionVisitor visitor)? hook = hooks?.visitHitTestRegions;
+  final void Function(HitTestRegionVisitor visitor)? hook = _hasVisitRegionsHooks
+      ? hooks?.visitHitTestRegions
+      : null;
   if (hook != null) {
     hook(visitor);
     return;
@@ -572,7 +587,9 @@ void _visitPostOrderHitTestRegionsFor(
   required _HitTestRegionHooks? hooks,
 }) {
   assert(node.hasSize);
-  final void Function(HitTestRegionVisitor visitor)? hook = hooks?.visitPostOrderHitTestRegions;
+  final void Function(HitTestRegionVisitor visitor)? hook = _hasPostOrderHooks
+      ? hooks?.visitPostOrderHitTestRegions
+      : null;
   if (hook != null) {
     hook(visitor);
     return;
@@ -597,7 +614,9 @@ void _visitChildrenInPaintOrderFor(
   RenderObjectVisitor visitor, {
   required _HitTestRegionHooks? hooks,
 }) {
-  final void Function(RenderObjectVisitor visitor)? hook = hooks?.visitChildrenInPaintOrder;
+  final void Function(RenderObjectVisitor visitor)? hook = _hasPaintOrderHooks
+      ? hooks?.visitChildrenInPaintOrder
+      : null;
   if (hook != null) {
     hook(visitor);
     return;
@@ -678,7 +697,7 @@ void visitChildrenInPaintOrder(RenderObject node, RenderObjectVisitor visitor) {
   _visitChildrenInPaintOrderFor(
     node,
     visitor,
-    hooks: _hasHitTestRegionHooks ? _hitTestRegionHooks[node] : null,
+    hooks: _hasPaintOrderHooks ? _hitTestRegionHooks[node] : null,
   );
 }
 

@@ -1709,72 +1709,56 @@ void main() {
     semanticsEnabled: false,
   );
 
-  testWidgets('CustomPaint claims its rect exactly when its painters hit test it', (
+  testWidgets('CustomPaint and MouseRegion claim according to painter hitTest and opaque', (
     WidgetTester tester,
   ) async {
     enablePass(tester);
 
-    final cases =
-        <({String description, CustomPainter? painter, CustomPainter? foreground, bool claims})>[
-          (
-            description: 'painter hit',
-            painter: const _HitTestPainter(true),
-            foreground: null,
-            claims: true,
-          ),
-          (
-            description: 'painter miss',
-            painter: const _HitTestPainter(false),
-            foreground: null,
-            claims: false,
-          ),
-          (
-            description: 'painter default',
-            painter: const _HitTestPainter(null),
-            foreground: null,
-            claims: true,
-          ),
-          (
-            description: 'foreground hit',
-            painter: null,
-            foreground: const _HitTestPainter(true),
-            claims: true,
-          ),
-          (
-            description: 'foreground miss',
-            painter: null,
-            foreground: const _HitTestPainter(false),
-            claims: false,
-          ),
-          (
-            description: 'foreground default',
-            painter: null,
-            foreground: const _HitTestPainter(null),
-            claims: false,
-          ),
-        ];
-
-    for (final c in cases) {
+    const rect = Rect.fromLTWH(10, 20, 100, 50);
+    for (final (desc, painter, fg, claims) in const [
+      ('painter hit', _HitTestPainter(true), null, true),
+      ('painter miss', _HitTestPainter(false), null, false),
+      ('painter default', _HitTestPainter(null), null, true),
+      ('foreground hit', null, _HitTestPainter(true), true),
+      ('foreground miss', null, _HitTestPainter(false), false),
+      ('foreground default', null, _HitTestPainter(null), false),
+    ]) {
       await tester.pumpWidget(
         _stackOverPlatformView(<Widget>[
-          _positioned(
-            const Rect.fromLTWH(10, 20, 100, 50),
-            CustomPaint(painter: c.painter, foregroundPainter: c.foreground),
-          ),
+          _positioned(rect, CustomPaint(painter: painter, foregroundPainter: fg)),
         ]),
       );
-
-      expect(
-        _lastRegions(),
-        equals(
-          c.claims
-              ? <int, Set<Rect>>{
-                  1: <Rect>{const Rect.fromLTWH(10, 20, 100, 50)},
-                }
-              : <int, Set<Rect>>{1: <Rect>{}},
-        ),
-        reason: c.description,
-      );
+      expect(_lastRegions(), <int, Set<Rect>>{
+        1: claims ? <Rect>{rect} : <Rect>{},
+      }, reason: desc);
     }
+
+    // foregroundPainter claims post-order on a child platform view, while
+    // MouseRegion(opaque: false) claims nothing itself (its child still claims).
+    const childTarget = Rect.fromLTWH(210, 30, 40, 20);
+    const mouseRect = Rect.fromLTWH(200, 20, 100, 60);
+    await tester.pumpWidget(
+      _stackOverPlatformView(<Widget>[
+        _positioned(
+          rect,
+          CustomPaint(
+            painter: const _HitTestPainter(true),
+            foregroundPainter: const _HitTestPainter(true),
+            child: _platformView(2),
+          ),
+        ),
+        _positioned(
+          mouseRect,
+          MouseRegion(
+            opaque: false,
+            child: Stack(children: <Widget>[_opaqueTarget(const Rect.fromLTWH(10, 10, 40, 20))]),
+          ),
+        ),
+      ]),
+    );
+    expect(_lastRegions(), <int, Set<Rect>>{
+      1: <Rect>{rect},
+      2: <Rect>{rect, childTarget},
+    });
   });
 }
