@@ -707,7 +707,6 @@ Float64List? computeHitTestRegions(RenderObject root) {
       return;
     }
 
-
     // A painted, non-transparent platform view starts a new group. Everything
     // visited after this point paints on top of it. Unpainted platform views
     // (such as those inside Opacity(0.0)) and platform views that do not
