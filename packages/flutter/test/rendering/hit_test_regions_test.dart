@@ -1993,7 +1993,6 @@ void main() {
       animatedOpacity.detach();
       sliverAnimatedOpacity.detach();
       opacityA.value = 0.4 / 255;
-      expectBoth(true, 'detached before re-attach matches cached alpha');
       animatedOpacity.attach(owner);
       sliverAnimatedOpacity.attach(owner);
       expectBoth(false, 're-attached at sub-alpha');

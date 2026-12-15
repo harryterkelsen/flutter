@@ -300,8 +300,8 @@ void attachHitTestRegionsToScene(ui.Scene scene, Float64List? regions) {
 
 /// The hit-test regions collected for a single [PlatformViewRenderBox].
 ///
-/// One group is created for every non-empty, non-transparent platform view
-/// encountered during the paint-order walk in [computeHitTestRegions].
+/// One group is created for every painted, non-empty, non-transparent platform
+/// view encountered during the paint-order walk in [computeHitTestRegions].
 ///
 /// * `viewId` is the [PlatformViewController.viewId] of the platform view, so
 ///   the engine can tell which platform view the regions sit on top of.
@@ -583,8 +583,9 @@ Float64List _encodeHitTestRegionGroups(List<_PlatformViewHitTestGroup> groups) {
 ///   pixels when [root] is a [RenderView]). Two clips are tracked separately:
 ///   * A paint clip accumulated from [RenderObject.describeApproximatePaintClip]
 ///     (except for the children of a [RenderViewportBase], which are clipped to
-///     the viewport's bounds), which clips both platform views and claimed
-///     Flutter rectangles.
+///     the viewport's bounds unless [RenderViewportBase.clipBehavior] is
+///     [Clip.none]), which clips both platform views and claimed Flutter
+///     rectangles.
 ///   * A hit-test clip accumulated from each ancestor [RenderBox]'s bounds,
 ///     matching [RenderBox.hitTest]'s `size.contains(position)` check. This
 ///     clips claimed Flutter rectangles (so content overflowing a non-clipping
@@ -640,8 +641,8 @@ Float64List _encodeHitTestRegionGroups(List<_PlatformViewHitTestGroup> groups) {
 /// A group with `rectCount == 0` means the platform view is present but no
 /// Flutter content claims pointer events on top of it.
 ///
-/// Returns `null` if no non-transparent [PlatformViewRenderBox] with a
-/// non-empty size is encountered during the walk.
+/// Returns `null` if no painted, non-transparent [PlatformViewRenderBox] with
+/// a non-empty size is encountered during the walk.
 @internal
 Float64List? computeHitTestRegions(RenderObject root) {
   final groups = <_PlatformViewHitTestGroup>[];

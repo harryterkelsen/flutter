@@ -61,9 +61,6 @@ const String listItemViewType = 'hit-test-proxy-list-item';
 @visibleForTesting
 const Key bottomSheetKey = ValueKey<String>('bottom-sheet');
 
-/// Key of the [DropdownButton] painted over PV1.
-const Key dropdownKey = ValueKey<String>('dropdown');
-
 /// Values of the [DropdownButton] painted over PV1.
 const List<String> dropdownValues = <String>['One', 'Two', 'Three'];
 
@@ -375,7 +372,6 @@ class HitTestProxyApp extends StatelessWidget {
                     valueListenable: dropdownValue,
                     builder: (BuildContext context, String value, Widget? _) {
                       return DropdownButton<String>(
-                        key: dropdownKey,
                         value: value,
                         // The button shows different text than the menu items,
                         // so that finding an item's text finds the menu item.
@@ -405,6 +401,7 @@ class HitTestProxyApp extends StatelessWidget {
 /// with a floating action button over a later item.
 @visibleForTesting
 class ScrolledIFrameListApp extends StatefulWidget {
+  /// Creates a [ScrolledIFrameListApp].
   const ScrolledIFrameListApp({super.key});
 
   @override

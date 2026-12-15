@@ -18,19 +18,19 @@ void main() {
     await tester.pumpAndSettle();
   }
 
-  /// A point over PV1 that the overlays opened by the scenarios below leave
-  /// uncovered, so that a click there lands on their modal barrier.
+  // A point over PV1 that the overlays opened by the scenarios below leave
+  // uncovered, so that a click there lands on their modal barrier.
   const barrierPoint = Offset(20, 20);
 
-  /// Lets browser pointer events reach the app, not just the test binding,
-  /// for the rest of the current test.
+  // Lets browser pointer events reach the app, not just the test binding,
+  // for the rest of the current test.
   void propagateBrowserPointerEvents() {
     binding.shouldPropagateDevicePointerEvents = true;
     addTearDown(() => binding.shouldPropagateDevicePointerEvents = false);
   }
 
-  /// Starts the app with the full-screen PV1, and checks that a real click on
-  /// PV1 reaches it while nothing is painted over it.
+  // Starts the app with the full-screen PV1, and checks that a real click on
+  // PV1 reaches it while nothing is painted over it.
   Future<void> startPv1App(WidgetTester tester) async {
     propagateBrowserPointerEvents();
 

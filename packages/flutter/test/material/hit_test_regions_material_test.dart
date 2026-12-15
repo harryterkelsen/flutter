@@ -123,16 +123,23 @@ void Function(WidgetTester, List<_HitTestRegionGroup>) _expectRegionsSpanning(Fi
   };
 }
 
-typedef _MaterialScenario = ({
-  String description,
-  Widget Function() body,
-  PreferredSizeWidget Function()? appBar,
-  bool floatingActionButton,
-  Future<void> Function(WidgetTester tester)? open,
-  void Function(WidgetTester tester, List<_HitTestRegionGroup> groups) verify,
-});
+class _MaterialScenario {
+  const _MaterialScenario({
+    required this.description,
+    required this.body,
+    required this.verify,
+    this.appBar,
+    this.floatingActionButton = false,
+    this.open,
+  });
 
-final GlobalKey _bodyKey = GlobalKey();
+  final String description;
+  final Widget Function() body;
+  final PreferredSizeWidget Function()? appBar;
+  final bool floatingActionButton;
+  final Future<void> Function(WidgetTester tester, BuildContext context)? open;
+  final void Function(WidgetTester tester, List<_HitTestRegionGroup> groups) verify;
+}
 
 // Hit-test proxies matter on the web, where desktop browsers are the most
 // common hosts of platform views such as iframes.
@@ -141,8 +148,12 @@ const TargetPlatformVariant _desktopPlatforms = TargetPlatformVariant(<TargetPla
   TargetPlatform.macOS,
 });
 
-Future<void> _openFromBody(WidgetTester tester, void Function(BuildContext context) open) async {
-  open(_bodyKey.currentContext!);
+Future<void> _openFromBody(
+  WidgetTester tester,
+  BuildContext context,
+  void Function(BuildContext context) open,
+) async {
+  open(context);
   await tester.pumpAndSettle();
 }
 
@@ -156,29 +167,23 @@ Widget _overPlatformView(Widget child) {
 }
 
 final List<_MaterialScenario> _scenarios = <_MaterialScenario>[
-  (
+  _MaterialScenario(
     description: 'platform view filling the body below an app bar has no regions',
     body: () => _buildPlatformView(1),
     appBar: () => AppBar(title: const Text('title')),
-    floatingActionButton: false,
-    open: null,
     verify: _expectNoRegions,
   ),
-  (
+  _MaterialScenario(
     description: 'button positioned over the platform view claims exactly the button rect',
     body: () => _overPlatformView(ElevatedButton(onPressed: () {}, child: const Text('over'))),
-    appBar: null,
-    floatingActionButton: false,
-    open: null,
     verify: _expectRegionsSpanning(find.byType(ElevatedButton)),
   ),
-  (
+  _MaterialScenario(
     description: 'showDialog barrier covers the platform view',
     body: () => _buildPlatformView(1),
-    appBar: null,
-    floatingActionButton: false,
-    open: (WidgetTester tester) => _openFromBody(
+    open: (WidgetTester tester, BuildContext context) => _openFromBody(
       tester,
+      context,
       (BuildContext context) => showDialog<void>(
         context: context,
         builder: (_) => const AlertDialog(title: Text('dialog')),
@@ -186,13 +191,12 @@ final List<_MaterialScenario> _scenarios = <_MaterialScenario>[
     ),
     verify: _expectFullyCovered,
   ),
-  (
+  _MaterialScenario(
     description: 'non-dismissible showDialog barrier covers the platform view',
     body: () => _buildPlatformView(1),
-    appBar: null,
-    floatingActionButton: false,
-    open: (WidgetTester tester) => _openFromBody(
+    open: (WidgetTester tester, BuildContext context) => _openFromBody(
       tester,
+      context,
       (BuildContext context) => showDialog<void>(
         context: context,
         barrierDismissible: false,
@@ -201,13 +205,12 @@ final List<_MaterialScenario> _scenarios = <_MaterialScenario>[
     ),
     verify: _expectFullyCovered,
   ),
-  (
+  _MaterialScenario(
     description: 'showGeneralDialog barrier covers the platform view',
     body: () => _buildPlatformView(1),
-    appBar: null,
-    floatingActionButton: false,
-    open: (WidgetTester tester) => _openFromBody(
+    open: (WidgetTester tester, BuildContext context) => _openFromBody(
       tester,
+      context,
       (BuildContext context) => showGeneralDialog<void>(
         context: context,
         barrierDismissible: true,
@@ -218,25 +221,23 @@ final List<_MaterialScenario> _scenarios = <_MaterialScenario>[
     ),
     verify: _expectFullyCovered,
   ),
-  (
+  _MaterialScenario(
     description: 'showModalBottomSheet barrier covers the platform view',
     body: () => _buildPlatformView(1),
-    appBar: null,
-    floatingActionButton: false,
-    open: (WidgetTester tester) => _openFromBody(
+    open: (WidgetTester tester, BuildContext context) => _openFromBody(
       tester,
+      context,
       (BuildContext context) =>
           showModalBottomSheet<void>(context: context, builder: (_) => const SizedBox(height: 200)),
     ),
     verify: _expectFullyCovered,
   ),
-  (
+  _MaterialScenario(
     description: 'showMenu barrier covers the platform view',
     body: () => _buildPlatformView(1),
-    appBar: null,
-    floatingActionButton: false,
-    open: (WidgetTester tester) => _openFromBody(
+    open: (WidgetTester tester, BuildContext context) => _openFromBody(
       tester,
+      context,
       (BuildContext context) => showMenu<int>(
         context: context,
         position: const RelativeRect.fromLTRB(100, 100, 100, 100),
@@ -245,7 +246,7 @@ final List<_MaterialScenario> _scenarios = <_MaterialScenario>[
     ),
     verify: _expectFullyCovered,
   ),
-  (
+  _MaterialScenario(
     description: 'open DropdownButton barrier covers the platform view',
     body: () => _overPlatformView(
       DropdownButton<int>(
@@ -257,15 +258,13 @@ final List<_MaterialScenario> _scenarios = <_MaterialScenario>[
         ],
       ),
     ),
-    appBar: null,
-    floatingActionButton: false,
-    open: (WidgetTester tester) async {
+    open: (WidgetTester tester, BuildContext _) async {
       await tester.tap(find.text('one'));
       await tester.pumpAndSettle();
     },
     verify: _expectFullyCovered,
   ),
-  (
+  _MaterialScenario(
     description: 'open DropdownMenu claims the field and menu rects without a barrier',
     body: () => _overPlatformView(
       const DropdownMenu<int>(
@@ -276,9 +275,7 @@ final List<_MaterialScenario> _scenarios = <_MaterialScenario>[
         ],
       ),
     ),
-    appBar: null,
-    floatingActionButton: false,
-    open: (WidgetTester tester) async {
+    open: (WidgetTester tester, BuildContext _) async {
       await tester.tap(find.byType(DropdownMenu<int>));
       await tester.pumpAndSettle();
     },
@@ -314,7 +311,7 @@ final List<_MaterialScenario> _scenarios = <_MaterialScenario>[
       expect(bounds.bottom, lessThan(platformViewRect.bottom));
     },
   ),
-  (
+  _MaterialScenario(
     description: 'Tooltip shown over the platform view ignores pointers and has no regions',
     body: () => _buildPlatformView(1),
     appBar: () => AppBar(
@@ -326,8 +323,7 @@ final List<_MaterialScenario> _scenarios = <_MaterialScenario>[
         ),
       ],
     ),
-    floatingActionButton: false,
-    open: (WidgetTester tester) async {
+    open: (WidgetTester tester, BuildContext _) async {
       final TestGesture gesture = await tester.createGesture(kind: PointerDeviceKind.mouse);
       await gesture.addPointer(location: Offset.zero);
       addTearDown(gesture.removePointer);
@@ -337,13 +333,11 @@ final List<_MaterialScenario> _scenarios = <_MaterialScenario>[
     },
     verify: _expectNoRegions,
   ),
-  (
+  _MaterialScenario(
     description: 'SnackBar over the platform view claims exactly the snack bar rect',
     body: () => _buildPlatformView(1),
-    appBar: null,
-    floatingActionButton: false,
-    open: (WidgetTester tester) async {
-      ScaffoldMessenger.of(_bodyKey.currentContext!).showSnackBar(
+    open: (WidgetTester tester, BuildContext context) async {
+      ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content: const Text('saved'),
           action: SnackBarAction(label: 'UNDO', onPressed: () {}),
@@ -353,7 +347,7 @@ final List<_MaterialScenario> _scenarios = <_MaterialScenario>[
     },
     verify: _expectRegionsSpanning(find.byType(SnackBar)),
   ),
-  (
+  _MaterialScenario(
     description: 'IgnorePointer overlay over the platform view has no regions',
     body: () => Stack(
       children: <Widget>[
@@ -363,12 +357,9 @@ final List<_MaterialScenario> _scenarios = <_MaterialScenario>[
         ),
       ],
     ),
-    appBar: null,
-    floatingActionButton: false,
-    open: null,
     verify: _expectNoRegions,
   ),
-  (
+  _MaterialScenario(
     description: 'floating action button over a scrolled list of platform views claims only in the topmost platform view group',
     body: () => ListView.builder(
       itemExtent: 300,
@@ -376,9 +367,8 @@ final List<_MaterialScenario> _scenarios = <_MaterialScenario>[
       itemBuilder: (_, int index) =>
           Padding(padding: const EdgeInsets.all(8), child: _buildPlatformView(index + 1)),
     ),
-    appBar: null,
     floatingActionButton: true,
-    open: (WidgetTester tester) async {
+    open: (WidgetTester tester, BuildContext _) async {
       tester.state<ScrollableState>(find.byType(Scrollable)).position.jumpTo(150);
       await tester.pump();
     },
@@ -407,6 +397,7 @@ void main() {
     testWidgets(scenario.description, (WidgetTester tester) async {
       _enableHitTestRegions(tester);
       final Float64List? Function() lastAttachedRegions = _captureAttachedRegions();
+      final GlobalKey bodyKey = GlobalKey();
 
       await tester.pumpWidget(
         MaterialApp(
@@ -415,11 +406,11 @@ void main() {
             floatingActionButton: scenario.floatingActionButton
                 ? FloatingActionButton(onPressed: () {}, child: const Icon(Icons.add))
                 : null,
-            body: SizedBox.expand(key: _bodyKey, child: scenario.body()),
+            body: SizedBox.expand(key: bodyKey, child: scenario.body()),
           ),
         ),
       );
-      await scenario.open?.call(tester);
+      await scenario.open?.call(tester, bodyKey.currentContext!);
 
       scenario.verify(tester, _lastGroups());
       // The scene rendered for the Material app carries the same payload.
@@ -521,16 +512,18 @@ void main() {
     ) async {
       _enableHitTestRegions(tester);
       final Float64List? Function() lastAttachedRegions = _captureAttachedRegions();
+      final GlobalKey bodyKey = GlobalKey();
 
       await tester.pumpWidget(
         MaterialApp(
           home: Scaffold(
-            body: SizedBox.expand(key: _bodyKey, child: _buildPlatformView(1)),
+            body: SizedBox.expand(key: bodyKey, child: _buildPlatformView(1)),
           ),
         ),
       );
       await _openFromBody(
         tester,
+        bodyKey.currentContext!,
         (BuildContext context) => showDialog<void>(
           context: context,
           builder: (_) => const AlertDialog(title: Text('dialog')),
