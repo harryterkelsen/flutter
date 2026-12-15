@@ -13,8 +13,8 @@ import 'package:ui/ui.dart' as ui;
 typedef _HitTestProxy = ({DomElement element, List<ui.Rect> rects, double devicePixelRatio});
 
 /// Cached merged hit-test rects per present platform view ID alongside the
-/// ordered IDs of known platform views in the composition they were computed
-/// for.
+/// ordered IDs of known visible platform views in the composition they were
+/// computed for.
 typedef _MergedHitTestRectsCache = ({List<int> viewIds, Map<int, List<ui.Rect>> rects});
 
 /// This composites HTML views into the [ui.Scene].
@@ -718,22 +718,27 @@ class PlatformViewEmbedder {
       }
     }
     Set<int>? invisibleProxyViewIds;
-    for (final CompositionEntity entity in composition.entities) {
-      if (entity is CompositionHitTestProxy) {
-        // A view can still carry a proxy here if it was disposed and recreated
-        // with `isVisible: false` while `await rasterizer.rasterize(...)` ran
-        // (leaving `knowsViewId` true so it is not in `invalidViewIds`). Prune
-        // only its proxy below so the surviving invisible view stays mounted.
-        if ((invalidViewIds == null || !invalidViewIds.contains(entity.viewId)) &&
-            viewManager.isInvisible(entity.viewId)) {
-          (invisibleProxyViewIds ??= <int>{}).add(entity.viewId);
-        } else if (indexMap == null &&
-            _hitTestProxies[entity.viewId]?.element.parentNode != sceneHost) {
-          // A hit-test proxy element can be missing from sceneHost even when
-          // the composition order stays the same (for example, if it was
-          // detached outside the embedder). Keep the canvas indices and
-          // reconcile the DOM.
-          indexMap = List<int>.generate(composition.entities.length, (int index) => index);
+    if (hasPlatformViews && _hitTestRegionGroups.isNotEmpty) {
+      final List<CompositionEntity> entities = composition.entities;
+      for (var i = 0; i < entities.length; i++) {
+        final CompositionEntity entity = entities[i];
+        if (entity is CompositionHitTestProxy) {
+          // A view can still carry a proxy here if it was disposed and
+          // recreated with `isVisible: false` while
+          // `await rasterizer.rasterize(...)` ran (leaving `knowsViewId` true
+          // so it is not in `invalidViewIds`). Prune only its proxy below so
+          // the surviving invisible view stays mounted.
+          if ((invalidViewIds == null || !invalidViewIds.contains(entity.viewId)) &&
+              viewManager.isInvisible(entity.viewId)) {
+            (invisibleProxyViewIds ??= <int>{}).add(entity.viewId);
+          } else if (indexMap == null &&
+              _hitTestProxies[entity.viewId]?.element.parentNode != sceneHost) {
+            // A hit-test proxy element can be missing from sceneHost even when
+            // the composition order stays the same (for example, if it was
+            // detached outside the embedder). Keep the canvas indices and
+            // reconcile the DOM.
+            indexMap = List<int>.generate(entities.length, (int index) => index);
+          }
         }
       }
     }

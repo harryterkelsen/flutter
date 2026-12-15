@@ -15,8 +15,8 @@
 /// are attached to through [registerAttachedPlatformView] and
 /// [unregisterAttachedPlatformView], and [RenderView.compositeFrame] calls
 /// [flushViewHitTestRegions] after building each view's scene. The render tree
-/// of a pipeline owner without interceptable platform views attached is never
-/// walked.
+/// of a pipeline owner without visible, interceptable platform views attached
+/// is never walked.
 ///
 /// @docImport 'package:flutter/services.dart';
 /// @docImport 'package:flutter/widgets.dart';

@@ -1347,7 +1347,6 @@ void main() {
       addTearDown(() => debugAttachHitTestRegionsToSceneOverride = null);
 
       const claim = Rect.fromLTWH(10, 20, 100, 50);
-      final PlatformViewRenderBox pv1 = _platformView(1);
       final ignorer = RenderIgnorePointer(ignoring: false, child: _hitTarget());
       final absorber = RenderAbsorbPointer(absorbing: false, child: ignorer);
       final sliverIgnorer = RenderSliverIgnorePointer(ignoring: false);
@@ -1382,6 +1381,7 @@ void main() {
       expect(visualUpdates, 3);
       invisibleIds.add(1);
 
+      final PlatformViewRenderBox pv1 = _platformView(1);
       final RenderStack root = _stack(<RenderBox>[
         _at(const Rect.fromLTWH(0, 0, 300, 300), pv1),
         _at(claim, _hitTarget()),
@@ -1396,9 +1396,8 @@ void main() {
       ]);
 
       // The platform view is opaque and attached, but marked invisible, so
-      // hasAttachedPlatformViews returns false, hit-test mutators do not
-      // request visual updates, and flushHitTestRegions / compositeFrame pay
-      // zero walk cost and attach null.
+      // hasAttachedPlatformViews returns false and flushHitTestRegions /
+      // compositeFrame pay zero walk cost and attach null.
       expect(attachedPlatformViewsFor(owner), <PlatformViewRenderBox>[pv1]);
       expect(hasAttachedPlatformViews(owner), isFalse);
 
