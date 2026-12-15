@@ -664,7 +664,6 @@ void main() {
         },
       );
     }
->>>>>>> 81fc29b5 (test: pin sliver paint-order culling, SliverIgnorePointer update gating and flag restoration)
   });
 
   testWidgets('platform view in a sliver scrolled out of view starts no group', (
