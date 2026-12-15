@@ -2523,6 +2523,236 @@ void main() {
         );
       }
     });
+
+    test(
+      'platform views with edge-touching, zero-area, or nested disjoint paint clips emit no group',
+      () {
+        final cases = <({String description, Rect container, RenderBox Function(RenderBox) wrap})>[
+          (
+            description: 'right-edge-touching RenderClipRect',
+            container: const Rect.fromLTWH(0, 0, 100, 100),
+            wrap: (RenderBox child) => RenderClipRect(
+              child: RenderTransform(transform: Matrix4.translationValues(100, 0, 0), child: child),
+            ),
+          ),
+          (
+            description: 'bottom-edge-touching RenderClipRect',
+            container: const Rect.fromLTWH(0, 0, 100, 100),
+            wrap: (RenderBox child) => RenderClipRect(
+              child: RenderTransform(transform: Matrix4.translationValues(0, 100, 0), child: child),
+            ),
+          ),
+          (
+            description: 'corner-touching RenderClipRect',
+            container: const Rect.fromLTWH(0, 0, 100, 100),
+            wrap: (RenderBox child) => RenderClipRect(
+              child: RenderTransform(
+                transform: Matrix4.translationValues(100, 100, 0),
+                child: child,
+              ),
+            ),
+          ),
+          (
+            description: 'zero-width RenderClipRect',
+            container: const Rect.fromLTWH(50, 50, 0, 100),
+            wrap: (RenderBox child) =>
+                RenderClipRect(child: _overflowBox(100, 100, child)),
+          ),
+          (
+            description: 'rotated zero-width RenderClipRect',
+            container: const Rect.fromLTWH(100, 100, 0, 100),
+            wrap: (RenderBox child) => RenderTransform(
+              transform: Matrix4.rotationZ(math.pi / 4),
+              child: RenderClipRect(child: _overflowBox(100, 100, child)),
+            ),
+          ),
+          (
+            description: 'nested disjoint RenderClipRects individually overlapping platform view',
+            container: const Rect.fromLTWH(0, 0, 80, 100),
+            wrap: (RenderBox child) => RenderClipRect(
+              child: RenderTransform(
+                transform: Matrix4.translationValues(120, 0, 0),
+                child: RenderClipRect(
+                  child: RenderTransform(
+                    transform: Matrix4.translationValues(-120, 0, 0),
+                    child: _overflowBox(250, 100, child),
+                  ),
+                ),
+              ),
+            ),
+          ),
+          (
+            description:
+                'nested edge-touching RenderClipRects individually overlapping platform view',
+            container: const Rect.fromLTWH(0, 0, 100, 100),
+            wrap: (RenderBox child) => RenderClipRect(
+              child: RenderTransform(
+                transform: Matrix4.translationValues(100, 0, 0),
+                child: RenderClipRect(
+                  child: RenderTransform(
+                    transform: Matrix4.translationValues(-50, 0, 0),
+                    child: child,
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ];
+
+        for (final testCase in cases) {
+          final RenderStack root = _stack(<RenderBox>[
+            _at(testCase.container, testCase.wrap(_platformView(1))),
+            _at(const Rect.fromLTWH(0, 0, 300, 300), _hitTarget()),
+          ]);
+          expect(regionsFor(root), isNull, reason: testCase.description);
+          expect(
+            computeHitTestRegions(binding.renderView, enableEarlyStop: false),
+            isNull,
+            reason: testCase.description,
+          );
+        }
+      },
+    );
+
+    test('platform views under a disjoint non-clipping RenderBox hit clip still emit groups', () {
+      const outerClaim = Rect.fromLTWH(160, 20, 40, 40);
+      final cases = <({String description, RenderBox Function(RenderBox) wrap})>[
+        (
+          description: 'RenderClipRect with Clip.none',
+          wrap: (RenderBox child) => RenderClipRect(
+            clipBehavior: Clip.none,
+            child: RenderTransform(transform: Matrix4.translationValues(150, 0, 0), child: child),
+          ),
+        ),
+        (
+          description: 'RenderStack with Clip.none',
+          wrap: (RenderBox child) => _stack(<RenderBox>[
+            _at(const Rect.fromLTWH(150, 0, 100, 100), child),
+          ], clipBehavior: Clip.none),
+        ),
+      ];
+
+      final Float64List expected = _payload(<int, List<Rect>>{
+        1: <Rect>[outerClaim],
+      });
+      for (final testCase in cases) {
+        final RenderStack root = _stack(<RenderBox>[
+          _at(
+            const Rect.fromLTWH(0, 0, 100, 100),
+            testCase.wrap(
+              _stack(<RenderBox>[
+                _at(const Rect.fromLTWH(0, 0, 100, 100), _platformView(1)),
+                // Inside the disjoint ancestor hit bounds, so this target must
+                // not claim even though it overlaps the platform view.
+                _at(const Rect.fromLTWH(0, 0, 100, 100), _hitTarget()),
+              ], clipBehavior: Clip.none),
+            ),
+          ),
+          _at(outerClaim, _hitTarget()),
+        ]);
+
+        expect(regionsFor(root), expected, reason: testCase.description);
+        expect(
+          computeHitTestRegions(binding.renderView, enableEarlyStop: false),
+          expected,
+          reason: testCase.description,
+        );
+      }
+    });
+
+    test('non-finite and infinite-edge paint clips handle platform views according to intersection validity', () {
+      binding.renderView.configuration = _viewConfiguration(devicePixelRatio: 2.0);
+      final skippedCases = <({String description, Matrix4 transform, Rect box, Rect clipRect})>[
+        (
+          description: 'NaN left paint clip',
+          transform: Matrix4.identity(),
+          box: const Rect.fromLTWH(0, 0, 200, 150),
+          clipRect: const Rect.fromLTRB(double.nan, 0, 100, 40),
+        ),
+        (
+          description: 'NaN right paint clip under rotation',
+          transform: Matrix4.rotationZ(math.pi / 4),
+          box: const Rect.fromLTWH(100, 100, 100, 100),
+          clipRect: const Rect.fromLTRB(0, 0, double.nan, 40),
+        ),
+        (
+          description: 'NaN bottom paint clip under rotation',
+          transform: Matrix4.rotationZ(math.pi / 4),
+          box: const Rect.fromLTWH(0, 0, 100, 100),
+          clipRect: const Rect.fromLTRB(0, 0, 40, double.nan),
+        ),
+        (
+          description: 'disjoint positive-infinity paint clip',
+          transform: Matrix4.identity(),
+          box: const Rect.fromLTWH(0, 0, 100, 100),
+          clipRect: const Rect.fromLTRB(500, 0, double.infinity, 200),
+        ),
+        (
+          description: 'disjoint negative-infinity paint clip',
+          transform: Matrix4.identity(),
+          box: const Rect.fromLTWH(0, 0, 100, 100),
+          clipRect: const Rect.fromLTRB(double.negativeInfinity, 0, -50, 200),
+        ),
+      ];
+
+      for (final testCase in skippedCases) {
+        final RenderStack root = _stack(<RenderBox>[
+          _at(
+            testCase.box,
+            RenderTransform(
+              transform: testCase.transform,
+              child: _TestClipRectBox(clipRect: testCase.clipRect, child: _platformView(1)),
+            ),
+          ),
+          _at(const Rect.fromLTWH(0, 0, 300, 300), _hitTarget()),
+        ]);
+        expect(regionsFor(root), isNull, reason: testCase.description);
+        expect(
+          computeHitTestRegions(binding.renderView, enableEarlyStop: false),
+          isNull,
+          reason: testCase.description,
+        );
+      }
+
+      const overlay = Rect.fromLTWH(20, 20, 40, 40);
+      final keptCases = <({String description, Rect clipRect})>[
+        (
+          description: 'overlapping positive-infinity right paint clip',
+          clipRect: const Rect.fromLTRB(0, 0, double.infinity, 200),
+        ),
+        (
+          description: 'overlapping negative-infinity left paint clip',
+          clipRect: const Rect.fromLTRB(double.negativeInfinity, 0, 200, 200),
+        ),
+        (
+          description: 'overlapping negative-infinity top paint clip',
+          clipRect: const Rect.fromLTRB(0, double.negativeInfinity, 200, 200),
+        ),
+        (
+          description: 'finite paint clip overflowing to infinity under DPR',
+          clipRect: const Rect.fromLTRB(0, 0, 1e308, 200),
+        ),
+      ];
+      final Float64List expectedKept = _payload(<int, List<Rect>>{
+        1: <Rect>[overlay],
+      }, scale: 2.0);
+
+      for (final testCase in keptCases) {
+        final RenderStack root = _stack(<RenderBox>[
+          _at(
+            const Rect.fromLTWH(0, 0, 100, 100),
+            _TestClipRectBox(clipRect: testCase.clipRect, child: _platformView(1)),
+          ),
+          _at(overlay, _hitTarget()),
+        ]);
+        expect(regionsFor(root), expectedKept, reason: testCase.description);
+        expect(
+          computeHitTestRegions(binding.renderView, enableEarlyStop: false),
+          expectedKept,
+          reason: testCase.description,
+        );
+      }
+    });
   });
 
   group('claim rules', () {
@@ -2919,6 +3149,85 @@ void main() {
           3: [claimOverPv3],
         }),
       );
+    });
+
+    test('post-order claimers wrapping a paint-clipped platform view start no group and preserve '
+        'earlier attribution and coverage', () {
+      RenderBox clippedOutPlatformView(int viewId) => RenderClipRect(
+        child: RenderTransform(
+          transform: Matrix4.translationValues(200, 200, 0),
+          child: _platformView(viewId),
+        ),
+      );
+
+      final wrappers = <({String description, RenderBox Function(RenderBox child) wrap})>[
+        (
+          description: 'RenderAbsorbPointer',
+          wrap: (RenderBox child) => RenderAbsorbPointer(child: child),
+        ),
+        (
+          description: 'RenderCustomPaint.foregroundPainter',
+          wrap: (RenderBox child) => RenderCustomPaint(
+            foregroundPainter: const _NullableHitTestPainter(true),
+            child: child,
+          ),
+        ),
+      ];
+
+      const claimerRect = Rect.fromLTWH(20, 20, 100, 100);
+      const barrier = Rect.fromLTWH(0, 0, 250, 250);
+
+      for (final wrapper in wrappers) {
+        // Alone: clipped-out platform view starts no group, so post-order
+        // claimer emits nothing.
+        final RenderStack aloneRoot = _stack(<RenderBox>[
+          _at(claimerRect, wrapper.wrap(clippedOutPlatformView(1))),
+        ]);
+        expect(regionsFor(aloneRoot), isNull, reason: '${wrapper.description} (alone)');
+        expect(
+          computeHitTestRegions(binding.renderView, enableEarlyStop: false),
+          isNull,
+          reason: '${wrapper.description} (alone, no early stop)',
+        );
+
+        // Over a partially covered earlier visible platform view: post-order
+        // claim remains attributed to PV1.
+        final RenderStack attributedRoot = _stack(<RenderBox>[
+          _at(const Rect.fromLTWH(0, 0, 200, 200), _platformView(1)),
+          _at(claimerRect, wrapper.wrap(clippedOutPlatformView(2))),
+        ]);
+        final Float64List expectedAttributed = _payload(<int, List<Rect>>{
+          1: <Rect>[claimerRect],
+        });
+        final Float64List? attributedRegions = regionsFor(attributedRoot);
+        expect(attributedRegions, expectedAttributed, reason: '${wrapper.description} (partial)');
+        _expectByteIdentical(
+          attributedRegions!,
+          computeHitTestRegions(binding.renderView, enableEarlyStop: false)!,
+          reason: '${wrapper.description} (partial parity)',
+        );
+
+        // After a covering barrier over PV1: clipped-out PV2 does not reset
+        // full coverage, so trailing subtrees remain pruned.
+        final trailing = _CountingVisitChildrenBox(child: _hitTarget());
+        final RenderStack coveredRoot = _stack(<RenderBox>[
+          _at(const Rect.fromLTWH(0, 0, 200, 200), _platformView(1)),
+          _at(barrier, _hitTarget()),
+          _at(claimerRect, wrapper.wrap(clippedOutPlatformView(2))),
+          _at(const Rect.fromLTWH(30, 30, 50, 50), trailing),
+        ]);
+        final Float64List expectedCovered = _payload(<int, List<Rect>>{
+          1: <Rect>[barrier],
+        });
+        layout(coveredRoot, phase: EnginePhase.composite);
+        _expectPrunedRegions(
+          binding.renderView,
+          expectedCovered,
+          pruned: <_CountingVisitChildrenBox>[trailing],
+          byteIdentical: true,
+          reason: '${wrapper.description} (covered)',
+        );
+      }
     });
     test('computeHitTestRegions skips invisible platform views while keeping visible siblings', () {
       _setInvisiblePlatformViews(const <int>{2, 4});

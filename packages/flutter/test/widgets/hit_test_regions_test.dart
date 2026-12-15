@@ -2451,6 +2451,123 @@ void main() {
     },
   );
 
+  testWidgets(
+    'platform view clip transitions from clipped-out to visible to clipped-out and unmount clear cached regions',
+    (WidgetTester tester) async {
+      enablePass(tester);
+      final attachedPayloads = <Float64List?>[];
+      debugAttachHitTestRegionsToSceneOverride = (ui.Scene scene, Float64List? regions) {
+        attachedPayloads.add(regions);
+      };
+      addTearDown(() => debugAttachHitTestRegionsToSceneOverride = null);
+
+      const overlay1 = Rect.fromLTWH(20, 20, 40, 40);
+      const overlay2 = Rect.fromLTWH(320, 20, 40, 40);
+
+      Widget buildSingle({required bool mounted, required Offset offset}) {
+        return Directionality(
+          textDirection: TextDirection.ltr,
+          child: Stack(
+            children: <Widget>[
+              if (mounted)
+                Positioned(
+                  left: 0,
+                  top: 0,
+                  width: 100,
+                  height: 100,
+                  child: ClipRect(
+                    child: Transform.translate(offset: offset, child: _platformView(1)),
+                  ),
+                ),
+              Positioned.fromRect(
+                rect: overlay1,
+                child: const Listener(behavior: HitTestBehavior.opaque),
+              ),
+            ],
+          ),
+        );
+      }
+
+      // 1. Starts clipped out: attached, but emits and attaches null.
+      await tester.pumpWidget(buildSingle(mounted: true, offset: const Offset(200, 200)));
+      final PipelineOwner viewOwner = RendererBinding.instance.renderViews.single.owner!;
+      expect(attachedPlatformViewsFor(viewOwner), hasLength(1));
+      expect(_lastPayload(), isNull);
+      expect(attachedPayloads.last, isNull);
+
+      // 2. Transitions clipped-out -> visible: emits group 1 with overlay1.
+      await tester.pumpWidget(buildSingle(mounted: true, offset: Offset.zero));
+      expect(_lastRegions(), <int, Set<Rect>>{
+        1: <Rect>{overlay1},
+      });
+      expect(attachedPayloads.last, isNotNull);
+
+      // 3. Transitions visible -> clipped-out: clears cache and attaches null.
+      await tester.pumpWidget(buildSingle(mounted: true, offset: const Offset(200, 200)));
+      expect(attachedPlatformViewsFor(viewOwner), hasLength(1));
+      expect(_lastPayload(), isNull);
+      expect(attachedPayloads.last, isNull);
+
+      // 4. Unmounts while clipped out: unregisters cleanly with no stale cache.
+      await tester.pumpWidget(buildSingle(mounted: false, offset: const Offset(200, 200)));
+      expect(attachedPlatformViewsFor(viewOwner), isEmpty);
+      expect(_lastPayload(), isNull);
+      expect(attachedPayloads.last, isNull);
+
+      // Repeat with a persistent visible PV1 alongside a toggling PV2 so group
+      // and debug-verifier pairing stays synchronized across all transitions.
+      Widget buildPaired({required bool pv2Mounted, required Offset pv2Offset}) {
+        return Directionality(
+          textDirection: TextDirection.ltr,
+          child: Stack(
+            children: <Widget>[
+              Positioned(left: 0, top: 0, width: 100, height: 100, child: _platformView(1)),
+              Positioned.fromRect(
+                rect: overlay1,
+                child: const Listener(behavior: HitTestBehavior.opaque),
+              ),
+              if (pv2Mounted)
+                Positioned(
+                  left: 300,
+                  top: 0,
+                  width: 100,
+                  height: 100,
+                  child: ClipRect(
+                    child: Transform.translate(offset: pv2Offset, child: _platformView(2)),
+                  ),
+                ),
+              Positioned.fromRect(
+                rect: overlay2,
+                child: const Listener(behavior: HitTestBehavior.opaque),
+              ),
+            ],
+          ),
+        );
+      }
+
+      await tester.pumpWidget(buildPaired(pv2Mounted: true, pv2Offset: const Offset(200, 200)));
+      expect(_lastRegions(), <int, Set<Rect>>{
+        1: <Rect>{overlay1},
+      });
+
+      await tester.pumpWidget(buildPaired(pv2Mounted: true, pv2Offset: Offset.zero));
+      expect(_lastRegions(), <int, Set<Rect>>{
+        1: <Rect>{overlay1},
+        2: <Rect>{overlay2},
+      });
+
+      await tester.pumpWidget(buildPaired(pv2Mounted: true, pv2Offset: const Offset(200, 200)));
+      expect(_lastRegions(), <int, Set<Rect>>{
+        1: <Rect>{overlay1},
+      });
+
+      await tester.pumpWidget(buildPaired(pv2Mounted: false, pv2Offset: const Offset(200, 200)));
+      expect(_lastRegions(), <int, Set<Rect>>{
+        1: <Rect>{overlay1},
+      });
+    },
+  );
+
   // The second call sees the flag that the first call turned on,
   // so only the first call's teardown may decide the final value.
   for (final (String name, void Function(WidgetTester) helper)
