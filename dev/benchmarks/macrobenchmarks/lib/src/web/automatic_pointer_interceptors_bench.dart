@@ -4,8 +4,11 @@
 
 import 'dart:ui_web' as ui_web;
 
+// Automatic pointer interceptors are gated by an @internal feature flag
+// toggled per benchmark.
 // ignore: implementation_imports
 import 'package:flutter/src/foundation/_features.dart';
+import 'package:meta/meta.dart';
 import 'package:web/web.dart' as web;
 
 import 'recorder.dart';
@@ -23,16 +26,19 @@ mixin AutomaticPointerInterceptorsBench on WidgetRecorder {
   @override
   Future<void> setUpAll() async {
     await super.setUpAll();
+    // Toggle the @internal feature flag at runtime for this benchmark.
     // ignore: invalid_use_of_internal_member
-    _previousEnabled = isAutomaticPointerInterceptorsEnabled;
+    _previousEnabled ??= isAutomaticPointerInterceptorsEnabled;
     // ignore: invalid_use_of_internal_member
     isAutomaticPointerInterceptorsEnabled = true;
   }
 
   @override
+  @mustCallSuper
   Future<void> tearDownAll() async {
     final bool? previous = _previousEnabled;
     if (previous != null) {
+      // Restore the @internal feature flag to its pre-benchmark value.
       // ignore: invalid_use_of_internal_member
       isAutomaticPointerInterceptorsEnabled = previous;
       _previousEnabled = null;

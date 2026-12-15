@@ -56,7 +56,7 @@ class _PlatformViewOverM3ComponentsAppState extends State<_PlatformViewOverM3Com
     with SingleTickerProviderStateMixin {
   /// How far the first component list scrolls on each frame, in logical
   /// pixels.
-  static const double _scrollStep = 20;
+  static const double _scrollStep = 20.0;
 
   final ScrollController _controller = ScrollController();
   Ticker? _ticker;
@@ -80,7 +80,7 @@ class _PlatformViewOverM3ComponentsAppState extends State<_PlatformViewOverM3Com
     final ScrollPosition position = _controller.position;
     double next = position.pixels + _scrollStep;
     if (next > position.maxScrollExtent) {
-      next = 0;
+      next = 0.0;
     }
     _controller.jumpTo(next);
   }
