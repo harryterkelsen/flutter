@@ -307,8 +307,10 @@ void attachHitTestRegionsToScene(ui.Scene scene, Float64List? regions) {
 /// ancestor's clip.
 ///
 /// Used by [registerHitTestRegionVisitor] and
-/// [registerPostOrderHitTestRegionVisitor]. Empty, inverted, or non-finite
-/// rectangles are ignored; [Rect.largest] is finite and accepted.
+/// [registerPostOrderHitTestRegionVisitor]. Callbacks must invoke this
+/// synchronously before returning and must not retain it or re-enter
+/// [computeHitTestRegions]. Empty, inverted, or non-finite rectangles are
+/// ignored; [Rect.largest] is finite and accepted.
 @internal
 typedef HitTestRegionVisitor = void Function(Rect localRect);
 
@@ -506,21 +508,6 @@ bool _hitTestsChildrenOutsideBoundsFor(RenderBox node, {required _HitTestRegionH
   };
 }
 
-// Visits the visible sliver children of [parent] in forward or reverse order.
-void _visitVisibleSlivers(
-  ContainerRenderObjectMixin<RenderSliver, ContainerParentDataMixin<RenderSliver>> parent,
-  RenderObjectVisitor visitor, {
-  required bool reverse,
-}) {
-  RenderSliver? child = reverse ? parent.lastChild : parent.firstChild;
-  while (child != null) {
-    if (child.geometry?.visible ?? false) {
-      visitor(child);
-    }
-    child = reverse ? parent.childBefore(child) : parent.childAfter(child);
-  }
-}
-
 /// Whether [node]'s children can receive pointer events at positions outside of
 /// [node]'s bounds.
 @visibleForTesting
@@ -565,8 +552,6 @@ void _visitHitTestRegionsFor(
     case RenderAbsorbPointer(absorbing: true):
     case RenderIgnorePointer(ignoring: true):
       return;
-    default:
-      break;
   }
   if (!node.size.isEmpty &&
       // ignore: invalid_use_of_protected_member
@@ -595,13 +580,28 @@ void _visitPostOrderHitTestRegionsFor(
     return;
   }
   final bool claims = switch (node) {
-    RenderAbsorbPointer() => node.absorbing && !node.size.isEmpty,
+    RenderAbsorbPointer(absorbing: true) => !node.size.isEmpty,
     RenderCustomPaint(:final CustomPainter foregroundPainter) =>
       !node.size.isEmpty && (foregroundPainter.hitTest(node.size.center(Offset.zero)) ?? false),
     _ => false,
   };
   if (claims) {
     visitor(Offset.zero & node.size);
+  }
+}
+
+// Visits the visible sliver children of [parent] in forward or reverse order.
+void _visitVisibleSlivers(
+  ContainerRenderObjectMixin<RenderSliver, ContainerParentDataMixin<RenderSliver>> parent,
+  RenderObjectVisitor visitor, {
+  required bool reverse,
+}) {
+  RenderSliver? child = reverse ? parent.lastChild : parent.firstChild;
+  while (child != null) {
+    if (child.geometry?.visible ?? false) {
+      visitor(child);
+    }
+    child = reverse ? parent.childBefore(child) : parent.childAfter(child);
   }
 }
 
@@ -925,6 +925,7 @@ Float64List? computeHitTestRegions(RenderObject root) {
   var currentTransform = rootTransform;
   Rect? currentPaintClip;
   Rect? currentHitClip;
+  Rect? lastGlobalRect;
   void claimRegion(Rect localRect) {
     // Reject non-finite rects (NaN or infinite edges) and empty/inverted rects
     // up front: an empty or inverted rect's transformed bounding box can be
@@ -938,8 +939,9 @@ Float64List? computeHitTestRegions(RenderObject root) {
     }
     // Map the local rect into the root coordinate space and clip it to what
     // can actually be hit.
-    Rect claimedRect = MatrixUtils.transformRect(currentTransform, localRect);
-    claimedRect = _intersectClip(currentPaintClip, claimedRect);
+    final Rect globalRect = MatrixUtils.transformRect(currentTransform, localRect);
+    lastGlobalRect = globalRect;
+    Rect claimedRect = _intersectClip(currentPaintClip, globalRect);
     claimedRect = _intersectClip(currentHitClip, claimedRect);
     if (!claimedRect.isFinite || claimedRect.isEmpty) {
       return;
@@ -980,10 +982,11 @@ Float64List? computeHitTestRegions(RenderObject root) {
     // neither painted nor hit tested, and computing clips or transforms may
     // read their size or geometry.
     final RenderBox? box = node is RenderBox ? node : null;
-    if (box != null && !box.hasSize) {
-      return;
-    }
-    if (node is RenderSliver && !(node.geometry?.visible ?? false)) {
+    if (box != null) {
+      if (!box.hasSize) {
+        return;
+      }
+    } else if (node is RenderSliver && !(node.geometry?.visible ?? false)) {
       return;
     }
 
@@ -1003,19 +1006,19 @@ Float64List? computeHitTestRegions(RenderObject root) {
     // view overflowing a non-clipping RenderBox ancestor (such as an
     // OverflowBox or Stack with Clip.none) is still visible as a DOM element
     // and receives browser pointer events outside that ancestor's bounds.
-    if (node is PlatformViewRenderBox) {
+    if (box is PlatformViewRenderBox) {
       // ignore: invalid_use_of_protected_member
-      if (!isPainted || !node.hitTestSelf(Offset.zero)) {
+      if (!isPainted || !box.hitTestSelf(Offset.zero)) {
         return;
       }
-      if (!node.size.isEmpty) {
-        final Rect globalRect = MatrixUtils.transformRect(transform, Offset.zero & node.size);
+      if (!box.size.isEmpty) {
+        final Rect globalRect = MatrixUtils.transformRect(transform, Offset.zero & box.size);
         if (!globalRect.isFinite || globalRect.isEmpty) {
           return;
         }
         final Rect platformViewRect = _intersectClip(paintClip, globalRect);
         groups.add((
-          viewId: node.controller.viewId,
+          viewId: box.controller.viewId,
           platformViewRect: platformViewRect,
           rects: <Rect>[],
         ));
@@ -1037,11 +1040,19 @@ Float64List? computeHitTestRegions(RenderObject root) {
     // Nothing can cover a platform view until one has been painted, and
     // render objects that pointer events cannot reach never claim a region.
     // Only boxes claim; regions on top of the subtree are claimed below.
+    Rect? globalBounds;
     if (groups.isNotEmpty && canClaim && box != null) {
       currentTransform = transform;
       currentPaintClip = paintClip;
       currentHitClip = hitClip;
+      lastGlobalRect = null;
       _visitHitTestRegionsFor(box, claimRegion, hooks: hooks);
+      // Reuse the transformed box bounds for descendantsHitClip below only
+      // when the default path ran (custom region visitors may report rects
+      // that differ from box.size).
+      if (!_hasVisitRegionsHooks || hooks?.visitHitTestRegions == null) {
+        globalBounds = lastGlobalRect;
+      }
     }
 
     // A box whose hitTest rejects positions outside of its bounds before hit
@@ -1051,11 +1062,11 @@ Float64List? computeHitTestRegions(RenderObject root) {
     // intersecting their own bounds, and skipped when nothing in the subtree
     // can claim or [paintClip]/[hitClip] is already empty.
     var descendantsHitClip = hitClip;
-    bool hasDescendantsHitClip =
-        !childrenCanClaim ||
-        box == null ||
-        (paintClip != null && paintClip.isEmpty) ||
-        (hitClip != null && hitClip.isEmpty);
+    bool needsDescendantsHitClip =
+        childrenCanClaim &&
+        box != null &&
+        (paintClip == null || !paintClip.isEmpty) &&
+        (hitClip == null || !hitClip.isEmpty);
 
     // Descend into the painted children in paint order, accumulating each
     // child's paint transform and clips.
@@ -1066,10 +1077,14 @@ Float64List? computeHitTestRegions(RenderObject root) {
       if (child is RenderBox && !child.hasSize) {
         return;
       }
-      if (!hasDescendantsHitClip && box != null) {
-        hasDescendantsHitClip = true;
+      if (needsDescendantsHitClip && box != null) {
+        needsDescendantsHitClip = false;
         if (!_hitTestsChildrenOutsideBoundsFor(box, hooks: hooks)) {
-          descendantsHitClip = _intersectLocalClip(hitClip, transform, Offset.zero & box.size);
+          descendantsHitClip = globalBounds != null
+              ? _intersectClip(hitClip, globalBounds)
+              : box.size.isEmpty
+              ? Rect.zero
+              : _intersectLocalClip(hitClip, transform, Offset.zero & box.size);
         }
       }
       final Rect? localClip = _paintClipOf(node, child);
