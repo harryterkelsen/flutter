@@ -49,12 +49,12 @@ class _CkCanvasScratchBuffers {
 
   // The array that `getDeviceClipBounds` writes its result into, instead of
   // allocating a new `Int32Array` per call.
-  final JSInt32Array deviceClipBounds = JSInt32Array.withLength(4);
+  final JSInt32Array _deviceClipBounds = JSInt32Array.withLength(4);
 
   // Dart views of the two arrays above, created once so that reading and
   // writing their elements does not go through `toDart` on every call.
   late final Int32List _iRectView = _iRect.toDart;
-  late final Int32List deviceClipBoundsView = deviceClipBounds.toDart;
+  late final Int32List _deviceClipBoundsView = _deviceClipBounds.toDart;
 
   SkFloat32List? _points;
   int _pointsCapacity = 0;
@@ -77,6 +77,11 @@ class _CkCanvasScratchBuffers {
     _iRectView[2] = rect[2];
     _iRectView[3] = rect[3];
     return _iRect;
+  }
+
+  ui.Rect readDeviceClipBounds(SkCanvas skCanvas) {
+    skCanvas.getDeviceClipBoundsIntoJs(_deviceClipBounds);
+    return rectFromSkIRect(_deviceClipBoundsView);
   }
 
   JSFloat32Array _writeRRect(JSFloat32Array target, ui.RRect r) {
@@ -163,7 +168,7 @@ class CkCanvas implements BackendCanvas {
   /// Frees the scratch buffer that [drawPoints] reuses, so that a test can
   /// start without one regardless of what was drawn before it.
   @visibleForTesting
-  static void debugResetScratchBuffers() => _scratch.resetPoints();
+  static void debugResetPointsBuffer() => _scratch.resetPoints();
 
   final SkCanvas _skCanvas;
 
@@ -271,17 +276,7 @@ class CkCanvas implements BackendCanvas {
   }
 
   @override
-  ui.Rect getDestinationClipBounds() {
-    final _CkCanvasScratchBuffers scratch = _scratch;
-    _skCanvas.getDeviceClipBoundsIntoJs(scratch.deviceClipBounds);
-    final Int32List bounds = scratch.deviceClipBoundsView;
-    return ui.Rect.fromLTRB(
-      bounds[0].toDouble(),
-      bounds[1].toDouble(),
-      bounds[2].toDouble(),
-      bounds[3].toDouble(),
-    );
-  }
+  ui.Rect getDestinationClipBounds() => _scratch.readDeviceClipBounds(_skCanvas);
 
   @override
   void clear(ui.Color color) {

@@ -1230,6 +1230,7 @@ extension type MallocObj(JSObject _) implements JSObject {}
 /// `dart2wasm` reads elements as unboxed `double` values without intermediate
 /// `JSNumber` boxing.
 extension type SkFloatArray(JSObject _) implements JSObject {
+  /// Returns the element at [index] as an unboxed `double`.
   external double operator [](int index);
 }
 
@@ -1595,11 +1596,13 @@ extension type SkCanvas(JSObject _) implements JSObject {
   void clipPath(SkPath path, SkClipOp clipOp, bool doAntiAlias) =>
       _clipPath(path, clipOp, doAntiAlias);
 
+  /// Clips the canvas to the rounded rectangle [rrect] using [clipOp].
   @JS('clipRRect')
   external void clipRRectJs(JSFloat32Array rrect, SkClipOp clipOp, bool doAntiAlias);
   void clipRRect(Float32List rrect, SkClipOp clipOp, bool doAntiAlias) =>
       clipRRectJs(rrect.toJS, clipOp, doAntiAlias);
 
+  /// Clips the canvas to [rect] using [clipOp].
   @JS('clipRect')
   external void clipRectJs(JSFloat32Array rect, SkClipOp clipOp, bool doAntiAlias);
   void clipRect(Float32List rect, SkClipOp clipOp, bool doAntiAlias) =>
@@ -1615,6 +1618,8 @@ extension type SkCanvas(JSObject _) implements JSObject {
 
   Int32List getDeviceClipBounds() => _getDeviceClipBounds().toDart;
 
+  /// Draws an arc bounded by [oval] from [startAngleDegrees] by
+  /// [sweepAngleDegrees].
   @JS('drawArc')
   external void drawArcJs(
     JSFloat32Array oval,
@@ -1654,6 +1659,7 @@ extension type SkCanvas(JSObject _) implements JSObject {
   external void drawCircle(double x, double y, double radius, SkPaint paint);
   external void drawColorInt(double color, SkBlendMode blendMode);
 
+  /// Draws the area between [outer] and [inner] rounded rectangles.
   @JS('drawDRRect')
   external void drawDRRectJs(JSFloat32Array outer, JSFloat32Array inner, SkPaint paint);
   void drawDRRect(Float32List outer, Float32List inner, SkPaint paint) =>
@@ -1748,6 +1754,7 @@ extension type SkCanvas(JSObject _) implements JSObject {
 
   external void drawLine(double x1, double y1, double x2, double y2, SkPaint paint);
 
+  /// Draws an oval bounded by [rect].
   @JS('drawOval')
   external void drawOvalJs(JSFloat32Array rect, SkPaint paint);
   void drawOval(Float32List rect, SkPaint paint) => drawOvalJs(rect.toJS, paint);
@@ -1755,15 +1762,18 @@ extension type SkCanvas(JSObject _) implements JSObject {
   external void drawPaint(SkPaint paint);
   external void drawPath(SkPath path, SkPaint paint);
 
+  /// Draws [points] according to [pointMode].
   @JS('drawPoints')
   external void drawPointsJs(SkPointMode pointMode, JSFloat32Array points, SkPaint paint);
   void drawPoints(SkPointMode pointMode, Float32List points, SkPaint paint) =>
       drawPointsJs(pointMode, points.toJS, paint);
 
+  /// Draws the rounded rectangle [rrect].
   @JS('drawRRect')
   external void drawRRectJs(JSFloat32Array rrect, SkPaint paint);
   void drawRRect(Float32List rrect, SkPaint paint) => drawRRectJs(rrect.toJS, paint);
 
+  /// Draws the rectangle [rect].
   @JS('drawRect')
   external void drawRectJs(JSFloat32Array rect, SkPaint paint);
   void drawRect(Float32List rect, SkPaint paint) => drawRectJs(rect.toJS, paint);
@@ -1827,6 +1837,7 @@ extension type SkCanvas(JSObject _) implements JSObject {
   external void scale(double x, double y);
   external void skew(double x, double y);
 
+  /// Concatenates the 4x4 row-major [matrix] onto the current transform.
   @JS('concat')
   external void concatJs(JSFloat32Array matrix);
   void concat(Float32List matrix) => concatJs(matrix.toJS);
@@ -1848,6 +1859,7 @@ extension type SkCanvas(JSObject _) implements JSObject {
     return result;
   }
 
+  /// Returns whether [rect] falls completely outside the current clip.
   @JS('quickReject')
   external bool quickRejectJs(JSFloat32Array rect);
   bool quickReject(Float32List rect) => quickRejectJs(rect.toJS);

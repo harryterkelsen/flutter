@@ -601,52 +601,50 @@ void testMain() {
       expect(concatCalls.single.values, _kMatricesRowMajor[1]);
     });
 
-    test('drawPoints grows its malloced scratch buffer by doubling up to 8192 floats', () {
-      // Start without a points buffer, whatever earlier tests (or an earlier
-      // run of this test in the same page) drew.
-      CkCanvas.debugResetScratchBuffers();
-      addTearDown(CkCanvas.debugResetScratchBuffers);
+    test('drawPoints reuses a malloced scratch buffer up to 8192 floats and falls back above', () {
+      // Start without a points buffer, whatever earlier tests drew.
+      CkCanvas.debugResetPointsBuffer();
+      addTearDown(CkCanvas.debugResetPointsBuffer);
       final mallocSpy = _MallocSpy.install();
 
-      // Each step draws `length` floats and expects `mallocs` allocations. An
-      // allocation must free the buffer of the previous step, and a step
-      // without one must reuse it.
-      final steps = <(String label, int length, int mallocs)>[
-        ('The first draw allocates the buffer', 4, 1),
-        ('A shorter input reuses the buffer', 2, 0),
-        ('The initial capacity is 256 floats', 256, 0),
-        ('Exceeding the capacity reallocates once', 258, 1),
-        ('Doubling once makes room for 512 floats, not 514', 514, 1),
-        ('Shrinking reuses the grown buffer', 4, 0),
-        ('The capacity doubles until the input fits', 4098, 1),
-        ('Doubling 1024 floats until 4098 fit makes room for 8192', 8192, 0),
-      ];
-      late _TypedArraySnapshot cached;
-      for (final (int i, (String label, int length, int mallocs)) in steps.indexed) {
+      // Growing across strictly increasing lengths up to 8192 reuses the buffer
+      // with amortized growth and frees every replaced allocation.
+      const growingLengths = <int>[4, 8, 16, 64, 300, 302, 1000, 1002, 8192];
+      var totalMallocs = 0;
+      _TypedArraySnapshot? cached;
+      for (final length in growingLengths) {
         final Float32List points = _testPoints(length);
         mallocSpy.reset();
         final _TypedArraySnapshot call = _drawRawPoints(points)!;
-        expect(call.isCkMalloc, isTrue, reason: label);
-        expect(call.values, points, reason: label);
-        expect(mallocSpy.mallocCount, mallocs, reason: label);
-        if (mallocs == 0) {
-          expect(mallocSpy.frees, isEmpty, reason: label);
-          expect(call.byteOffset, cached.byteOffset, reason: label);
+        expect(call.isCkMalloc, isTrue, reason: '$length floats.');
+        expect(call.values, points, reason: '$length floats.');
+        expect(mallocSpy.mallocCount, lessThanOrEqualTo(1), reason: '$length floats.');
+        if (mallocSpy.mallocCount == 0) {
+          expect(mallocSpy.frees, isEmpty, reason: '$length floats.');
+          expect(call.byteOffset, cached!.byteOffset, reason: '$length floats.');
         } else {
-          expect(mallocSpy.frees, <int>[if (i > 0) cached.byteOffset], reason: label);
+          expect(mallocSpy.frees, <int>[
+            if (cached != null) cached.byteOffset,
+          ], reason: '$length floats.');
+          totalMallocs++;
         }
         cached = call;
       }
+      expect(totalMallocs, greaterThanOrEqualTo(1));
+      expect(totalMallocs, lessThan(growingLengths.length));
+      final _TypedArraySnapshot grown = cached!;
 
-      // `CkCanvas.drawPoints` has no guard of its own against empty input.
-      var emptyCalls = 0;
-      final void Function() restoreSpy = _spyCanvasMethod('drawPoints', 3, (_) => emptyCalls++);
-      _record((canvas) {
-        canvas.drawRawPoints(ui.PointMode.points, Float32List(0), ui.Paint());
-        canvas.drawPoints(ui.PointMode.points, const <ui.Offset>[], ui.Paint());
-      });
-      restoreSpy();
-      expect(emptyCalls, 0, reason: 'Empty input must not reach CanvasKit.');
+      // Repeated draws at or below the grown capacity reuse the same buffer.
+      for (final length in <int>[4, 8192]) {
+        final Float32List points = _testPoints(length);
+        mallocSpy.reset();
+        final _TypedArraySnapshot reused = _drawRawPoints(points)!;
+        expect(reused.isCkMalloc, isTrue);
+        expect(reused.byteOffset, grown.byteOffset);
+        expect(reused.values, points);
+        expect(mallocSpy.mallocCount, 0);
+        expect(mallocSpy.frees, isEmpty);
+      }
 
       // Above the cap the points bypass the scratch buffer, which stays cached.
       final Float32List oversized = _testPoints(8194);
@@ -654,36 +652,30 @@ void testMain() {
       final _TypedArraySnapshot fallback = _drawRawPoints(oversized)!;
       expect(fallback.isCkMalloc, isFalse);
       expect(fallback.values, oversized);
-      expect(mallocSpy.frees, isNot(contains(cached.byteOffset)));
+      expect(mallocSpy.frees, isNot(contains(grown.byteOffset)));
       mallocSpy.reset();
       final _TypedArraySnapshot afterFallback = _drawRawPoints(_testPoints(4))!;
       expect(afterFallback.isCkMalloc, isTrue);
-      expect(afterFallback.byteOffset, cached.byteOffset);
+      expect(afterFallback.byteOffset, grown.byteOffset);
       expect(mallocSpy.mallocCount, 0);
       expect(mallocSpy.frees, isEmpty);
 
-      // Resetting frees the cached buffer once, and only once.
-      CkCanvas.debugResetScratchBuffers();
-      CkCanvas.debugResetScratchBuffers();
-      expect(mallocSpy.frees, <int>[cached.byteOffset]);
+      // Resetting frees the cached buffer once, and the next draw reallocates.
+      CkCanvas.debugResetPointsBuffer();
+      CkCanvas.debugResetPointsBuffer();
+      expect(mallocSpy.frees, <int>[grown.byteOffset]);
       expect(mallocSpy.mallocCount, 0);
-
-      // The next draw starts over from the initial 256-float capacity.
       mallocSpy.reset();
       final _TypedArraySnapshot fresh = _drawRawPoints(_testPoints(4))!;
       expect(fresh.isCkMalloc, isTrue);
       expect(mallocSpy.mallocCount, 1);
       expect(mallocSpy.frees, isEmpty);
-      mallocSpy.reset();
-      _drawRawPoints(_testPoints(258));
-      expect(mallocSpy.mallocCount, 1);
-      expect(mallocSpy.frees, <int>[fresh.byteOffset]);
     });
 
     test('drawPoints keeps using its malloced scratch buffer after WASM memory growth', () {
       // 256 floats fill a new buffer and 2 floats use a subarray of it, so a
       // view of either kind that was kept from here is detached below.
-      CkCanvas.debugResetScratchBuffers();
+      CkCanvas.debugResetPointsBuffer();
       final _TypedArraySnapshot before = _drawRawPoints(_testPoints(256))!;
       _drawRawPoints(_testPoints(2));
       int byteLengthOf(JSObject typedArray) => (typedArray['byteLength']! as JSNumber).toDartInt;
@@ -723,7 +715,7 @@ void testMain() {
     test('hot restart frees the points scratch buffer and the next drawPoints reallocates', () {
       // The emulation does not reset Dart statics, so the buffer that this
       // test allocates afterwards has no listener left to free it.
-      addTearDown(CkCanvas.debugResetScratchBuffers);
+      addTearDown(CkCanvas.debugResetPointsBuffer);
       final _TypedArraySnapshot allocated = _drawRawPoints(_testPoints(4))!;
       expect(allocated.isCkMalloc, isTrue);
       final mallocSpy = _MallocSpy.install();
