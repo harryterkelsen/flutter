@@ -1350,11 +1350,17 @@ void main() {
       final PlatformViewRenderBox pv1 = _platformView(1);
       final ignorer = RenderIgnorePointer(ignoring: false, child: _hitTarget());
       final absorber = RenderAbsorbPointer(absorbing: false, child: ignorer);
+      final sliverIgnorer = RenderSliverIgnorePointer(ignoring: false);
       var visualUpdates = 0;
       final updateOwner = PipelineOwner(onNeedVisualUpdate: () => visualUpdates += 1);
       final RenderStack updateRoot = _stack(<RenderBox>[
         _at(const Rect.fromLTWH(0, 0, 300, 300), _platformView(1)),
         _at(claim, absorber),
+        RenderViewport(
+          crossAxisDirection: AxisDirection.right,
+          offset: ViewportOffset.zero(),
+          children: <RenderSliver>[sliverIgnorer],
+        ),
       ]);
       updateOwner.rootNode = updateRoot;
       addTearDown(() {
@@ -1365,7 +1371,16 @@ void main() {
       visualUpdates = 0;
       ignorer.ignoring = true;
       absorber.absorbing = true;
+      sliverIgnorer.ignoring = true;
       expect(visualUpdates, 0);
+
+      invisibleIds.remove(1);
+      expect(hasAttachedPlatformViews(updateOwner), isTrue);
+      ignorer.ignoring = false;
+      absorber.absorbing = false;
+      sliverIgnorer.ignoring = false;
+      expect(visualUpdates, 3);
+      invisibleIds.add(1);
 
       final RenderStack root = _stack(<RenderBox>[
         _at(const Rect.fromLTWH(0, 0, 300, 300), pv1),
