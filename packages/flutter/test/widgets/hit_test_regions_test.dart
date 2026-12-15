@@ -700,6 +700,27 @@ void main() {
           expect(_lastPayload(), isNull);
         },
       );
+
+      // Tests for the flag already on before enablePass/configureTestView live
+      // in this group so they share its setUpAll/tearDownAll fixture.
+      testWidgets('$helper restores the initial flag value on teardown', (
+        WidgetTester tester,
+      ) async {
+        final bool initialFlag = isAutomaticPointerInterceptorsEnabled;
+        expect(initialFlag, isTrue);
+        // Registered before the helper's teardown, so it runs after it.
+        addTearDown(() {
+          final bool flagAfterHelper = isAutomaticPointerInterceptorsEnabled;
+          final bool checkAfterHelper = debugCheckHitTestRegions;
+          isAutomaticPointerInterceptorsEnabled = initialFlag;
+          expect(flagAfterHelper, isTrue, reason: 'the helper must restore the initial flag');
+          expect(checkAfterHelper, isFalse, reason: 'the helper must turn the cross-check off');
+        });
+
+        enable(tester);
+        isAutomaticPointerInterceptorsEnabled = false;
+        expect(debugCheckHitTestRegions, isTrue);
+      });
     }
   });
 
@@ -2264,43 +2285,6 @@ void main() {
       expect(_lastPayload(), isNull);
     },
   );
-
-  // Web test shards run many test files in one process, so the helpers must
-  // leave the automatic pointer interceptor flag as they found it instead of
-  // forcing it off.
-  group('with automatic pointer interceptors initially enabled', () {
-    late bool originalFlag;
-    setUpAll(() {
-      originalFlag = isAutomaticPointerInterceptorsEnabled;
-      isAutomaticPointerInterceptorsEnabled = true;
-    });
-    tearDownAll(() {
-      isAutomaticPointerInterceptorsEnabled = originalFlag;
-    });
-
-    for (final (String name, void Function(WidgetTester) helper)
-        in <(String, void Function(WidgetTester))>[
-          ('configureTestView', configureTestView),
-          ('enablePass', enablePass),
-        ]) {
-      testWidgets('$name restores the initial flag value on teardown', (WidgetTester tester) async {
-        final bool initialFlag = isAutomaticPointerInterceptorsEnabled;
-        expect(initialFlag, isTrue);
-        // Registered before the helper's teardown, so it runs after it.
-        addTearDown(() {
-          final bool flagAfterHelper = isAutomaticPointerInterceptorsEnabled;
-          final bool checkAfterHelper = debugCheckHitTestRegions;
-          isAutomaticPointerInterceptorsEnabled = initialFlag;
-          expect(flagAfterHelper, isTrue, reason: 'the helper must restore the initial flag');
-          expect(checkAfterHelper, isFalse, reason: 'the helper must turn the cross-check off');
-        });
-
-        helper(tester);
-        isAutomaticPointerInterceptorsEnabled = false;
-        expect(debugCheckHitTestRegions, isTrue);
-      });
-    }
-  });
 
   // The second call sees the flag that the first call (or the test) turned on,
   // so only the first call's teardown may decide the final value.
