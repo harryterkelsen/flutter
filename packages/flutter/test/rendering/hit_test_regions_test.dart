@@ -1809,6 +1809,15 @@ void main() {
         (0.5 / 255, true),
         (1 / 255, true),
         (1.0, true),
+        // ui.Color.getAlphaFromOpacity clamps out-of-range values to [0.0, 1.0]
+        // (with NaN clamping to 1.0). Alternate false/true so every case crosses
+        // the alpha 0 <-> 255 boundary.
+        (-double.infinity, false),
+        (1.5, true),
+        (-1.0, false),
+        (double.infinity, true),
+        (-0.0, false),
+        (double.nan, true),
       ];
       for (final (double value, bool expectedPaints) in cases) {
         opacityNotifier.value = value;
@@ -1826,91 +1835,28 @@ void main() {
       const boxClaim = Rect.fromLTWH(10, 10, 50, 40);
       const sliverClaim = Rect.fromLTWH(10, 300, 150, 40);
       final opacityNotifier = ValueNotifier<double>(0.4 / 255);
+      final swappedOpacityNotifier = ValueNotifier<double>(0.4 / 255);
       addTearDown(opacityNotifier.dispose);
+      addTearDown(swappedOpacityNotifier.dispose);
       final opacity = Animation<double>.fromValueListenable(opacityNotifier);
+      final swappedOpacity = Animation<double>.fromValueListenable(swappedOpacityNotifier);
 
-      final RenderStack root = _stack(<RenderBox>[
-        _at(const Rect.fromLTWH(0, 0, 800, 600), _platformView(1)),
-        _at(
-          const Rect.fromLTWH(0, 0, 200, 200),
-          RenderAnimatedOpacity(
-            opacity: opacity,
-            child: _stack(<RenderBox>[
-              _at(const Rect.fromLTWH(0, 0, 100, 100), _platformView(2)),
-              _at(boxClaim, _hitTarget()),
-            ]),
-          ),
-        ),
-        _at(
-          const Rect.fromLTWH(0, 200, 800, 400),
-          RenderViewport(
-            crossAxisDirection: AxisDirection.right,
-            offset: ViewportOffset.zero(),
-            children: <RenderSliver>[
-              RenderSliverAnimatedOpacity(
-                opacity: opacity,
-                sliver: _sliver(
-                  200,
-                  _stack(<RenderBox>[
-                    _at(const Rect.fromLTWH(0, 0, 200, 200), _platformView(3)),
-                    _at(const Rect.fromLTWH(10, 100, 150, 40), _hitTarget()),
-                  ]),
-                ),
-              ),
-            ],
-          ),
-        ),
-      ]);
-
-      final Float64List unpaintedExpected = _payload(<(int, List<Rect>)>[
-        (1, <Rect>[boxClaim, sliverClaim]),
-      ]);
-      final Float64List paintedExpected = _payload(<(int, List<Rect>)>[
-        (1, <Rect>[]),
-        (2, <Rect>[boxClaim]),
-        (3, <Rect>[sliverClaim]),
-      ]);
-
-      // Opacities below 0.5 / 255 round to alpha 0, so neither platform view
-      // paints or starts a group, while their hit targets still claim on PV 1.
-      expect(regionsFor(root), unpaintedExpected);
-      expect(computeHitTestRegions(root), unpaintedExpected);
-
-      // Once opacity reaches alpha >= 1, both platform views paint and start
-      // groups that capture their respective hit targets.
-      opacityNotifier.value = 1 / 255;
-      expect(regionsAfterFrame(), paintedExpected);
-
-      opacityNotifier.value = 0.5 / 255;
-      expect(regionsAfterFrame(), paintedExpected);
-
-      opacityNotifier.value = 0.49 / 255;
-      expect(regionsAfterFrame(), unpaintedExpected);
-    });
-
-    test('RenderAnimatedOpacity and RenderSliverAnimatedOpacity clamp out-of-range opacity '
-        'values in paintsChild and hit-test regions', () {
-      const boxClaim = Rect.fromLTWH(10, 10, 50, 40);
-      const sliverClaim = Rect.fromLTWH(10, 300, 150, 40);
-      final opacityNotifier = ValueNotifier<double>(-0.5);
-      addTearDown(opacityNotifier.dispose);
-      final opacity = Animation<double>.fromValueListenable(opacityNotifier);
-
-      final RenderBox boxChild = _stack(<RenderBox>[
-        _at(const Rect.fromLTWH(0, 0, 100, 100), _platformView(2)),
-        _at(boxClaim, _hitTarget()),
-      ]);
-      final RenderSliver sliverChild = _sliver(
-        200,
-        _stack(<RenderBox>[
-          _at(const Rect.fromLTWH(0, 0, 200, 200), _platformView(3)),
-          _at(const Rect.fromLTWH(10, 100, 150, 40), _hitTarget()),
+      final animatedOpacity = RenderAnimatedOpacity(
+        opacity: opacity,
+        child: _stack(<RenderBox>[
+          _at(const Rect.fromLTWH(0, 0, 100, 100), _platformView(2)),
+          _at(boxClaim, _hitTarget()),
         ]),
       );
-      final animatedOpacity = RenderAnimatedOpacity(opacity: opacity, child: boxChild);
       final sliverAnimatedOpacity = RenderSliverAnimatedOpacity(
         opacity: opacity,
-        sliver: sliverChild,
+        sliver: _sliver(
+          200,
+          _stack(<RenderBox>[
+            _at(const Rect.fromLTWH(0, 0, 200, 200), _platformView(3)),
+            _at(const Rect.fromLTWH(10, 100, 150, 40), _hitTarget()),
+          ]),
+        ),
       );
       final RenderStack root = _stack(<RenderBox>[
         _at(const Rect.fromLTWH(0, 0, 800, 600), _platformView(1)),
@@ -1934,34 +1880,35 @@ void main() {
         (3, <Rect>[sliverClaim]),
       ]);
 
+      // Opacities below 0.5 / 255 round to alpha 0, so neither platform view
+      // paints or starts a group, while their hit targets still claim on PV 1.
       expect(regionsFor(root), unpaintedExpected);
+      expect(computeHitTestRegions(root), unpaintedExpected);
 
-      // ui.Color.getAlphaFromOpacity clamps out-of-range values to [0.0, 1.0]
-      // (with NaN clamping to 1.0), so paintsChild and hit-test regions match
-      // paint() for overshooting animations. Alternate false/true so every case
-      // crosses the alpha 0 <-> 255 boundary.
-      const cases = <(double, bool)>[
-        (-double.infinity, false),
-        (1.5, true),
-        (-1.0, false),
-        (double.infinity, true),
-        (-0.0, false),
+      // Once opacity reaches alpha >= 1, both platform views paint and start
+      // groups that capture their respective hit targets. Also verify clamped
+      // out-of-range values (-infinity -> 0, NaN -> 255).
+      const transitions = <(double, bool)>[
+        (1 / 255, true),
+        (0.5 / 255, true),
+        (0.49 / 255, false),
         (double.nan, true),
+        (-double.infinity, false),
+        (1.0, true),
       ];
-      for (final (double value, bool expectedPaints) in cases) {
+      for (final (double value, bool painted) in transitions) {
         opacityNotifier.value = value;
-        expect(animatedOpacity.paintsChild(boxChild), expectedPaints, reason: 'box $value');
-        expect(
-          sliverAnimatedOpacity.paintsChild(sliverChild),
-          expectedPaints,
-          reason: 'sliver $value',
-        );
         expect(
           regionsAfterFrame(),
-          expectedPaints ? paintedExpected : unpaintedExpected,
-          reason: 'regions $value',
+          painted ? paintedExpected : unpaintedExpected,
+          reason: '$value',
         );
       }
+
+      // Swapping the animation on an attached tree updates hit-test regions.
+      animatedOpacity.opacity = swappedOpacity;
+      sliverAnimatedOpacity.opacity = swappedOpacity;
+      expect(regionsAfterFrame(), unpaintedExpected);
     });
 
     test('RenderAnimatedOpacity and RenderSliverAnimatedOpacity refresh paintsChild on '
@@ -2044,39 +1991,6 @@ void main() {
       animatedOpacity.opacity = animationC;
       sliverAnimatedOpacity.opacity = animationC;
       expectBoth(false, 'swapped while detached to 0.0 animationC');
-
-      // Swapping the animation on an attached tree updates hit-test regions.
-      const claim = Rect.fromLTWH(10, 10, 50, 40);
-      final liveOpacityA = ValueNotifier<double>(1.0);
-      final liveOpacityB = ValueNotifier<double>(0.4 / 255);
-      addTearDown(liveOpacityA.dispose);
-      addTearDown(liveOpacityB.dispose);
-      final liveAnimatedOpacity = RenderAnimatedOpacity(
-        opacity: Animation<double>.fromValueListenable(liveOpacityA),
-        child: _stack(<RenderBox>[
-          _at(const Rect.fromLTWH(0, 0, 100, 100), _platformView(2)),
-          _at(claim, _hitTarget()),
-        ]),
-      );
-      final RenderStack root = _stack(<RenderBox>[
-        _at(const Rect.fromLTWH(0, 0, 400, 400), _platformView(1)),
-        _at(const Rect.fromLTWH(0, 0, 200, 200), liveAnimatedOpacity),
-      ]);
-      expect(
-        regionsFor(root),
-        _payload(<(int, List<Rect>)>[
-          (1, <Rect>[]),
-          (2, <Rect>[claim]),
-        ]),
-      );
-
-      liveAnimatedOpacity.opacity = Animation<double>.fromValueListenable(liveOpacityB);
-      expect(
-        regionsAfterFrame(),
-        _payload(<(int, List<Rect>)>[
-          (1, <Rect>[claim]),
-        ]),
-      );
     });
 
     test('sub-alpha animated opacity over a sole platform view or absorbing AbsorbPointer '
