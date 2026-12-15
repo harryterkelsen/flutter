@@ -1388,12 +1388,12 @@ void main() {
       ]);
       final PipelineOwner owner = createViewOwner(root);
 
-      final Float64List expected = _payload(<(int, List<Rect>)>[
-        (1, <Rect>[claim]),
-      ]);
-      final Float64List expectedSwapped = _payload(<(int, List<Rect>)>[
-        (2, <Rect>[claim]),
-      ]);
+      final Float64List expected = _payload(<int, List<Rect>>{
+        1: <Rect>[claim],
+      });
+      final Float64List expectedSwapped = _payload(<int, List<Rect>>{
+        2: <Rect>[claim],
+      });
 
       // The platform view is opaque and attached, but marked invisible, so
       // hasAttachedPlatformViews returns false and flushHitTestRegions /
@@ -1402,7 +1402,7 @@ void main() {
       expect(hasAttachedPlatformViews(owner), isFalse);
 
       FlutterTimeline.debugReset();
-      flushOwner(owner);
+      layoutAndFlushRegions(owner);
       expect(debugLastHitTestRegionsFor(owner), isNull);
       expect(hitTestRegionTimelineCount(), 0);
 
@@ -1419,14 +1419,14 @@ void main() {
       pv1.controller = FakePlatformViewController(2);
       expect(hasAttachedPlatformViews(owner), isTrue);
       FlutterTimeline.debugReset();
-      flushOwner(owner);
+      layoutAndFlushRegions(owner);
       expect(debugLastHitTestRegionsFor(owner), expectedSwapped);
       expect(hitTestRegionTimelineCount(), 1);
 
       pv1.controller = FakePlatformViewController(1);
       expect(hasAttachedPlatformViews(owner), isFalse);
       FlutterTimeline.debugReset();
-      flushOwner(owner);
+      layoutAndFlushRegions(owner);
       expect(debugLastHitTestRegionsFor(owner), isNull);
       expect(hitTestRegionTimelineCount(), 0);
 
@@ -1434,7 +1434,7 @@ void main() {
       invisibleIds.remove(1);
       expect(hasAttachedPlatformViews(owner), isTrue);
       FlutterTimeline.debugReset();
-      flushOwner(owner);
+      layoutAndFlushRegions(owner);
       expect(debugLastHitTestRegionsFor(owner), expected);
       expect(hitTestRegionTimelineCount(), 1);
 
@@ -1442,8 +1442,8 @@ void main() {
       invisibleIds.add(1);
       expect(hasAttachedPlatformViews(owner), isFalse);
       FlutterTimeline.debugReset();
-      flushOwner(owner);
-      flushOwner(owner);
+      layoutAndFlushRegions(owner);
+      layoutAndFlushRegions(owner);
       expect(debugLastHitTestRegionsFor(owner), isNull);
       expect(hitTestRegionTimelineCount(), 0);
 
@@ -1489,9 +1489,9 @@ void main() {
         _at(claimOverPv2, _hitTarget()),
       ]);
       final PipelineOwner owner = createViewOwner(root, onRender: (_) => events.add('render'));
-      final Float64List expectedPv2 = _payload(<(int, List<Rect>)>[
-        (2, <Rect>[claimOverPv2]),
-      ]);
+      final Float64List expectedPv2 = _payload(<int, List<Rect>>{
+        2: <Rect>[claimOverPv2],
+      });
 
       // Both views are attached, but only pv2 is visible, so the pass walks
       // and attaches only pv2's group.
@@ -1542,6 +1542,7 @@ void main() {
           _at(claim1, _hitTarget()),
         ]),
         parent: binding.rootPipelineOwner,
+        registerWithBinding: true,
       );
       final PipelineOwner owner2 = createViewOwner(
         _stack(<RenderBox>[
@@ -1549,10 +1550,11 @@ void main() {
           _at(claim2, _hitTarget()),
         ]),
         parent: binding.rootPipelineOwner,
+        registerWithBinding: true,
       );
-      final Float64List expected2 = _payload(<(int, List<Rect>)>[
-        (2, <Rect>[claim2]),
-      ]);
+      final Float64List expected2 = _payload(<int, List<Rect>>{
+        2: <Rect>[claim2],
+      });
 
       // Frame 1: only owner2 walks; owner1 has an attached invisible view and
       // pays zero walk cost.
@@ -1581,7 +1583,7 @@ void main() {
         );
         expect(hasAttachedPlatformViews(owner1), isFalse);
         FlutterTimeline.debugReset();
-        flushOwner(owner1);
+        layoutAndFlushRegions(owner1);
         compositeOwner(owner1);
         expect(hitTestRegionTimelineCount(), 0);
         expect(debugLastHitTestRegionsFor(owner1), isNull);
@@ -2614,10 +2616,10 @@ void main() {
       layout(mixed);
       expect(
         computeHitTestRegions(mixed),
-        _payload(<(int, List<Rect>)>[
-          (1, <Rect>[claimOverPv1AndPv2]),
-          (3, <Rect>[claimOverPv3]),
-        ]),
+        _payload(<int, List<Rect>>{
+          1: <Rect>[claimOverPv1AndPv2],
+          3: <Rect>[claimOverPv3],
+        }),
       );
     });
 
@@ -2642,9 +2644,9 @@ void main() {
       final Float64List? detachedRegions = computeHitTestRegions(detached);
       expect(
         detachedRegions,
-        _payload(<(int, List<Rect>)>[
-          (1, <Rect>[detachedClaim]),
-        ]),
+        _payload(<int, List<Rect>>{
+          1: <Rect>[detachedClaim],
+        }),
       );
       expect(detachedRegions, equals(computeHitTestRegions(detached, enableEarlyStop: false)));
 
@@ -2673,9 +2675,9 @@ void main() {
       final Float64List? regions = computeHitTestRegions(zeroViewsBeforeVisible);
       expect(
         regions,
-        _payload(<(int, List<Rect>)>[
-          (3, <Rect>[claimOverPv3]),
-        ]),
+        _payload(<int, List<Rect>>{
+          3: <Rect>[claimOverPv3],
+        }),
       );
       expect(
         regions,
@@ -4737,9 +4739,9 @@ void main() {
       final Float64List? withEarlyStop = computeHitTestRegions(singleVisibleWithInvisible);
       expect(
         withEarlyStop,
-        _payload(<(int, List<Rect>)>[
-          (1, <Rect>[fullCoverRect]),
-        ]),
+        _payload(<int, List<Rect>>{
+          1: <Rect>[fullCoverRect],
+        }),
       );
       expect(inClippedSubtree.visitChildrenCount, 0);
       expect(afterFullCover.visitChildrenCount, 0);
@@ -4775,10 +4777,10 @@ void main() {
       final Float64List? twoVisibleRegions = computeHitTestRegions(invisibleBeforeTwoVisible);
       expect(
         twoVisibleRegions,
-        _payload(<(int, List<Rect>)>[
-          (1, <Rect>[fullCoverRect]),
-          (3, <Rect>[claimOverPv3]),
-        ]),
+        _payload(<int, List<Rect>>{
+          1: <Rect>[fullCoverRect],
+          3: <Rect>[claimOverPv3],
+        }),
       );
       expect(
         twoVisibleRegions,
