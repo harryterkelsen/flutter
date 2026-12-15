@@ -1780,10 +1780,10 @@ void main() {
           view: view1,
           children: <Widget>[
             _positionedPlatformView(_platformView(1)),
-            _positionedOpaqueOverlay(const Rect.fromLTWH(10, 20, 50, 60)),
+            _opaqueTarget(const Rect.fromLTWH(10, 20, 50, 60)),
             if (includePv2) ...<Widget>[
               _positionedPlatformView(_platformView(2)),
-              _positionedOpaqueOverlay(const Rect.fromLTWH(30, 40, 70, 80)),
+              _opaqueTarget(const Rect.fromLTWH(30, 40, 70, 80)),
             ],
           ],
         );
@@ -1801,7 +1801,7 @@ void main() {
                 _platformView(3, hitTestBehavior: PlatformViewHitTestBehavior.transparent),
               ),
             if (withPlatformView) _positionedPlatformView(_platformView(2)),
-            _positionedOpaqueOverlay(const Rect.fromLTWH(30, 40, 70, 80)),
+            _opaqueTarget(const Rect.fromLTWH(30, 40, 70, 80)),
           ],
         );
       }
@@ -1936,7 +1936,7 @@ void main() {
               view: secondView,
               children: <Widget>[
                 _positionedPlatformView(_platformView(2)),
-                _positionedOpaqueOverlay(const Rect.fromLTWH(30, 40, 70, 80)),
+                _opaqueTarget(const Rect.fromLTWH(30, 40, 70, 80)),
               ],
             ),
             child: const SizedBox(width: 100, height: 100),
@@ -1978,20 +1978,20 @@ void main() {
               view: firstView,
               children: <Widget>[
                 _positionedPlatformView(_platformView(1)),
-                _positionedOpaqueOverlay(const Rect.fromLTWH(10, 20, 50, 60)),
+                _opaqueTarget(const Rect.fromLTWH(10, 20, 50, 60)),
               ],
             ),
             _multiViewStack(
               view: secondView,
               children: <Widget>[
                 _positionedPlatformView(_platformView(2)),
-                _positionedOpaqueOverlay(const Rect.fromLTWH(30, 40, 70, 80)),
+                _opaqueTarget(const Rect.fromLTWH(30, 40, 70, 80)),
               ],
               viewAnchorChild: _multiViewStack(
                 view: thirdView,
                 children: <Widget>[
                   _positionedPlatformView(_platformView(3)),
-                  _positionedOpaqueOverlay(const Rect.fromLTWH(5, 15, 25, 35)),
+                  _opaqueTarget(const Rect.fromLTWH(5, 15, 25, 35)),
                 ],
               ),
             ),
@@ -2051,14 +2051,14 @@ void main() {
               view: firstView,
               children: <Widget>[
                 if (!pvInSecondView) _positionedPlatformView(keyedPv),
-                _positionedOpaqueOverlay(const Rect.fromLTWH(10, 20, 50, 60)),
+                _opaqueTarget(const Rect.fromLTWH(10, 20, 50, 60)),
               ],
             ),
             _multiViewStack(
               view: secondView,
               children: <Widget>[
                 if (pvInSecondView) _positionedPlatformView(keyedPv),
-                _positionedOpaqueOverlay(const Rect.fromLTWH(30, 40, 70, 80)),
+                _opaqueTarget(const Rect.fromLTWH(30, 40, 70, 80)),
               ],
             ),
           ],
@@ -2098,12 +2098,7 @@ Widget _multiViewStack({
 }
 
 Widget _positionedPlatformView(Widget child) =>
-    Positioned(left: 0, top: 0, width: 200, height: 200, child: child);
-
-Widget _positionedOpaqueOverlay(Rect rect) => Positioned.fromRect(
-  rect: rect,
-  child: const Listener(behavior: HitTestBehavior.opaque),
-);
+    _positioned(const Rect.fromLTWH(0, 0, 200, 200), child);
 
 class _SceneHitTestRegionsRecorder {
   _SceneHitTestRegionsRecorder() {

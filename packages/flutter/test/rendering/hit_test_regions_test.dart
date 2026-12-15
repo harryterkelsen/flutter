@@ -1241,18 +1241,12 @@ void main() {
     });
 
     test('debugLastHitTestRegionsFor traverses child owners even when parent has a rootNode, and clears when dropped', () {
-      const claim = Rect.fromLTWH(10, 20, 80, 40);
+      final Rect claim = _ltwh(10, 20, 80, 40);
       final PipelineOwner parentOwner = createViewOwner(
-        _stack(<RenderBox>[_at(claim, _hitTarget())]),
+        _stack([_targetAt(claim)]),
         onRender: (_) {},
       );
-      final PipelineOwner childOwner = createViewOwner(
-        _stack(<RenderBox>[
-          _at(const Rect.fromLTWH(0, 0, 200, 200), _platformView(1)),
-          _at(claim, _hitTarget()),
-        ]),
-        onRender: (_) {},
-      );
+      final PipelineOwner childOwner = createPvView(1, claim, onRender: (_) {});
       parentOwner.adoptChild(childOwner);
       var childDropped = false;
       addTearDown(() {
@@ -1261,14 +1255,11 @@ void main() {
         }
       });
 
-      final Float64List expected = _payload(<(int, List<Rect>)>[
-        (1, <Rect>[claim]),
-      ]);
+      final Float64List expected = _oneGroup(1, [claim]);
 
       compositeOwner(parentOwner);
       compositeOwner(childOwner);
-      expect(debugLastHitTestRegionsFor(childOwner), expected);
-      expect(debugLastHitTestRegionsFor(parentOwner), expected);
+      expect(regionsOf([childOwner, parentOwner]), [expected, expected]);
 
       // Dropping and detaching the child clears debugLastHitTestRegionsFor on
       // both parentOwner and childOwner.
@@ -1283,14 +1274,11 @@ void main() {
     test('moving a PlatformViewRenderBox between PipelineOwners clears the old view scene and updates the new view scene on compositeFrame', () {
       final attached1 = <Float64List?>[];
       final attached2 = <Float64List?>[];
-      const claim1 = Rect.fromLTWH(10, 20, 80, 40);
-      const claim2 = Rect.fromLTWH(30, 50, 70, 60);
+      final Rect claim1 = _ltwh(10, 20, 80, 40);
+      final Rect claim2 = _ltwh(30, 50, 70, 60);
       final PlatformViewRenderBox pv = _platformView(1);
-      final RenderStack root1 = _stack(<RenderBox>[
-        _at(const Rect.fromLTWH(0, 0, 200, 200), pv),
-        _at(claim1, _hitTarget()),
-      ]);
-      final RenderStack root2 = _stack(<RenderBox>[_at(claim2, _hitTarget())]);
+      final RenderStack root1 = _stack([_at(_ltwh(0, 0, 200, 200), pv), _targetAt(claim1)]);
+      final RenderStack root2 = _stack([_targetAt(claim2)]);
 
       final regionsByScene = Map<ui.Scene, Float64List?>.identity();
       debugAttachHitTestRegionsToSceneOverride = (ui.Scene scene, Float64List? regions) {
@@ -1307,28 +1295,22 @@ void main() {
         onRender: (ui.Scene scene) => attached2.add(regionsByScene.remove(scene)),
       );
 
-      final Float64List expected1 = _payload(<(int, List<Rect>)>[
-        (1, <Rect>[claim1]),
-      ]);
-      final Float64List expected2 = _payload(<(int, List<Rect>)>[
-        (1, <Rect>[claim2]),
-      ]);
+      final Float64List expected1 = _oneGroup(1, [claim1]);
+      final Float64List expected2 = _oneGroup(1, [claim2]);
 
       compositeOwner(owner1);
       compositeOwner(owner2);
       expect(attached1, <Float64List?>[expected1]);
       expect(attached2, <Float64List?>[null]);
-      expect(debugLastHitTestRegionsFor(owner1), expected1);
-      expect(debugLastHitTestRegionsFor(owner2), isNull);
+      expect(regionsOf([owner1, owner2]), [expected1, null]);
 
       root1.remove(pv);
-      root2.insert(_at(const Rect.fromLTWH(0, 0, 300, 300), pv));
+      root2.insert(_at(_ltwh(0, 0, 300, 300), pv));
       compositeOwner(owner1);
       compositeOwner(owner2);
       expect(attached1, <Float64List?>[expected1, null]);
       expect(attached2, <Float64List?>[null, expected2]);
-      expect(debugLastHitTestRegionsFor(owner1), isNull);
-      expect(debugLastHitTestRegionsFor(owner2), expected2);
+      expect(regionsOf([owner1, owner2]), [null, expected2]);
     });
   });
 
