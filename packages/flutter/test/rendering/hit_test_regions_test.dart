@@ -221,6 +221,11 @@ void main() {
       ..flushPaint();
   }
 
+  void compositeOwner(PipelineOwner owner) {
+    flushToPaint(owner);
+    (owner.rootNode! as RenderView).compositeFrame();
+  }
+
   ({RenderStack root, RenderBox leader}) followerOverPlatformView() {
     final link = LayerLink();
     final RenderBox leader = _at(
@@ -423,16 +428,11 @@ void main() {
         viewRoot,
         onRender: (_) => regionsAtRender.add(debugLastHitTestRegionsFor(owner)),
       );
-      void composite() {
-        flushToPaint(owner);
-        (owner.rootNode! as RenderView).compositeFrame();
-      }
-
-      composite();
+      compositeOwner(owner);
       moveInStack(viewLeader, viewRoot, 120, 140);
-      composite();
+      compositeOwner(owner);
       isAutomaticPointerInterceptorsEnabled = false;
-      composite();
+      compositeOwner(owner);
       expect(regionsAtRender, [
         _oneGroup(1, [(const Offset(40, 50) + followerOffset) & size]),
         _oneGroup(1, [(const Offset(120, 140) + followerOffset) & size]),
@@ -805,8 +805,7 @@ void main() {
         onRender: (_) => standaloneRenders += 1,
       );
       final standaloneView = standaloneOwner.rootNode! as RenderView;
-      flushToPaint(standaloneOwner);
-      standaloneView.compositeFrame();
+      compositeOwner(standaloneOwner);
       expect(debugLastHitTestRegionsFor(standaloneOwner), _oneGroup(9, [claim]));
 
       debugEnableHitTestRegionsOnAllPlatforms = false;
@@ -827,6 +826,58 @@ void main() {
       });
       standaloneView.compositeFrame();
       expect(standaloneRenders, 2);
+    });
+
+    test('RenderView.compositeFrame attaches hit-test regions to the rendered Scene before '
+        'FlutterView.render and clears them when disabled or when platform views detach', () {
+      final events = <String>[];
+      final attached = <(ui.Scene, Float64List?)>[];
+      final renderedScenes = <ui.Scene>[];
+
+      debugAttachHitTestRegionsToSceneOverride = (ui.Scene scene, Float64List? regions) {
+        events.add('attach');
+        attached.add((scene, regions));
+      };
+      addTearDown(() => debugAttachHitTestRegionsToSceneOverride = null);
+
+      final Rect claim = _ltwh(10, 20, 100, 50);
+      final PlatformViewRenderBox pv = _platformView(1);
+      final PipelineOwner owner = createPvView(
+        1,
+        claim,
+        pv: pv,
+        onRender: (ui.Scene scene) {
+          events.add('render');
+          renderedScenes.add(scene);
+        },
+      );
+      final Float64List expected = _oneGroup(1, [claim]);
+
+      void expectSingleAttachBeforeRender(Object? expectedRegions) {
+        events.clear();
+        attached.clear();
+        renderedScenes.clear();
+        compositeOwner(owner);
+        expect(events, ['attach', 'render']);
+        expect(attached, hasLength(1));
+        expect(renderedScenes, hasLength(1));
+        expect(identical(attached.single.$1, renderedScenes.single), isTrue);
+        expect(attached.single.$2, expectedRegions);
+      }
+
+      expectSingleAttachBeforeRender(expected);
+
+      // Disabling the flag attaches null before render; re-enabling re-attaches
+      // the regions on the next composited frame.
+      isAutomaticPointerInterceptorsEnabled = false;
+      expectSingleAttachBeforeRender(isNull);
+
+      isAutomaticPointerInterceptorsEnabled = true;
+      expectSingleAttachBeforeRender(expected);
+
+      // Removing the platform view attaches null before _view.render runs.
+      ((owner.rootNode! as RenderView).child! as RenderStack).remove(pv);
+      expectSingleAttachBeforeRender(isNull);
     });
   });
 

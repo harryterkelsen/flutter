@@ -3,6 +3,7 @@
 // found in the LICENSE file.
 
 import 'dart:js_interop';
+import 'dart:typed_data';
 
 import 'package:test/bootstrap/browser.dart';
 import 'package:test/test.dart';
@@ -62,7 +63,12 @@ class TestViewRasterizer extends ViewRasterizer {
   }
 
   @override
-  Future<void> draw(LayerTree tree, ui.Size frameSize, FrameTimingRecorder? recorder) async {
+  Future<void> draw(
+    LayerTree tree,
+    ui.Size frameSize,
+    FrameTimingRecorder? recorder, {
+    Float64List? hitTestRegions,
+  }) async {
     treesRendered.add(tree);
     return Future<void>.value();
   }
