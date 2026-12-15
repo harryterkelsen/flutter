@@ -1776,33 +1776,16 @@ void main() {
       final view2 = _TestFlutterView(tester.view, viewId: 101, recorder: recorder);
 
       Widget buildView1({bool includePv2 = false}) {
-        return View(
+        return _multiViewStack(
           view: view1,
-          child: Directionality(
-            textDirection: TextDirection.ltr,
-            child: Stack(
-              children: <Widget>[
-                Positioned(left: 0, top: 0, width: 200, height: 200, child: _platformView(1)),
-                Positioned(
-                  left: 10,
-                  top: 20,
-                  width: 50,
-                  height: 60,
-                  child: Listener(behavior: HitTestBehavior.opaque, onPointerDown: (_) {}),
-                ),
-                if (includePv2) ...<Widget>[
-                  Positioned(left: 0, top: 0, width: 200, height: 200, child: _platformView(2)),
-                  Positioned(
-                    left: 30,
-                    top: 40,
-                    width: 70,
-                    height: 80,
-                    child: Listener(behavior: HitTestBehavior.opaque, onPointerDown: (_) {}),
-                  ),
-                ],
-              ],
-            ),
-          ),
+          children: <Widget>[
+            _positionedPlatformView(_platformView(1)),
+            _positionedOpaqueOverlay(const Rect.fromLTWH(10, 20, 50, 60)),
+            if (includePv2) ...<Widget>[
+              _positionedPlatformView(_platformView(2)),
+              _positionedOpaqueOverlay(const Rect.fromLTWH(30, 40, 70, 80)),
+            ],
+          ],
         );
       }
 
@@ -1810,35 +1793,16 @@ void main() {
         required bool withPlatformView,
         bool withTransparentPlatformView = false,
       }) {
-        return View(
+        return _multiViewStack(
           view: view2,
-          child: Directionality(
-            textDirection: TextDirection.ltr,
-            child: Stack(
-              children: <Widget>[
-                if (withTransparentPlatformView)
-                  Positioned(
-                    left: 0,
-                    top: 0,
-                    width: 200,
-                    height: 200,
-                    child: _platformView(
-                      3,
-                      hitTestBehavior: PlatformViewHitTestBehavior.transparent,
-                    ),
-                  ),
-                if (withPlatformView)
-                  Positioned(left: 0, top: 0, width: 200, height: 200, child: _platformView(2)),
-                Positioned(
-                  left: 30,
-                  top: 40,
-                  width: 70,
-                  height: 80,
-                  child: Listener(behavior: HitTestBehavior.opaque, onPointerDown: (_) {}),
-                ),
-              ],
-            ),
-          ),
+          children: <Widget>[
+            if (withTransparentPlatformView)
+              _positionedPlatformView(
+                _platformView(3, hitTestBehavior: PlatformViewHitTestBehavior.transparent),
+              ),
+            if (withPlatformView) _positionedPlatformView(_platformView(2)),
+            _positionedOpaqueOverlay(const Rect.fromLTWH(30, 40, 70, 80)),
+          ],
         );
       }
 
@@ -1968,23 +1932,12 @@ void main() {
         Directionality(
           textDirection: TextDirection.ltr,
           child: ViewAnchor(
-            view: View(
+            view: _multiViewStack(
               view: secondView,
-              child: Directionality(
-                textDirection: TextDirection.ltr,
-                child: Stack(
-                  children: <Widget>[
-                    Positioned(left: 0, top: 0, width: 200, height: 200, child: _platformView(2)),
-                    Positioned(
-                      left: 30,
-                      top: 40,
-                      width: 70,
-                      height: 80,
-                      child: Listener(behavior: HitTestBehavior.opaque, onPointerDown: (_) {}),
-                    ),
-                  ],
-                ),
-              ),
+              children: <Widget>[
+                _positionedPlatformView(_platformView(2)),
+                _positionedOpaqueOverlay(const Rect.fromLTWH(30, 40, 70, 80)),
+              ],
             ),
             child: const SizedBox(width: 100, height: 100),
           ),
@@ -2017,36 +1970,29 @@ void main() {
       final secondView = _TestFlutterView(tester.view, viewId: 101, recorder: recorder);
       final thirdView = _TestFlutterView(tester.view, viewId: 102, recorder: recorder);
 
-      Widget buildViewWithPv(int pvId, Rect overlayRect, {Widget? viewAnchorChild}) {
-        final stack = Stack(
-          children: <Widget>[
-            Positioned(left: 0, top: 0, width: 200, height: 200, child: _platformView(pvId)),
-            Positioned.fromRect(
-              rect: overlayRect,
-              child: Listener(behavior: HitTestBehavior.opaque, onPointerDown: (_) {}),
-            ),
-          ],
-        );
-        return Directionality(
-          textDirection: TextDirection.ltr,
-          child: viewAnchorChild != null ? ViewAnchor(view: viewAnchorChild, child: stack) : stack,
-        );
-      }
-
       await tester.pumpWidget(
         wrapWithView: false,
         ViewCollection(
           views: <Widget>[
-            View(view: firstView, child: buildViewWithPv(1, const Rect.fromLTWH(10, 20, 50, 60))),
-            View(
+            _multiViewStack(
+              view: firstView,
+              children: <Widget>[
+                _positionedPlatformView(_platformView(1)),
+                _positionedOpaqueOverlay(const Rect.fromLTWH(10, 20, 50, 60)),
+              ],
+            ),
+            _multiViewStack(
               view: secondView,
-              child: buildViewWithPv(
-                2,
-                const Rect.fromLTWH(30, 40, 70, 80),
-                viewAnchorChild: View(
-                  view: thirdView,
-                  child: buildViewWithPv(3, const Rect.fromLTWH(5, 15, 25, 35)),
-                ),
+              children: <Widget>[
+                _positionedPlatformView(_platformView(2)),
+                _positionedOpaqueOverlay(const Rect.fromLTWH(30, 40, 70, 80)),
+              ],
+              viewAnchorChild: _multiViewStack(
+                view: thirdView,
+                children: <Widget>[
+                  _positionedPlatformView(_platformView(3)),
+                  _positionedOpaqueOverlay(const Rect.fromLTWH(5, 15, 25, 35)),
+                ],
               ),
             ),
           ],
@@ -2101,43 +2047,19 @@ void main() {
       Widget buildTrees({required bool pvInSecondView}) {
         return ViewCollection(
           views: <Widget>[
-            View(
+            _multiViewStack(
               view: firstView,
-              child: Directionality(
-                textDirection: TextDirection.ltr,
-                child: Stack(
-                  children: <Widget>[
-                    if (!pvInSecondView)
-                      Positioned(left: 0, top: 0, width: 200, height: 200, child: keyedPv),
-                    Positioned(
-                      left: 10,
-                      top: 20,
-                      width: 50,
-                      height: 60,
-                      child: Listener(behavior: HitTestBehavior.opaque, onPointerDown: (_) {}),
-                    ),
-                  ],
-                ),
-              ),
+              children: <Widget>[
+                if (!pvInSecondView) _positionedPlatformView(keyedPv),
+                _positionedOpaqueOverlay(const Rect.fromLTWH(10, 20, 50, 60)),
+              ],
             ),
-            View(
+            _multiViewStack(
               view: secondView,
-              child: Directionality(
-                textDirection: TextDirection.ltr,
-                child: Stack(
-                  children: <Widget>[
-                    if (pvInSecondView)
-                      Positioned(left: 0, top: 0, width: 200, height: 200, child: keyedPv),
-                    Positioned(
-                      left: 30,
-                      top: 40,
-                      width: 70,
-                      height: 80,
-                      child: Listener(behavior: HitTestBehavior.opaque, onPointerDown: (_) {}),
-                    ),
-                  ],
-                ),
-              ),
+              children: <Widget>[
+                if (pvInSecondView) _positionedPlatformView(keyedPv),
+                _positionedOpaqueOverlay(const Rect.fromLTWH(30, 40, 70, 80)),
+              ],
             ),
           ],
         );
@@ -2159,6 +2081,29 @@ void main() {
     },
   );
 }
+
+Widget _multiViewStack({
+  required ui.FlutterView view,
+  required List<Widget> children,
+  Widget? viewAnchorChild,
+}) {
+  final stack = Stack(children: children);
+  return View(
+    view: view,
+    child: Directionality(
+      textDirection: TextDirection.ltr,
+      child: viewAnchorChild != null ? ViewAnchor(view: viewAnchorChild, child: stack) : stack,
+    ),
+  );
+}
+
+Widget _positionedPlatformView(Widget child) =>
+    Positioned(left: 0, top: 0, width: 200, height: 200, child: child);
+
+Widget _positionedOpaqueOverlay(Rect rect) => Positioned.fromRect(
+  rect: rect,
+  child: const Listener(behavior: HitTestBehavior.opaque),
+);
 
 class _SceneHitTestRegionsRecorder {
   _SceneHitTestRegionsRecorder() {

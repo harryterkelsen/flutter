@@ -668,13 +668,16 @@ class PlatformViewEmbedder {
         continue;
       }
       rasterizer.view.dom.injectPlatformView(viewId);
-      // Always consume the pending recomposite flag so it does not leak across
+      // Always consume any pending recomposite flag so it does not leak across
       // DPR-change frames, and skip views whose params were cleared by a
       // mid-frame disposeView() during rasterize() (pruned via missingViewIds).
-      final bool needsRecomposite = _viewsToRecomposite.remove(viewId);
-      final EmbeddedViewParams? params = _currentCompositionParams[viewId];
-      if (params != null && (needsRecomposite || devicePixelRatioChanged)) {
-        _compositeWithParams(viewId, params, devicePixelRatio);
+      final bool needsRecomposite =
+          _viewsToRecomposite.isNotEmpty && _viewsToRecomposite.remove(viewId);
+      if (needsRecomposite || devicePixelRatioChanged) {
+        final EmbeddedViewParams? params = _currentCompositionParams[viewId];
+        if (params != null) {
+          _compositeWithParams(viewId, params, devicePixelRatio);
+        }
       }
       // Disposing a view can detach its root even when the composition order
       // stays the same. Keep the canvas indices and reconcile the DOM.
