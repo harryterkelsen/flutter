@@ -35,6 +35,7 @@ import '_hit_test_regions_io.dart'
     if (dart.library.js_interop) '_hit_test_regions_web.dart'
     as hit_test_regions_platform;
 import 'box.dart';
+import 'custom_paint.dart';
 import 'debug.dart';
 import 'object.dart';
 import 'platform_view.dart';
@@ -298,6 +299,19 @@ void attachHitTestRegionsToScene(ui.Scene scene, Float64List? regions) {
   hit_test_regions_platform.attachHitTestRegionsToScene(scene, regions);
 }
 
+/// Signature for a function that is called with each rectangle in which a
+/// [RenderBox] accepts pointer events.
+///
+/// The `localRect` is in the coordinate space of the render box that reports
+/// it, and is clipped neither to that render box's bounds nor to any
+/// ancestor's clip.
+///
+/// Used by [registerHitTestRegionVisitor] and
+/// [registerPostOrderHitTestRegionVisitor]. Empty, inverted, or non-finite
+/// rectangles are ignored; [Rect.largest] is finite and accepted.
+@internal
+typedef HitTestRegionVisitor = void Function(Rect localRect);
+
 /// The hit-test regions collected for a single [PlatformViewRenderBox].
 ///
 /// One group is created for every painted, non-empty, non-transparent platform
@@ -310,30 +324,55 @@ void attachHitTestRegionsToScene(ui.Scene scene, Float64List? regions) {
 ///   hit-test bounds, since the browser still delivers pointer events to the
 ///   visible DOM element). It is used to decide whether a render object
 ///   painted later actually covers a platform view.
-/// * `rects` are the bounds, in the root coordinate space, of the render
-///   objects painted after this platform view (and before the next one) that
+/// * `rects` are the regions, in the root coordinate space, of the render
+///   boxes painted after this platform view (and before the next one) that
 ///   overlap a platform view and accept pointer events.
 typedef _PlatformViewHitTestGroup = ({int viewId, Rect platformViewRect, List<Rect> rects});
 
 // Per-render-object hit-test region overrides registered by render objects
-// outside `rendering/` or those with library-private paint-order state (such
-// as `RenderFlow`, `_RenderTheater`, and `RenderTwoDimensionalViewport`).
+// outside `rendering/` or those with library-private state (such as
+// `RenderFlow`, `_RenderTheater`, and `RenderTwoDimensionalViewport`).
 class _HitTestRegionHooks {
+  bool Function()? hitTestsChildren;
   void Function(RenderObjectVisitor visitor)? visitChildrenInPaintOrder;
+  bool Function()? hitTestsChildrenOutsideBounds;
+  void Function(HitTestRegionVisitor visitor)? visitHitTestRegions;
+  void Function(HitTestRegionVisitor visitor)? visitPostOrderHitTestRegions;
 }
 
 final Expando<_HitTestRegionHooks> _hitTestRegionHooks = Expando<_HitTestRegionHooks>(
   '_hitTestRegionHooks',
 );
 
-// Fast-path flags so [computeHitTestRegions] and [visitChildrenInPaintOrder]
-// skip Expando (JS WeakMap) lookups until at least one hook is registered.
-// Once one is, [computeHitTestRegions] looks up each visited render object at
-// most once (gated on [_hasHitTestRegionHooks]) and passes the result to
-// [_visitChildrenInPaintOrderFor], while [visitChildrenInPaintOrder] gates on
-// [_hasPaintOrderHooks].
+// Fast-path flag so [computeHitTestRegions], [visitChildrenInPaintOrder], and
+// [hitTestsChildrenOutsideBoundsFor] skip Expando (JS WeakMap) lookups until
+// at least one hook is registered. Once true, [computeHitTestRegions] looks up
+// each visited non-platform-view render object once and passes the result to
+// the internal dispatch helpers.
 bool _hasHitTestRegionHooks = false;
-bool _hasPaintOrderHooks = false;
+
+_HitTestRegionHooks _ensureHooksFor(RenderObject node) {
+  _hasHitTestRegionHooks = true;
+  return _hitTestRegionHooks[node] ??= _HitTestRegionHooks();
+}
+
+/// Registers whether pointer events can reach [node]'s children, to be used by
+/// [computeHitTestRegions].
+///
+/// Render objects outside `rendering/` whose child hit-testing behavior cannot
+/// be handled by top-level dispatch in this library call this in their
+/// constructor instead of adding override points to [RenderObject]. A
+/// registered callback takes precedence over built-in dispatch.
+///
+/// This is a no-op outside the web in profile and release builds so non-web
+/// AOT builds can tree-shake hit-test region tracking.
+@internal
+void registerHitTestRegionChildrenFilter(RenderObject node, bool Function() hitTestsChildren) {
+  if (!kIsWeb && !kDebugMode) {
+    return;
+  }
+  _ensureHooksFor(node).hitTestsChildren = hitTestsChildren;
+}
 
 /// Registers a paint-order child visitor for [node] to be used by
 /// [computeHitTestRegions].
@@ -341,7 +380,8 @@ bool _hasPaintOrderHooks = false;
 /// Render objects outside `rendering/` (such as `_RenderTheater` and
 /// [RenderTwoDimensionalViewport]) and render objects whose paint order relies
 /// on library-private state (such as [RenderFlow]) call this in their
-/// constructor instead of adding override points to [RenderObject].
+/// constructor instead of adding override points to [RenderObject]. A
+/// registered callback takes precedence over built-in dispatch.
 ///
 /// This is a no-op outside the web in profile and release builds so non-web
 /// AOT builds can tree-shake hit-test region tracking.
@@ -353,13 +393,82 @@ void registerHitTestRegionPaintOrderVisitor(
   if (!kIsWeb && !kDebugMode) {
     return;
   }
-  _hasHitTestRegionHooks = true;
-  _hasPaintOrderHooks = true;
-  (_hitTestRegionHooks[node] ??= _HitTestRegionHooks()).visitChildrenInPaintOrder = visitor;
+  _ensureHooksFor(node).visitChildrenInPaintOrder = visitor;
+}
+
+/// Registers whether [node]'s children can receive pointer events at positions
+/// outside of [node]'s bounds, to be used by [computeHitTestRegions].
+///
+/// Render boxes outside `rendering/` whose `hitTest` forwards hits to children
+/// without checking [RenderBox.size] call this in their constructor instead of
+/// adding override points to [RenderBox]. A registered callback takes
+/// precedence over built-in dispatch.
+///
+/// This is a no-op outside the web in profile and release builds so non-web
+/// AOT builds can tree-shake hit-test region tracking.
+@internal
+void registerHitTestRegionOutsideBoundsFilter(
+  RenderBox node,
+  bool Function() hitTestsChildrenOutsideBounds,
+) {
+  if (!kIsWeb && !kDebugMode) {
+    return;
+  }
+  _ensureHooksFor(node).hitTestsChildrenOutsideBounds = hitTestsChildrenOutsideBounds;
+}
+
+/// Registers a pre-order hit-test region visitor for [node] to be used by
+/// [computeHitTestRegions].
+///
+/// Render boxes outside `rendering/` whose hit-testable regions differ from
+/// their bounds call this in their constructor instead of adding override
+/// points to [RenderBox]. The visitor should report unclipped rectangles in
+/// [node]'s local coordinate space and takes precedence over built-in dispatch.
+///
+/// This is a no-op outside the web in profile and release builds so non-web
+/// AOT builds can tree-shake hit-test region tracking.
+@internal
+void registerHitTestRegionVisitor(
+  RenderBox node,
+  void Function(HitTestRegionVisitor visitor) visitor,
+) {
+  if (!kIsWeb && !kDebugMode) {
+    return;
+  }
+  _ensureHooksFor(node).visitHitTestRegions = visitor;
+}
+
+/// Registers a post-order hit-test region visitor for [node] to be used by
+/// [computeHitTestRegions].
+///
+/// Render boxes outside `rendering/` that claim pointer events on top of their
+/// subtree (after descendants are visited) call this in their constructor
+/// instead of adding override points to [RenderBox]. The visitor should report
+/// unclipped rectangles in [node]'s local coordinate space and takes precedence
+/// over built-in dispatch.
+///
+/// This is a no-op outside the web in profile and release builds so non-web
+/// AOT builds can tree-shake hit-test region tracking.
+@internal
+void registerPostOrderHitTestRegionVisitor(
+  RenderBox node,
+  void Function(HitTestRegionVisitor visitor) visitor,
+) {
+  if (!kIsWeb && !kDebugMode) {
+    return;
+  }
+  _ensureHooksFor(node).visitPostOrderHitTestRegions = visitor;
 }
 
 // Whether pointer events can reach [node]'s children.
-bool _hitTestsChildrenFor(RenderObject node) {
+//
+// [hooks] must be the result of looking up [node] in [_hitTestRegionHooks]
+// (or null if [node] has none); this function never looks it up itself.
+bool _hitTestsChildrenFor(RenderObject node, {required _HitTestRegionHooks? hooks}) {
+  final bool Function()? hook = hooks?.hitTestsChildren;
+  if (hook != null) {
+    return hook();
+  }
   return switch (node) {
     RenderIgnorePointer() => !node.ignoring,
     RenderAbsorbPointer() => !node.absorbing,
@@ -368,9 +477,16 @@ bool _hitTestsChildrenFor(RenderObject node) {
   };
 }
 
-// Whether [node] overrides [RenderBox.hitTest] to hit-test its children
-// without first checking `size.contains(position)`.
-bool _hitTestsChildrenOutsideBoundsFor(RenderBox node) {
+// Whether [node]'s children can receive pointer events at positions outside
+// of [node]'s bounds (because [node]'s `hitTest` does not check `size`).
+//
+// [hooks] must be the result of looking up [node] in [_hitTestRegionHooks]
+// (or null if [node] has none); this function never looks it up itself.
+bool _hitTestsChildrenOutsideBoundsFor(RenderBox node, {required _HitTestRegionHooks? hooks}) {
+  final bool Function()? hook = hooks?.hitTestsChildrenOutsideBounds;
+  if (hook != null) {
+    return hook();
+  }
   return switch (node) {
     RenderTransform() || RenderFractionalTranslation() || RenderFollowerLayer() => true,
     _ => false,
@@ -389,6 +505,86 @@ void _visitVisibleSlivers(
       visitor(child);
     }
     child = reverse ? parent.childBefore(child) : parent.childAfter(child);
+  }
+}
+
+/// Whether [node]'s children can receive pointer events at positions outside of
+/// [node]'s bounds.
+@visibleForTesting
+bool hitTestsChildrenOutsideBoundsFor(RenderBox node) {
+  return _hitTestsChildrenOutsideBoundsFor(
+    node,
+    hooks: _hasHitTestRegionHooks ? _hitTestRegionHooks[node] : null,
+  );
+}
+
+// Calls [visitor] with each unclipped local rectangle in which [node] itself
+// accepts pointer events before its descendants are visited.
+//
+// [node] must be laid out (`hasSize`), and [hooks] must be the result of
+// looking up [node] in [_hitTestRegionHooks] (or null if [node] has none);
+// this function never looks it up itself.
+void _visitHitTestRegionsFor(
+  RenderBox node,
+  HitTestRegionVisitor visitor, {
+  required _HitTestRegionHooks? hooks,
+}) {
+  assert(node.hasSize);
+  final void Function(HitTestRegionVisitor visitor)? hook = hooks?.visitHitTestRegions;
+  if (hook != null) {
+    hook(visitor);
+    return;
+  }
+  switch (node) {
+    // When not opaque, RenderMouseRegion lets pointer events through to what is
+    // painted behind it (hitTest returns false even though hitTestSelf is
+    // true), so claiming its bounds would steal pointer events from a platform
+    // view behind it. Its children are visited separately and still claim their
+    // own regions.
+    case RenderMouseRegion(opaque: false):
+    // When absorbing, RenderAbsorbPointer.hitTest returns
+    // size.contains(position) without calling hitTestSelf (its claim runs
+    // post-order in _visitPostOrderHitTestRegionsFor). When ignoring,
+    // RenderIgnorePointer.hitTest returns false without calling hitTestSelf.
+    // Skip pre-order hitTestSelf so subclasses do not claim while gated.
+    case RenderAbsorbPointer(absorbing: true):
+    case RenderIgnorePointer(ignoring: true):
+      return;
+    default:
+      break;
+  }
+  if (!node.size.isEmpty &&
+      // ignore: invalid_use_of_protected_member
+      node.hitTestSelf(node.size.center(Offset.zero))) {
+    visitor(Offset.zero & node.size);
+  }
+}
+
+// Calls [visitor] with each unclipped local rectangle in which [node] accepts
+// pointer events on top of its subtree (after its descendants are visited).
+//
+// [node] must be laid out (`hasSize`), and [hooks] must be the result of
+// looking up [node] in [_hitTestRegionHooks] (or null if [node] has none);
+// this function never looks it up itself.
+void _visitPostOrderHitTestRegionsFor(
+  RenderBox node,
+  HitTestRegionVisitor visitor, {
+  required _HitTestRegionHooks? hooks,
+}) {
+  assert(node.hasSize);
+  final void Function(HitTestRegionVisitor visitor)? hook = hooks?.visitPostOrderHitTestRegions;
+  if (hook != null) {
+    hook(visitor);
+    return;
+  }
+  final bool claims = switch (node) {
+    RenderAbsorbPointer() => node.absorbing && !node.size.isEmpty,
+    RenderCustomPaint(:final CustomPainter foregroundPainter) =>
+      !node.size.isEmpty && (foregroundPainter.hitTest(node.size.center(Offset.zero)) ?? false),
+    _ => false,
+  };
+  if (claims) {
+    visitor(Offset.zero & node.size);
   }
 }
 
@@ -482,7 +678,7 @@ void visitChildrenInPaintOrder(RenderObject node, RenderObjectVisitor visitor) {
   _visitChildrenInPaintOrderFor(
     node,
     visitor,
-    hooks: _hasPaintOrderHooks ? _hitTestRegionHooks[node] : null,
+    hooks: _hasHitTestRegionHooks ? _hitTestRegionHooks[node] : null,
   );
 }
 
@@ -502,18 +698,53 @@ bool _hasInvertiblePaintTransform(Matrix4 transform) {
   return det2d != 0.0 && det2d.isFinite;
 }
 
-// Intersects [currentClip] with [localClip] transformed by [transform].
+// Returns the clip, in [parent]'s coordinate space, that [parent] applies
+// when painting [child], or null if it does not clip it.
+Rect? _paintClipOf(RenderObject parent, RenderObject child) {
+  // A viewport describes the clip of a sliver that a pinned or floating
+  // sliver overlaps as starting where the overlap ends, so that content
+  // scrolled under a pinned header is not reported as visible to
+  // accessibility. That content is still painted (under the header), so the
+  // viewport's own bounds are used instead.
+  if (parent is RenderViewportBase) {
+    return parent.clipBehavior == Clip.none ? null : Offset.zero & parent.size;
+  }
+  return parent.describeApproximatePaintClip(child);
+}
+
+// Intersects [clip] (null meaning unclipped) with [globalRect], avoiding a
+// new Rect allocation when one already contains the other (NaN coordinates
+// fail the comparisons and fall through to Rect.intersect).
+Rect _intersectClip(Rect? clip, Rect globalRect) {
+  if (clip == null) {
+    return globalRect;
+  }
+  if (globalRect.left <= clip.left &&
+      globalRect.top <= clip.top &&
+      globalRect.right >= clip.right &&
+      globalRect.bottom >= clip.bottom) {
+    return clip;
+  }
+  if (clip.left <= globalRect.left &&
+      clip.top <= globalRect.top &&
+      clip.right >= globalRect.right &&
+      clip.bottom >= globalRect.bottom) {
+    return globalRect;
+  }
+  return clip.intersect(globalRect);
+}
+
+// Intersects [clip] with [localClip] transformed by [transform].
 //
 // Empty local rects short-circuit to [Rect.zero] before transforming: rotating
 // a degenerate zero-width or zero-height rect (such as Size(0, 100)) yields a
 // diagonal segment whose axis-aligned bounding box inflates into a non-empty
 // rect.
-Rect _intersectLocalClip(Rect? currentClip, Matrix4 transform, Rect localClip) {
+Rect _intersectLocalClip(Rect? clip, Matrix4 transform, Rect localClip) {
   if (localClip.isEmpty) {
     return Rect.zero;
   }
-  final Rect globalClip = MatrixUtils.transformRect(transform, localClip);
-  return currentClip == null ? globalClip : currentClip.intersect(globalClip);
+  return _intersectClip(clip, MatrixUtils.transformRect(transform, localClip));
 }
 
 // Flattens [groups] into [viewId, rectCount, left0, top0, right0, bottom0, ...].
@@ -538,8 +769,8 @@ Float64List _encodeHitTestRegionGroups(List<_PlatformViewHitTestGroup> groups) {
 }
 
 /// Walks the render tree rooted at [root] in paint order and encodes the
-/// bounding rectangles of render objects that paint on top of one or more
-/// [PlatformViewRenderBox] instances and claim pointer events.
+/// regions in which render objects that paint on top of one or more
+/// [PlatformViewRenderBox] instances accept pointer events.
 ///
 /// The rectangles are in [root]'s coordinate space, which is physical pixels
 /// when [root] is a [RenderView].
@@ -555,9 +786,10 @@ Float64List _encodeHitTestRegionGroups(List<_PlatformViewHitTestGroup> groups) {
 ///
 /// In one sentence: walk the render tree in paint order, tracking the
 /// accumulated paint transform and clips; every time a platform view is
-/// painted, start a new group for it, and every render box painted after that
-/// which would accept a pointer event and overlaps any platform view painted
-/// so far contributes its clipped, transformed bounds to the most recent group.
+/// painted, start a new group for it, and every region in which a render
+/// box painted after that accepts pointer events is transformed and clipped,
+/// and, if it overlaps any platform view painted so far, added to the most
+/// recent group.
 ///
 /// In more detail:
 ///
@@ -592,38 +824,57 @@ Float64List _encodeHitTestRegionGroups(List<_PlatformViewHitTestGroup> groups) {
 ///     ancestor such as a [RenderStack] with [Clip.none] does not claim outside
 ///     the area that can actually receive pointer events), except for render
 ///     boxes that override [RenderBox.hitTest] to hit-test children outside
-///     their own bounds ([RenderTransform], [RenderFractionalTranslation], and
-///     [RenderFollowerLayer]). It does not clip platform views, because an
-///     overflowing platform view DOM element still receives pointer events from
-///     the browser unless visually clipped.
+///     their own bounds ([RenderTransform], [RenderFractionalTranslation],
+///     [RenderFollowerLayer], and boxes registered via
+///     [registerHitTestRegionOutsideBoundsFilter] when their callback returns
+///     true). This restriction does not apply to platform views (which still
+///     receive browser pointer events wherever they are visible), nor to a
+///     render box's own reported regions (which may extend beyond its bounds).
 /// * Subtrees that cannot be painted or receive pointer events do not claim
 ///   regions: render boxes that have never been laid out and subtrees with
 ///   singular or non-finite paint transforms are not visited at all, and no
 ///   descendant of a render object that blocks pointer events from reaching
-///   its children — such as an ignoring
-///   [RenderIgnorePointer] or [RenderSliverIgnorePointer], or an absorbing
-///   [RenderAbsorbPointer] — claims a region. Such a render object may still
-///   claim its own bounds, and a platform view in its subtree still starts a
-///   group, because the browser still delivers pointer events to the platform
-///   view.
-/// * A render box claims its bounds if it is an absorbing
-///   [RenderAbsorbPointer], or if [RenderBox.hitTestSelf] returns true at its
-///   center. An absorbing [RenderAbsorbPointer] claims its bounds after its
-///   subtree has been visited (its subtree is still visited, as described
-///   above, so that platform views inside it start their own groups), so its
-///   claim covers any platform view inside it. Boxes that only forward hits to
-///   their children do not claim a region themselves; their children are
-///   visited instead.
-/// * A claimed rectangle is kept only if it is non-empty after clipping and
-///   overlaps at least one platform view painted before it. It is attributed
-///   to the most recently painted platform view (even if it only overlaps an
-///   earlier one), because that is the platform view directly beneath it in
-///   paint order.
+///   its children — such as an ignoring [RenderIgnorePointer] or
+///   [RenderSliverIgnorePointer], an absorbing [RenderAbsorbPointer], or a
+///   render object registered via [registerHitTestRegionChildrenFilter] —
+///   claims a region. Such a render object may still claim its own regions if
+///   it is a box, and a platform view in its subtree still starts a group,
+///   because the browser still delivers pointer events to the platform view.
+/// * Each render box reports the regions in which it accepts pointer events in
+///   two places: before its descendants are visited, and after them (covering
+///   any platform view in the box's subtree). Render objects that are not
+///   boxes (such as slivers) claim no regions themselves; the boxes inside
+///   them do. By default, a render box claims its bounds before its
+///   descendants if [RenderBox.hitTestSelf] returns true at its center, and
+///   claims nothing after them. Boxes that only forward hits to their children
+///   do not claim a region themselves; their children are visited instead. An
+///   absorbing [RenderAbsorbPointer] and an ignoring [RenderIgnorePointer] skip
+///   the default pre-order [RenderBox.hitTestSelf] check while active (matching
+///   their `hitTest` implementations, so subclasses still claim pre-order when
+///   not absorbing or ignoring); an absorbing [RenderAbsorbPointer] claims its
+///   bounds after its subtree, which is still visited, as described above, so
+///   that platform views inside it start their own groups and are covered by
+///   its bounds. Likewise, a [RenderCustomPaint] whose
+///   [RenderCustomPaint.foregroundPainter] accepts pointer events at the box's
+///   center claims its bounds after its child's subtree, because the foreground
+///   painter paints on top of its child. A [RenderMouseRegion] that is not
+///   [RenderMouseRegion.opaque] claims nothing itself, but its children still
+///   claim theirs. Render boxes outside `rendering/` can customize pre- and
+///   post-order claims via [registerHitTestRegionVisitor] and
+///   [registerPostOrderHitTestRegionVisitor].
+/// * Empty, inverted, or non-finite local rectangles are skipped before
+///   transforming and clipping ([Rect.largest] is finite and accepted). A
+///   claimed rectangle is kept only if it is finite and non-empty after
+///   clipping and overlaps at least one platform view painted before it. It is
+///   attributed to the most recently painted platform view (even if it only
+///   overlaps an earlier one), because that is the platform view directly
+///   beneath it in paint order.
 /// * Platform views whose [PlatformViewRenderBox.hitTestSelf] returns false
 ///   (such as [PlatformViewHitTestBehavior.transparent] platform views) do not
 ///   receive pointer events, so they are skipped and do not start a group.
 /// * Platform views themselves are leaves of the walk; their children (if any)
-///   are not visited.
+///   are not visited, registered hit-test region hooks on them are ignored, and
+///   they do not claim regions.
 ///
 /// ## Encoding
 ///
@@ -647,16 +898,30 @@ Float64List _encodeHitTestRegionGroups(List<_PlatformViewHitTestGroup> groups) {
 Float64List? computeHitTestRegions(RenderObject root) {
   final groups = <_PlatformViewHitTestGroup>[];
 
-  // Records [globalBounds] as a hit-test region if, after clipping, it covers
-  // a platform view that has already been painted.
-  void addClaimedRect(Rect globalBounds, Rect? paintClip, Rect? hitClip) {
-    var claimedRect = globalBounds;
-    if (paintClip != null) {
-      claimedRect = claimedRect.intersect(paintClip);
+  // The transform and clips of the node whose regions are currently being
+  // collected by [claimRegion]. A single visitor is shared by the whole walk
+  // so that no closure is allocated per node; this is safe because pre- and
+  // post-order region visitors report synchronously and never re-enter the walk.
+  final rootTransform = Matrix4.identity();
+  var currentTransform = rootTransform;
+  Rect? currentPaintClip;
+  Rect? currentHitClip;
+  void claimRegion(Rect localRect) {
+    // Reject non-finite rects (NaN or infinite edges) and empty/inverted rects
+    // up front: an empty or inverted rect's transformed bounding box can be
+    // non-empty, Rect.isEmpty is false for NaN edges (which
+    // MatrixUtils.transformRect can drop under rotation to yield a finite box),
+    // and intersecting with [currentPaintClip] or [currentHitClip] can clamp an
+    // infinite edge to a finite value. Rect.largest is finite and passes
+    // through.
+    if (!localRect.isFinite || localRect.isEmpty) {
+      return;
     }
-    if (hitClip != null) {
-      claimedRect = claimedRect.intersect(hitClip);
-    }
+    // Map the local rect into the root coordinate space and clip it to what
+    // can actually be hit.
+    Rect claimedRect = MatrixUtils.transformRect(currentTransform, localRect);
+    claimedRect = _intersectClip(currentPaintClip, claimedRect);
+    claimedRect = _intersectClip(currentHitClip, claimedRect);
     if (!claimedRect.isFinite || claimedRect.isEmpty) {
       return;
     }
@@ -672,20 +937,6 @@ Float64List? computeHitTestRegions(RenderObject root) {
         return;
       }
     }
-  }
-
-  // Returns the clip, in [parent]'s coordinate space, that [parent] applies
-  // when painting [child], or null if it does not clip it.
-  Rect? paintClipOf(RenderObject parent, RenderObject child) {
-    // A viewport describes the clip of a sliver that a pinned or floating
-    // sliver overlaps as starting where the overlap ends, so that content
-    // scrolled under a pinned header is not reported as visible to
-    // accessibility. That content is still painted (under the header), so the
-    // viewport's own bounds are used instead.
-    if (parent is RenderViewportBase) {
-      return parent.clipBehavior == Clip.none ? null : Offset.zero & parent.size;
-    }
-    return parent.describeApproximatePaintClip(child);
   }
 
   // Visits [node] and its descendants in paint order (see above). [transform] maps
@@ -709,7 +960,8 @@ Float64List? computeHitTestRegions(RenderObject root) {
     // Boxes that have never been laid out and slivers that are not visible are
     // neither painted nor hit tested, and computing clips or transforms may
     // read their size or geometry.
-    if (node is RenderBox && !node.hasSize) {
+    final RenderBox? box = node is RenderBox ? node : null;
+    if (box != null && !box.hasSize) {
       return;
     }
     if (node is RenderSliver && !(node.geometry?.visible ?? false)) {
@@ -725,7 +977,8 @@ Float64List? computeHitTestRegions(RenderObject root) {
     // (such as those inside Opacity(0.0) or a hidden Visibility with
     // maintainSize: true) and platform views that do not hit-test themselves
     // (such as PlatformViewHitTestBehavior.transparent views) do not receive
-    // pointer events and are skipped.
+    // pointer events and are skipped. Platform views are strictly leaves of the
+    // walk, so handle them before looking up or invoking any hooks.
     //
     // Only [paintClip] applies to platform views, not [hitClip]: a platform
     // view overflowing a non-clipping RenderBox ancestor (such as an
@@ -737,13 +990,11 @@ Float64List? computeHitTestRegions(RenderObject root) {
         return;
       }
       if (!node.size.isEmpty) {
-        Rect platformViewRect = MatrixUtils.transformRect(transform, Offset.zero & node.size);
-        if (!platformViewRect.isFinite || platformViewRect.isEmpty) {
+        final Rect globalRect = MatrixUtils.transformRect(transform, Offset.zero & node.size);
+        if (!globalRect.isFinite || globalRect.isEmpty) {
           return;
         }
-        if (paintClip != null) {
-          platformViewRect = platformViewRect.intersect(paintClip);
-        }
+        final Rect platformViewRect = _intersectClip(paintClip, globalRect);
         groups.add((
           viewId: node.controller.viewId,
           platformViewRect: platformViewRect,
@@ -753,34 +1004,42 @@ Float64List? computeHitTestRegions(RenderObject root) {
       return;
     }
 
-    // Nothing can cover a platform view until one has been painted, and
-    // render objects that pointer events cannot reach never claim a region.
-    // An absorbing AbsorbPointer claims its bounds after its subtree has been
-    // visited (see below), so it is skipped here.
-    Rect? globalBounds;
-    if (groups.isNotEmpty &&
-        canClaim &&
-        node is RenderBox &&
-        node is! RenderAbsorbPointer &&
-        !node.size.isEmpty &&
-        // ignore: invalid_use_of_protected_member
-        node.hitTestSelf(node.size.center(Offset.zero))) {
-      globalBounds = MatrixUtils.transformRect(transform, Offset.zero & node.size);
-      addClaimedRect(globalBounds, paintClip, hitClip);
-    }
+    // This is the only hook lookup for [node].
+    final _HitTestRegionHooks? hooks = _hasHitTestRegionHooks ? _hitTestRegionHooks[node] : null;
 
     // Pointer events reach [node]'s children only if they reach [node] and
     // [node] passes them on. A render object that stops them from reaching its
     // children (an ignoring RenderIgnorePointer or RenderSliverIgnorePointer,
-    // or an absorbing RenderAbsorbPointer) may still claim its own bounds, but
+    // or an absorbing RenderAbsorbPointer) may still claim its own regions (an
+    // absorbing AbsorbPointer claims its bounds after its subtree), but
     // nothing in its subtree does.
-    final bool childrenCanClaim = canClaim && _hitTestsChildrenFor(node);
-    var childHitClip = hitClip;
-    bool computedChildHitClip = !childrenCanClaim;
+    final bool childrenCanClaim = canClaim && _hitTestsChildrenFor(node, hooks: hooks);
+
+    // Nothing can cover a platform view until one has been painted, and
+    // render objects that pointer events cannot reach never claim a region.
+    // Only boxes claim; regions on top of the subtree are claimed below.
+    if (groups.isNotEmpty && canClaim && box != null) {
+      currentTransform = transform;
+      currentPaintClip = paintClip;
+      currentHitClip = hitClip;
+      _visitHitTestRegionsFor(box, claimRegion, hooks: hooks);
+    }
+
+    // A box whose hitTest rejects positions outside of its bounds before hit
+    // testing its children restricts where its descendants can be hit, even
+    // if it does not clip their painting. Computed lazily on the first laid-out
+    // child so leaf boxes and skipped containers avoid transforming and
+    // intersecting their own bounds, and skipped when nothing in the subtree
+    // can claim or [paintClip]/[hitClip] is already empty.
+    var descendantsHitClip = hitClip;
+    bool hasDescendantsHitClip =
+        !childrenCanClaim ||
+        box == null ||
+        (paintClip != null && paintClip.isEmpty) ||
+        (hitClip != null && hitClip.isEmpty);
+
     // Descend into the painted children in paint order, accumulating each
-    // child's paint transform and clips. This is the only hook lookup for
-    // [node].
-    final _HitTestRegionHooks? hooks = _hasHitTestRegionHooks ? _hitTestRegionHooks[node] : null;
+    // child's paint transform and clips.
     _visitChildrenInPaintOrderFor(node, (RenderObject child) {
       // A box that has never been laid out (for example, an overlay entry
       // that has been offstage since it was inserted) is not painted, and
@@ -788,27 +1047,13 @@ Float64List? computeHitTestRegions(RenderObject root) {
       if (child is RenderBox && !child.hasSize) {
         return;
       }
-      if (!computedChildHitClip) {
-        computedChildHitClip = true;
-        // Standard RenderBox.hitTest checks size.contains(position) before
-        // descending into children, so Flutter descendants cannot receive
-        // pointer events outside this box's bounds unless this box overrides
-        // hitTest to skip that check.
-        if (node is RenderBox && !_hitTestsChildrenOutsideBoundsFor(node)) {
-          if (node.size.isEmpty) {
-            // Avoid transforming an empty size: rotating a degenerate rect such
-            // as Size(0, 100) inflates into a non-empty axis-aligned bounding box.
-            childHitClip = Rect.zero;
-          } else if (globalBounds != null) {
-            childHitClip = childHitClip == null
-                ? globalBounds
-                : childHitClip!.intersect(globalBounds);
-          } else {
-            childHitClip = _intersectLocalClip(childHitClip, transform, Offset.zero & node.size);
-          }
+      if (!hasDescendantsHitClip && box != null) {
+        hasDescendantsHitClip = true;
+        if (!_hitTestsChildrenOutsideBoundsFor(box, hooks: hooks)) {
+          descendantsHitClip = _intersectLocalClip(hitClip, transform, Offset.zero & box.size);
         }
       }
-      final Rect? localClip = paintClipOf(node, child);
+      final Rect? localClip = _paintClipOf(node, child);
       final Rect? childPaintClip = localClip == null
           ? paintClip
           : _intersectLocalClip(paintClip, transform, localClip);
@@ -818,32 +1063,27 @@ Float64List? computeHitTestRegions(RenderObject root) {
         child,
         childTransform,
         childPaintClip,
-        childHitClip,
+        descendantsHitClip,
         canClaim: childrenCanClaim,
         isPainted: isPainted && node.paintsChild(child),
       );
     }, hooks: hooks);
 
-    // An absorbing AbsorbPointer absorbs pointer events over its whole bounds,
-    // including over any platform view inside it, so it claims its bounds
-    // after its subtree has been visited (its subtree claims nothing, because
-    // _hitTestsChildrenFor returns false). That way the claim lands in the
-    // group of the last platform view painted inside it, if any, and covers
-    // that platform view too.
-    if (groups.isNotEmpty &&
-        canClaim &&
-        node is RenderAbsorbPointer &&
-        node.absorbing &&
-        !node.size.isEmpty) {
-      addClaimedRect(
-        MatrixUtils.transformRect(transform, Offset.zero & node.size),
-        paintClip,
-        hitClip,
-      );
+    // Regions that [node] claims on top of its subtree (for example, an
+    // absorbing AbsorbPointer, or a foreground painter) are claimed after its
+    // descendants, so that they cover any platform view in its subtree. The
+    // groups are checked again because such a platform view may have just
+    // started the first one, and the transform and clips are reset because
+    // visiting the children overwrote them.
+    if (groups.isNotEmpty && canClaim && box != null) {
+      currentTransform = transform;
+      currentPaintClip = paintClip;
+      currentHitClip = hitClip;
+      _visitPostOrderHitTestRegionsFor(box, claimRegion, hooks: hooks);
     }
   }
 
-  visit(root, Matrix4.identity(), null, null, canClaim: true, isPainted: true);
+  visit(root, rootTransform, null, null, canClaim: true, isPainted: true);
 
   if (groups.isEmpty) {
     return null;

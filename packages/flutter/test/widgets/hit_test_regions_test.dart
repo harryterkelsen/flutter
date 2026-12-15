@@ -199,6 +199,22 @@ class _PaintCounter extends CustomPainter {
   bool shouldRepaint(_PaintCounter oldDelegate) => false;
 }
 
+/// Paints nothing and answers every [hitTest] with [hit].
+class _HitTestPainter extends CustomPainter {
+  const _HitTestPainter(this.hit);
+
+  final bool? hit;
+
+  @override
+  void paint(Canvas canvas, Size size) {}
+
+  @override
+  bool? hitTest(Offset position) => hit;
+
+  @override
+  bool shouldRepaint(_HitTestPainter oldDelegate) => hit != oldDelegate.hit;
+}
+
 /// Keeps [child] alive when it is scrolled out of view.
 class _KeepAlive extends StatefulWidget {
   const _KeepAlive({required this.child});
@@ -1692,4 +1708,73 @@ void main() {
     },
     semanticsEnabled: false,
   );
+
+  testWidgets('CustomPaint claims its rect exactly when its painters hit test it', (
+    WidgetTester tester,
+  ) async {
+    enablePass(tester);
+
+    final cases =
+        <({String description, CustomPainter? painter, CustomPainter? foreground, bool claims})>[
+          (
+            description: 'painter hit',
+            painter: const _HitTestPainter(true),
+            foreground: null,
+            claims: true,
+          ),
+          (
+            description: 'painter miss',
+            painter: const _HitTestPainter(false),
+            foreground: null,
+            claims: false,
+          ),
+          (
+            description: 'painter default',
+            painter: const _HitTestPainter(null),
+            foreground: null,
+            claims: true,
+          ),
+          (
+            description: 'foreground hit',
+            painter: null,
+            foreground: const _HitTestPainter(true),
+            claims: true,
+          ),
+          (
+            description: 'foreground miss',
+            painter: null,
+            foreground: const _HitTestPainter(false),
+            claims: false,
+          ),
+          (
+            description: 'foreground default',
+            painter: null,
+            foreground: const _HitTestPainter(null),
+            claims: false,
+          ),
+        ];
+
+    for (final c in cases) {
+      await tester.pumpWidget(
+        _stackOverPlatformView(<Widget>[
+          _positioned(
+            const Rect.fromLTWH(10, 20, 100, 50),
+            CustomPaint(painter: c.painter, foregroundPainter: c.foreground),
+          ),
+        ]),
+      );
+
+      expect(
+        _lastRegions(),
+        equals(
+          c.claims
+              ? <int, Set<Rect>>{
+                  1: <Rect>{const Rect.fromLTWH(10, 20, 100, 50)},
+                }
+              : <int, Set<Rect>>{1: <Rect>{}},
+        ),
+        reason: c.description,
+      );
+    }
+  });
 }
