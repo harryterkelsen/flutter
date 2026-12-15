@@ -890,9 +890,13 @@ bool debugIsSimple2dScaleTranslate(Matrix4 transform) => _isSimple2dScaleTransla
 
 // Maps [localRect] by [transform] into the root coordinate space, using a fast
 // path when [isSimple] (from [_isSimple2dScaleTranslate]) is true and
-// [localRect] is finite.
+// [localRect] contains no NaN coordinates.
+//
+// Because [_isSimple2dScaleTranslate] guarantees positive finite scale factors
+// and finite translations, scaling and translating infinite edges preserves
+// their sign without producing `0.0 * infinity = NaN` off-diagonal terms.
 Rect _toGlobal(Rect localRect, Matrix4 transform, {required bool isSimple}) {
-  if (isSimple && localRect.isFinite) {
+  if (isSimple && !localRect.hasNaN) {
     final Float64List s = transform.storage;
     final double sx = s[0];
     final double sy = s[5];
@@ -911,11 +915,14 @@ Rect _toGlobal(Rect localRect, Matrix4 transform, {required bool isSimple}) {
   return MatrixUtils.transformRect(transform, localRect);
 }
 
-// Maps [localRect] by [transform] into the root coordinate space, short-circuiting
-// empty local rects to [Rect.zero] before transforming so rotation does not
-// inflate a degenerate zero-area segment into a non-empty bounding box.
+// Maps [localRect] by [transform] into the root coordinate space,
+// short-circuiting empty or NaN local rects to [Rect.zero] before transforming
+// so rotation does not inflate a degenerate zero-area segment — or the finite
+// corners of a partially-NaN rect — into a non-empty bounding box.
 Rect _toGlobalOrZero(Rect localRect, Matrix4 transform, {required bool isSimple}) {
-  return localRect.isEmpty ? Rect.zero : _toGlobal(localRect, transform, isSimple: isSimple);
+  return localRect.isEmpty || localRect.hasNaN
+      ? Rect.zero
+      : _toGlobal(localRect, transform, isSimple: isSimple);
 }
 
 bool _isInterceptablePlatformView(PlatformViewRenderBox view) {
