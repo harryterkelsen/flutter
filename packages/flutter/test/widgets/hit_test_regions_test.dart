@@ -1137,6 +1137,89 @@ void main() {
         1: <Rect>{overlay},
       });
     });
+
+    testWidgets(
+      'unpainted SliverVisibility subtrees with maintainSize start no platform-view groups '
+      'until visible',
+      (WidgetTester tester) async {
+        enablePass(tester);
+
+        bool sliverVisibilityPaintsChild() {
+          final RenderObject renderObject = tester.renderObject(find.byType(SliverVisibility));
+          late RenderObject child;
+          renderObject.visitChildren((RenderObject c) => child = c);
+          return renderObject.paintsChild(child);
+        }
+
+        // Hidden with maintainInteractivity: false — no platform-view group and
+        // no claims from the hidden sliver.
+        await tester.pumpWidget(
+          build(
+            (Widget sliver) => SliverVisibility(
+              visible: false,
+              maintainSize: true,
+              maintainAnimation: true,
+              maintainState: true,
+              sliver: sliver,
+            ),
+          ),
+        );
+        expect(find.byType(PlatformViewSurface, skipOffstage: false), findsNWidgets(2));
+        expect(_lastRegions(), <int, Set<Rect>>{
+          1: <Rect>{overlay},
+        });
+        expect(sliverVisibilityPaintsChild(), isFalse);
+
+        // Toggling visible: false -> true paints PV 2 and restores claims.
+        await tester.pumpWidget(
+          build(
+            (Widget sliver) => SliverVisibility(
+              maintainSize: true,
+              maintainAnimation: true,
+              maintainState: true,
+              sliver: sliver,
+            ),
+          ),
+        );
+        expect(_lastRegions().keys, <int>[1, 2]);
+        expect(_lastRegions(), <int, Set<Rect>>{
+          1: <Rect>{above},
+          2: <Rect>{below, overlay},
+        });
+        expect(sliverVisibilityPaintsChild(), isTrue);
+
+        // Hidden with maintainInteractivity: true via SliverVisibility.maintain
+        // — PV 2 starts no group, while hit targets inside still claim on PV 1.
+        await tester.pumpWidget(
+          build((Widget sliver) => SliverVisibility.maintain(visible: false, sliver: sliver)),
+        );
+        expect(find.byType(PlatformViewSurface, skipOffstage: false), findsNWidgets(2));
+        expect(_lastRegions(), <int, Set<Rect>>{
+          1: <Rect>{above, below, overlay},
+        });
+        expect(sliverVisibilityPaintsChild(), isFalse);
+
+        // Toggling SliverVisibility.maintain visible: false -> true starts PV 2.
+        await tester.pumpWidget(
+          build((Widget sliver) => SliverVisibility.maintain(sliver: sliver)),
+        );
+        expect(_lastRegions().keys, <int>[1, 2]);
+        expect(_lastRegions(), <int, Set<Rect>>{
+          1: <Rect>{above},
+          2: <Rect>{below, overlay},
+        });
+        expect(sliverVisibilityPaintsChild(), isTrue);
+
+        // Toggling back to false drops PV 2's group while keeping claims on PV 1.
+        await tester.pumpWidget(
+          build((Widget sliver) => SliverVisibility.maintain(visible: false, sliver: sliver)),
+        );
+        expect(_lastRegions(), <int, Set<Rect>>{
+          1: <Rect>{above, below, overlay},
+        });
+        expect(sliverVisibilityPaintsChild(), isFalse);
+      },
+    );
   });
 
   testWidgets('platform views laid out in the cache extent of a reversed list start no group', (
@@ -1317,13 +1400,18 @@ void main() {
   );
 
   testWidgets(
-    'unpainted Opacity(0.0), FadeTransition(0.0), and SliverOpacity(0.0) subtrees claim regions '
-    'over earlier platform views without starting platform-view groups',
+    'unpainted Opacity, FadeTransition, SliverOpacity, and SliverFadeTransition subtrees claim '
+    'regions over earlier platform views without starting platform-view groups',
     (WidgetTester tester) async {
       enablePass(tester);
       const opacityClaim = Rect.fromLTWH(10, 10, 60, 30);
       const fadeClaim = Rect.fromLTWH(20, 50, 60, 30);
+      const subAlphaFadeClaim = Rect.fromLTWH(20, 90, 60, 30);
       const sliverClaim = Rect.fromLTWH(0, 100, 800, 40);
+      const sliverFadeClaim = Rect.fromLTWH(0, 240, 800, 40);
+      final subAlphaNotifier = ValueNotifier<double>(0.4 / 255);
+      addTearDown(subAlphaNotifier.dispose);
+      final subAlphaOpacity = Animation<double>.fromValueListenable(subAlphaNotifier);
 
       await tester.pumpWidget(
         Directionality(
@@ -1334,9 +1422,9 @@ void main() {
                 rect: const Rect.fromLTWH(0, 0, 800, 600),
                 child: _platformView(1),
               ),
-              // Platform views inside unpainted zero-opacity wrappers start no
-              // groups, while hit-testable targets inside them still claim
-              // over platform view 1.
+              // Platform views inside unpainted zero-opacity and sub-alpha
+              // wrappers start no groups, while hit-testable targets inside
+              // them still claim over platform view 1.
               Positioned.fromRect(
                 rect: const Rect.fromLTWH(100, 100, 100, 100),
                 child: Opacity(opacity: 0.0, child: _platformView(2)),
@@ -1362,6 +1450,17 @@ void main() {
                   child: Listener(behavior: HitTestBehavior.opaque),
                 ),
               ),
+              Positioned.fromRect(
+                rect: const Rect.fromLTWH(340, 100, 100, 100),
+                child: FadeTransition(opacity: subAlphaOpacity, child: _platformView(5)),
+              ),
+              Positioned.fromRect(
+                rect: subAlphaFadeClaim,
+                child: FadeTransition(
+                  opacity: subAlphaOpacity,
+                  child: const Listener(behavior: HitTestBehavior.opaque),
+                ),
+              ),
               Positioned.fill(
                 child: CustomScrollView(
                   hitTestBehavior: HitTestBehavior.deferToChild,
@@ -1380,6 +1479,20 @@ void main() {
                         ),
                       ),
                     ),
+                    SliverFadeTransition(
+                      opacity: subAlphaOpacity,
+                      sliver: SliverToBoxAdapter(
+                        child: Column(
+                          children: <Widget>[
+                            SizedBox(height: 100, child: _platformView(6)),
+                            const SizedBox(
+                              height: 40,
+                              child: Listener(behavior: HitTestBehavior.opaque),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
                   ],
                 ),
               ),
@@ -1388,10 +1501,140 @@ void main() {
         ),
       );
 
-      expect(find.byType(PlatformViewSurface, skipOffstage: false), findsNWidgets(4));
+      expect(find.byType(PlatformViewSurface, skipOffstage: false), findsNWidgets(6));
       expect(_lastRegions(), <int, Set<Rect>>{
-        1: <Rect>{opacityClaim, fadeClaim, sliverClaim},
+        1: <Rect>{opacityClaim, fadeClaim, subAlphaFadeClaim, sliverClaim, sliverFadeClaim},
       });
+
+      // Raising the animated opacity to 1 / 255 (alpha == 1) starts groups for
+      // PV 5 and PV 6; under CustomScrollView's default firstIsTop paint order,
+      // SliverFadeTransition (PV 6) paints before SliverOpacity (sliverClaim).
+      subAlphaNotifier.value = 1 / 255;
+      await tester.pump();
+      expect(_lastRegions().keys, <int>[1, 5, 6]);
+      expect(_lastRegions(), <int, Set<Rect>>{
+        1: <Rect>{opacityClaim, fadeClaim},
+        5: <Rect>{subAlphaFadeClaim},
+        6: <Rect>{sliverFadeClaim, sliverClaim},
+      });
+    },
+  );
+
+  testWidgets(
+    'unpainted Visibility subtrees with maintainSize start no platform-view groups until visible',
+    (WidgetTester tester) async {
+      enablePass(tester);
+      const above = Rect.fromLTWH(10, 10, 60, 30);
+      const below = Rect.fromLTWH(120, 120, 60, 30);
+      const overlay = Rect.fromLTWH(150, 150, 50, 50);
+
+      Widget build(Widget Function(Widget child) wrap) {
+        return Directionality(
+          textDirection: TextDirection.ltr,
+          child: Stack(
+            children: <Widget>[
+              Positioned.fill(child: _platformView(1)),
+              Positioned.fill(
+                child: wrap(
+                  Stack(
+                    children: <Widget>[
+                      Positioned.fromRect(
+                        rect: above,
+                        child: const Listener(behavior: HitTestBehavior.opaque),
+                      ),
+                      Positioned.fromRect(
+                        rect: const Rect.fromLTWH(100, 100, 200, 200),
+                        child: _platformView(2),
+                      ),
+                      Positioned.fromRect(
+                        rect: below,
+                        child: const Listener(behavior: HitTestBehavior.opaque),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+              Positioned.fromRect(
+                rect: overlay,
+                child: const Listener(behavior: HitTestBehavior.opaque),
+              ),
+            ],
+          ),
+        );
+      }
+
+      bool visibilityPaintsChild() {
+        final RenderObject renderObject = tester.renderObject(find.byType(Visibility));
+        late RenderObject child;
+        renderObject.visitChildren((RenderObject c) => child = c);
+        return renderObject.paintsChild(child);
+      }
+
+      // Hidden with maintainInteractivity: false — no platform-view group and
+      // no claims from the hidden subtree.
+      await tester.pumpWidget(
+        build(
+          (Widget child) => Visibility(
+            visible: false,
+            maintainSize: true,
+            maintainAnimation: true,
+            maintainState: true,
+            child: child,
+          ),
+        ),
+      );
+      expect(find.byType(PlatformViewSurface, skipOffstage: false), findsNWidgets(2));
+      expect(_lastRegions(), <int, Set<Rect>>{
+        1: <Rect>{overlay},
+      });
+      expect(visibilityPaintsChild(), isFalse);
+
+      // Toggling visible: false -> true paints PV 2 and restores claims.
+      await tester.pumpWidget(
+        build(
+          (Widget child) => Visibility(
+            maintainSize: true,
+            maintainAnimation: true,
+            maintainState: true,
+            child: child,
+          ),
+        ),
+      );
+      expect(_lastRegions().keys, <int>[1, 2]);
+      expect(_lastRegions(), <int, Set<Rect>>{
+        1: <Rect>{above},
+        2: <Rect>{below, overlay},
+      });
+      expect(visibilityPaintsChild(), isTrue);
+
+      // Hidden with maintainInteractivity: true via Visibility.maintain — PV 2
+      // starts no group, while hit targets inside still claim on PV 1.
+      await tester.pumpWidget(
+        build((Widget child) => Visibility.maintain(visible: false, child: child)),
+      );
+      expect(find.byType(PlatformViewSurface, skipOffstage: false), findsNWidgets(2));
+      expect(_lastRegions(), <int, Set<Rect>>{
+        1: <Rect>{above, below, overlay},
+      });
+      expect(visibilityPaintsChild(), isFalse);
+
+      // Toggling Visibility.maintain visible: false -> true starts PV 2.
+      await tester.pumpWidget(build((Widget child) => Visibility.maintain(child: child)));
+      expect(_lastRegions().keys, <int>[1, 2]);
+      expect(_lastRegions(), <int, Set<Rect>>{
+        1: <Rect>{above},
+        2: <Rect>{below, overlay},
+      });
+      expect(visibilityPaintsChild(), isTrue);
+
+      // Toggling back to false drops PV 2's group while keeping claims on PV 1.
+      await tester.pumpWidget(
+        build((Widget child) => Visibility.maintain(visible: false, child: child)),
+      );
+      expect(_lastRegions(), <int, Set<Rect>>{
+        1: <Rect>{above, below, overlay},
+      });
+      expect(visibilityPaintsChild(), isFalse);
     },
   );
 

@@ -5,6 +5,7 @@
 import 'dart:math' as math;
 import 'dart:ui' as ui;
 
+import 'package:flutter/animation.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/rendering.dart';
@@ -1765,6 +1766,126 @@ void main() {
           3: [claimOverPv3],
         }),
       );
+    });
+
+    test('RenderAnimatedOpacity and RenderSliverAnimatedOpacity paintsChild matches the alpha '
+        'rounding threshold', () {
+      final opacityNotifier = ValueNotifier<double>(0.4 / 255);
+      addTearDown(opacityNotifier.dispose);
+      final opacity = Animation<double>.fromValueListenable(opacityNotifier);
+
+      final RenderBox boxChild = _hitTarget();
+      final RenderSliver sliverChild = _sliver(100, _hitTarget());
+      final animatedOpacity = RenderAnimatedOpacity(opacity: opacity, child: boxChild);
+      final sliverAnimatedOpacity = RenderSliverAnimatedOpacity(
+        opacity: opacity,
+        sliver: sliverChild,
+      );
+      final owner = PipelineOwner();
+      addTearDown(() {
+        if (animatedOpacity.attached) {
+          animatedOpacity.detach();
+        }
+        if (sliverAnimatedOpacity.attached) {
+          sliverAnimatedOpacity.detach();
+        }
+        animatedOpacity.dispose();
+        sliverAnimatedOpacity.dispose();
+        owner.dispose();
+      });
+
+      // Before attach, construction initialized _alpha from the sub-alpha
+      // opacity, which rounds to alpha 0 and is not painted.
+      expect(animatedOpacity.paintsChild(boxChild), isFalse);
+      expect(sliverAnimatedOpacity.paintsChild(sliverChild), isFalse);
+
+      animatedOpacity.attach(owner);
+      sliverAnimatedOpacity.attach(owner);
+
+      const cases = <(double, bool)>[
+        (0.0, false),
+        (0.4 / 255, false),
+        (0.49 / 255, false),
+        (0.5 / 255, true),
+        (1 / 255, true),
+        (1.0, true),
+      ];
+      for (final (double value, bool expectedPaints) in cases) {
+        opacityNotifier.value = value;
+        expect(animatedOpacity.paintsChild(boxChild), expectedPaints, reason: 'box $value');
+        expect(
+          sliverAnimatedOpacity.paintsChild(sliverChild),
+          expectedPaints,
+          reason: 'sliver $value',
+        );
+      }
+    });
+
+    test('sub-alpha RenderAnimatedOpacity and RenderSliverAnimatedOpacity subtrees claim over '
+        'earlier platform views without starting groups', () {
+      const boxClaim = Rect.fromLTWH(10, 10, 50, 40);
+      const sliverClaim = Rect.fromLTWH(10, 300, 150, 40);
+      final opacityNotifier = ValueNotifier<double>(0.4 / 255);
+      addTearDown(opacityNotifier.dispose);
+      final opacity = Animation<double>.fromValueListenable(opacityNotifier);
+
+      final RenderStack root = _stack(<RenderBox>[
+        _at(const Rect.fromLTWH(0, 0, 800, 600), _platformView(1)),
+        _at(
+          const Rect.fromLTWH(0, 0, 200, 200),
+          RenderAnimatedOpacity(
+            opacity: opacity,
+            child: _stack(<RenderBox>[
+              _at(const Rect.fromLTWH(0, 0, 100, 100), _platformView(2)),
+              _at(boxClaim, _hitTarget()),
+            ]),
+          ),
+        ),
+        _at(
+          const Rect.fromLTWH(0, 200, 800, 400),
+          RenderViewport(
+            crossAxisDirection: AxisDirection.right,
+            offset: ViewportOffset.zero(),
+            children: <RenderSliver>[
+              RenderSliverAnimatedOpacity(
+                opacity: opacity,
+                sliver: _sliver(
+                  200,
+                  _stack(<RenderBox>[
+                    _at(const Rect.fromLTWH(0, 0, 200, 200), _platformView(3)),
+                    _at(const Rect.fromLTWH(10, 100, 150, 40), _hitTarget()),
+                  ]),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ]);
+
+      final Float64List unpaintedExpected = _payload(<(int, List<Rect>)>[
+        (1, <Rect>[boxClaim, sliverClaim]),
+      ]);
+      final Float64List paintedExpected = _payload(<(int, List<Rect>)>[
+        (1, <Rect>[]),
+        (2, <Rect>[boxClaim]),
+        (3, <Rect>[sliverClaim]),
+      ]);
+
+      // Opacities below 0.5 / 255 round to alpha 0, so neither platform view
+      // paints or starts a group, while their hit targets still claim on PV 1.
+      expect(regionsFor(root), unpaintedExpected);
+      expect(computeHitTestRegions(root), unpaintedExpected);
+
+      // Once opacity reaches alpha >= 1, both platform views paint and start
+      // groups that capture their respective hit targets.
+      opacityNotifier.value = 1 / 255;
+      expect(regionsAfterFrame(), paintedExpected);
+
+      opacityNotifier.value = 0.5 / 255;
+      expect(regionsAfterFrame(), paintedExpected);
+
+      opacityNotifier.value = 0.49 / 255;
+      expect(regionsAfterFrame(), unpaintedExpected);
     });
   });
 
