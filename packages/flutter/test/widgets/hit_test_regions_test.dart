@@ -2284,6 +2284,173 @@ void main() {
     },
   );
 
+  testWidgets(
+    'platform view scrolled or clipped out of a SingleChildScrollView or ClipRect emits no group',
+    (WidgetTester tester) async {
+      enablePass(tester);
+      const overlay = Rect.fromLTWH(20, 20, 80, 40);
+      final controller = ScrollController();
+      addTearDown(controller.dispose);
+
+      await tester.pumpWidget(
+        Directionality(
+          textDirection: TextDirection.ltr,
+          child: Stack(
+            children: <Widget>[
+              Positioned(
+                left: 0,
+                top: 0,
+                width: 400,
+                height: 200,
+                child: SingleChildScrollView(
+                  controller: controller,
+                  child: Column(
+                    children: <Widget>[
+                      SizedBox(width: 400, height: 150, child: _platformView(1)),
+                      const SizedBox(width: 400, height: 600),
+                    ],
+                  ),
+                ),
+              ),
+              Positioned.fromRect(
+                rect: overlay,
+                child: const Listener(behavior: HitTestBehavior.opaque),
+              ),
+            ],
+          ),
+        ),
+      );
+
+      expect(_lastRegions(), <int, Set<Rect>>{
+        1: <Rect>{overlay},
+      });
+
+      // Scroll PV1 completely above the viewport's paint clip while keeping the
+      // SingleChildScrollView child mounted and visited.
+      controller.jumpTo(250);
+      await tester.pump();
+      expect(find.byType(PlatformViewSurface), findsOneWidget);
+      expect(_lastPayload(), isNull);
+      expect(
+        computeHitTestRegions(RendererBinding.instance.renderViews.single, enableEarlyStop: false),
+        isNull,
+      );
+
+      // Scrolling back into the viewport restores PV1's group and claim.
+      controller.jumpTo(0);
+      await tester.pump();
+      expect(_lastRegions(), <int, Set<Rect>>{
+        1: <Rect>{overlay},
+      });
+
+      // A platform view translated outside a ClipRect emits no group.
+      await tester.pumpWidget(
+        Directionality(
+          textDirection: TextDirection.ltr,
+          child: Stack(
+            children: <Widget>[
+              Positioned(
+                left: 0,
+                top: 0,
+                width: 100,
+                height: 100,
+                child: ClipRect(
+                  child: Transform.translate(
+                    offset: const Offset(200, 200),
+                    child: _platformView(2),
+                  ),
+                ),
+              ),
+              const Positioned(
+                left: 210,
+                top: 210,
+                width: 50,
+                height: 50,
+                child: Listener(behavior: HitTestBehavior.opaque),
+              ),
+            ],
+          ),
+        ),
+      );
+      expect(_lastPayload(), isNull);
+    },
+  );
+
+  testWidgets(
+    'ModalBarrier covering a visible platform view prunes trailing content and skips clipped-out sibling platform views',
+    (WidgetTester tester) async {
+      enablePass(tester);
+      const barrier = Rect.fromLTWH(0, 0, 800, 600);
+      final GlobalKey trailingCounterKey = GlobalKey();
+      final controller = ScrollController(initialScrollOffset: 250);
+      addTearDown(controller.dispose);
+
+      await tester.pumpWidget(
+        Directionality(
+          textDirection: TextDirection.ltr,
+          child: Stack(
+            children: <Widget>[
+              Positioned(
+                left: 0,
+                top: 0,
+                width: 100,
+                height: 100,
+                child: ClipRect(
+                  child: Transform.translate(
+                    offset: const Offset(200, 200),
+                    child: _platformView(1),
+                  ),
+                ),
+              ),
+              Positioned(left: 0, top: 0, width: 300, height: 300, child: _platformView(2)),
+              const Positioned.fill(child: ModalBarrier(dismissible: false)),
+              Positioned(
+                left: 400,
+                top: 0,
+                width: 200,
+                height: 150,
+                child: SingleChildScrollView(
+                  controller: controller,
+                  child: Column(
+                    children: <Widget>[
+                      SizedBox(width: 200, height: 150, child: _platformView(3)),
+                      const SizedBox(width: 200, height: 400),
+                    ],
+                  ),
+                ),
+              ),
+              Positioned(
+                left: 50,
+                top: 50,
+                width: 100,
+                height: 100,
+                child: _VisitCounter(
+                  key: trailingCounterKey,
+                  child: const Listener(behavior: HitTestBehavior.opaque),
+                ),
+              ),
+            ],
+          ),
+        ),
+      );
+
+      final _RenderVisitCounter trailingCounter = tester.renderObject<_RenderVisitCounter>(
+        find.byKey(trailingCounterKey),
+      );
+      expect(_lastRegions(), <int, Set<Rect>>{
+        2: <Rect>{barrier},
+      });
+      expect(trailingCounter.visitChildrenCount, 0);
+
+      final Float64List? withoutEarlyStop = computeHitTestRegions(
+        RendererBinding.instance.renderViews.single,
+        enableEarlyStop: false,
+      );
+      expect(_lastPayload(), equals(withoutEarlyStop));
+      expect(trailingCounter.visitChildrenCount, 1);
+    },
+  );
+
   // The second call sees the flag that the first call turned on,
   // so only the first call's teardown may decide the final value.
   for (final (String name, void Function(WidgetTester) helper)
