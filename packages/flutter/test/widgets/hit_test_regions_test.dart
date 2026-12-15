@@ -2082,7 +2082,7 @@ void main() {
   );
 
   testWidgets(
-    'reparenting a GlobalKey-keyed platform view within a view updates regions and skips the vacated pre-platform-view branch',
+    'reparenting or removing a platform view within a view updates regions and skips the vacated pre-platform-view branch',
     (WidgetTester tester) async {
       _enableHitTestRegionsPass(tester);
 
@@ -2092,7 +2092,7 @@ void main() {
       const secondButton = Rect.fromLTWH(320, 40, 80, 40);
       final Widget keyedPv = KeyedSubtree(key: pvKey, child: _platformView(1));
 
-      Widget buildTree({required bool inFirstBranch}) {
+      Widget buildTree({required bool inFirstBranch, bool includeSecondView = false}) {
         return Directionality(
           textDirection: TextDirection.ltr,
           child: Stack(
@@ -2123,8 +2123,10 @@ void main() {
                 height: 300,
                 child: Stack(
                   children: <Widget>[
-                    if (!inFirstBranch)
+                    if (!inFirstBranch && !includeSecondView)
                       Positioned(left: 0, top: 0, width: 300, height: 300, child: keyedPv),
+                    if (includeSecondView)
+                      Positioned(left: 0, top: 0, width: 300, height: 300, child: _platformView(2)),
                     Positioned(
                       left: secondButton.left - 300,
                       top: secondButton.top,
@@ -2164,6 +2166,33 @@ void main() {
       await tester.pumpWidget(buildTree(inFirstBranch: false));
       expect(_lastRegions(), <int, Set<Rect>>{
         1: <Rect>{secondButton},
+      });
+      expect(firstCounter.visitChildrenCount, 0);
+      expect(
+        _lastPayload(),
+        equals(
+          computeHitTestRegions(
+            RendererBinding.instance.renderViews.single,
+            enableEarlyStop: false,
+          ),
+        ),
+      );
+
+      // Frame 4: mount PV1 in the first branch alongside PV2 in the second branch.
+      firstCounter.visitChildrenCount = 0;
+      await tester.pumpWidget(buildTree(inFirstBranch: true, includeSecondView: true));
+      expect(_lastRegions(), <int, Set<Rect>>{
+        1: <Rect>{firstButton},
+        2: <Rect>{secondButton},
+      });
+      expect(firstCounter.visitChildrenCount, 1);
+
+      // Frame 5: remove PV1 while PV2 stays mounted; the vacated first branch is
+      // skipped again and regions reflect only PV2.
+      firstCounter.visitChildrenCount = 0;
+      await tester.pumpWidget(buildTree(inFirstBranch: false, includeSecondView: true));
+      expect(_lastRegions(), <int, Set<Rect>>{
+        2: <Rect>{secondButton},
       });
       expect(firstCounter.visitChildrenCount, 0);
       expect(

@@ -5518,5 +5518,173 @@ void main() {
       expect(prunedUnderFg.visitChildrenCount, 1);
       expect(prunedUnderPostOrder.visitChildrenCount, 1);
     });
+
+    test('descends into nested platform views under claiming, foregroundPainter, and '
+        'hit-bounds-missed containers while pruning platform-view-free children', () {
+      const containerRect = Rect.fromLTWH(50, 50, 200, 200);
+      const controlOverPv2 = Rect.fromLTWH(80, 170, 50, 40);
+      const outerOverOverflowPv2 = Rect.fromLTWH(390, 210, 40, 40);
+      const pv3Rect = Rect.fromLTWH(600, 0, 100, 100);
+      const claimOverPv3 = Rect.fromLTWH(610, 10, 40, 40);
+
+      final cases =
+          <
+            ({
+              String description,
+              Rect pv1Rect,
+              List<RenderBox> Function(List<_CountingVisitChildrenBox> pruned) buildMiddle,
+              List<Rect> expectedPv1Rects,
+              List<Rect> expectedPv2Rects,
+            })
+          >[
+            (
+              description: 'claiming box fully covering PV1 (dialog Material case)',
+              pv1Rect: const Rect.fromLTWH(60, 60, 100, 100),
+              buildMiddle: (List<_CountingVisitChildrenBox> pruned) {
+                final prePv2 = _CountingVisitChildrenBox(child: _hitTarget());
+                pruned.add(prePv2);
+                return <RenderBox>[
+                  _at(
+                    containerRect,
+                    RenderPointerListener(
+                      behavior: HitTestBehavior.opaque,
+                      child: _stack(<RenderBox>[
+                        _at(const Rect.fromLTWH(10, 10, 40, 40), prePv2),
+                        _at(const Rect.fromLTWH(20, 60, 150, 120), _platformView(2)),
+                        _at(const Rect.fromLTWH(30, 120, 50, 40), _hitTarget()),
+                      ]),
+                    ),
+                  ),
+                ];
+              },
+              expectedPv1Rects: const <Rect>[containerRect],
+              expectedPv2Rects: const <Rect>[controlOverPv2],
+            ),
+            (
+              description: 'claiming box partially covering PV1 (dialog Material case)',
+              pv1Rect: const Rect.fromLTWH(0, 0, 400, 400),
+              buildMiddle: (List<_CountingVisitChildrenBox> pruned) {
+                final prePv2 = _CountingVisitChildrenBox(child: _hitTarget());
+                pruned.add(prePv2);
+                return <RenderBox>[
+                  _at(
+                    containerRect,
+                    RenderPointerListener(
+                      behavior: HitTestBehavior.opaque,
+                      child: _stack(<RenderBox>[
+                        _at(const Rect.fromLTWH(10, 10, 40, 40), prePv2),
+                        _at(const Rect.fromLTWH(20, 60, 150, 120), _platformView(2)),
+                        _at(const Rect.fromLTWH(30, 120, 50, 40), _hitTarget()),
+                      ]),
+                    ),
+                  ),
+                ];
+              },
+              expectedPv1Rects: const <Rect>[containerRect],
+              expectedPv2Rects: const <Rect>[controlOverPv2],
+            ),
+            (
+              description: 'RenderCustomPaint with painter and foregroundPainter over PV1',
+              pv1Rect: const Rect.fromLTWH(0, 0, 400, 400),
+              buildMiddle: (List<_CountingVisitChildrenBox> pruned) {
+                final prePv2 = _CountingVisitChildrenBox(child: _hitTarget());
+                pruned.add(prePv2);
+                return <RenderBox>[
+                  _at(
+                    containerRect,
+                    RenderCustomPaint(
+                      painter: const _PointHitTestPainter(Offset(100, 100)),
+                      foregroundPainter: const _PointHitTestPainter(Offset(100, 100)),
+                      child: _stack(<RenderBox>[
+                        _at(const Rect.fromLTWH(10, 10, 40, 40), prePv2),
+                        _at(const Rect.fromLTWH(20, 60, 150, 120), _platformView(2)),
+                      ]),
+                    ),
+                  ),
+                ];
+              },
+              expectedPv1Rects: const <Rect>[containerRect],
+              expectedPv2Rects: const <Rect>[containerRect],
+            ),
+            (
+              description: 'hit-bounds-missed Clip.none container with overflowing PV2',
+              pv1Rect: const Rect.fromLTWH(0, 0, 100, 100),
+              buildMiddle: (List<_CountingVisitChildrenBox> pruned) {
+                final prePv2 = _CountingVisitChildrenBox(child: _hitTarget());
+                final postPv2HitClipped = _CountingVisitChildrenBox(child: _hitTarget());
+                pruned
+                  ..add(prePv2)
+                  ..add(postPv2HitClipped);
+                return <RenderBox>[
+                  _at(
+                    const Rect.fromLTWH(200, 200, 100, 100),
+                    _stack(<RenderBox>[
+                      _at(const Rect.fromLTWH(10, 10, 40, 40), prePv2),
+                      _at(
+                        const Rect.fromLTWH(0, 0, 100, 100),
+                        RenderTransform(
+                          transform: Matrix4.translationValues(180, 0, 0),
+                          child: _platformView(2),
+                        ),
+                      ),
+                      _at(const Rect.fromLTWH(10, 10, 40, 40), postPv2HitClipped),
+                    ], clipBehavior: Clip.none),
+                  ),
+                  _at(outerOverOverflowPv2, _hitTarget()),
+                ];
+              },
+              expectedPv1Rects: const <Rect>[],
+              expectedPv2Rects: const <Rect>[outerOverOverflowPv2],
+            ),
+          ];
+
+      for (final testCase in cases) {
+        final pruned = <_CountingVisitChildrenBox>[];
+        final RenderStack root = _stack(<RenderBox>[
+          _at(testCase.pv1Rect, _platformView(1)),
+          ...testCase.buildMiddle(pruned),
+          _at(pv3Rect, _platformView(3)),
+          _at(claimOverPv3, _hitTarget()),
+        ]);
+
+        layout(root, phase: EnginePhase.composite);
+        for (final box in pruned) {
+          box.visitChildrenCount = 0;
+        }
+
+        final Float64List? withEarlyStop = computeHitTestRegions(root);
+        expect(
+          withEarlyStop,
+          _payload(<(int, List<Rect>)>[
+            (1, testCase.expectedPv1Rects),
+            (2, testCase.expectedPv2Rects),
+            (3, const <Rect>[claimOverPv3]),
+          ]),
+          reason: testCase.description,
+        );
+        for (final box in pruned) {
+          expect(box.visitChildrenCount, 0, reason: testCase.description);
+        }
+
+        final Float64List? withoutEarlyStop = computeHitTestRegions(root, enableEarlyStop: false);
+        expect(withEarlyStop, equals(withoutEarlyStop), reason: testCase.description);
+        expect(
+          withEarlyStop!.buffer.asUint8List(
+            withEarlyStop.offsetInBytes,
+            withEarlyStop.lengthInBytes,
+          ),
+          equals(
+            withoutEarlyStop!.buffer.asUint8List(
+              withoutEarlyStop.offsetInBytes,
+              withoutEarlyStop.lengthInBytes,
+            ),
+          ),
+          reason: testCase.description,
+        );
+        for (final box in pruned) {
+          expect(box.visitChildrenCount, 1, reason: testCase.description);
+        }
+      }
+    });
   });
 }
