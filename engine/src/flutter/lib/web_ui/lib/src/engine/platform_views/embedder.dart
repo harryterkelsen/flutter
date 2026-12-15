@@ -693,7 +693,6 @@ class PlatformViewEmbedder {
         (!_hasActiveDevicePixelRatio || _activeDevicePixelRatio != devicePixelRatio);
     final PlatformViewManager viewManager = PlatformViewManager.instance;
     Set<int>? invalidViewIds;
-    Set<int>? invisibleProxyViewIds;
     for (final int viewId in _compositionOrder) {
       if (!viewManager.knowsViewId(viewId)) {
         (invalidViewIds ??= <int>{}).add(viewId);

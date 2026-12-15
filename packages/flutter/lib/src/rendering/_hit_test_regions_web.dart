@@ -18,6 +18,7 @@ void attachHitTestRegionsToScene(ui.Scene scene, Float64List? regions) {
 
 /// Returns whether the web platform view with [viewId] was registered with
 /// `isVisible: false`.
+@internal
 bool isInvisiblePlatformView(int viewId) {
   return ui_web.isPlatformViewInvisible(viewId);
 }

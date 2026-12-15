@@ -216,7 +216,7 @@ Float64List? _flushHitTestRegionsForRoot(PipelineOwner owner, RenderObject? root
   }
   Float64List? regions;
   var visiblePlatformViews = 0;
-  if (isAutomaticPointerInterceptorsEnabled && _attachedPlatformViewCount > 0) {
+  if (isAutomaticPointerInterceptorsEnabled && _attachedPlatformViewOwnerCount > 0) {
     final Set<PlatformViewRenderBox>? attached = _attachedPlatformViews[owner];
     if (attached != null && attached.isNotEmpty) {
       visiblePlatformViews = _countVisiblePlatformViews(attached);
