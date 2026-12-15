@@ -51,25 +51,35 @@ class _CkCanvasScratchBuffers {
   // allocating a new `Int32Array` per call.
   final JSInt32Array _deviceClipBounds = JSInt32Array.withLength(4);
 
-  // Dart views of the two arrays above, created once so that reading and
-  // writing their elements does not go through `toDart` on every call.
+  // Dart views of the arrays above, created once so that reading and writing
+  // their elements does not go through `toDart` on every call.
+  late final Float32List _rect1View = _rect1.toDart;
+  late final Float32List _rect2View = _rect2.toDart;
+  late final Float32List _rrect1View = _rrect1.toDart;
+  late final Float32List _rrect2View = _rrect2.toDart;
+  late final Float32List _matrixView = _matrix.toDart;
   late final Int32List _iRectView = _iRect.toDart;
   late final Int32List _deviceClipBoundsView = _deviceClipBounds.toDart;
 
   SkFloat32List? _points;
   int _pointsCapacity = 0;
 
-  JSFloat32Array _writeRect(JSFloat32Array target, ui.Rect r) {
-    target[0] = r.left;
-    target[1] = r.top;
-    target[2] = r.right;
-    target[3] = r.bottom;
-    return target;
+  void _writeRect(Float32List view, ui.Rect r) {
+    view[0] = r.left;
+    view[1] = r.top;
+    view[2] = r.right;
+    view[3] = r.bottom;
   }
 
-  JSFloat32Array writeRect1(ui.Rect r) => _writeRect(_rect1, r);
+  JSFloat32Array writeRect1(ui.Rect r) {
+    _writeRect(_rect1View, r);
+    return _rect1;
+  }
 
-  JSFloat32Array writeRect2(ui.Rect r) => _writeRect(_rect2, r);
+  JSFloat32Array writeRect2(ui.Rect r) {
+    _writeRect(_rect2View, r);
+    return _rect2;
+  }
 
   JSInt32Array writeIRect(Int32List rect) {
     _iRectView[0] = rect[0];
@@ -79,35 +89,42 @@ class _CkCanvasScratchBuffers {
     return _iRect;
   }
 
-  ui.Rect readDeviceClipBounds(SkCanvas skCanvas) {
-    skCanvas.getDeviceClipBoundsIntoJs(_deviceClipBounds);
-    return rectFromSkIRect(_deviceClipBoundsView);
+  /// The array for `SkCanvas.getDeviceClipBoundsIntoJs` to fill. Read the
+  /// result back with [readDeviceClipBounds].
+  JSInt32Array get deviceClipBoundsOutput => _deviceClipBounds;
+
+  ui.Rect readDeviceClipBounds() => rectFromSkIRect(_deviceClipBoundsView);
+
+  void _writeRRect(Float32List view, ui.RRect r) {
+    view[0] = r.left;
+    view[1] = r.top;
+    view[2] = r.right;
+    view[3] = r.bottom;
+    view[4] = r.tlRadiusX;
+    view[5] = r.tlRadiusY;
+    view[6] = r.trRadiusX;
+    view[7] = r.trRadiusY;
+    view[8] = r.brRadiusX;
+    view[9] = r.brRadiusY;
+    view[10] = r.blRadiusX;
+    view[11] = r.blRadiusY;
   }
 
-  JSFloat32Array _writeRRect(JSFloat32Array target, ui.RRect r) {
-    target[0] = r.left;
-    target[1] = r.top;
-    target[2] = r.right;
-    target[3] = r.bottom;
-    target[4] = r.tlRadiusX;
-    target[5] = r.tlRadiusY;
-    target[6] = r.trRadiusX;
-    target[7] = r.trRadiusY;
-    target[8] = r.brRadiusX;
-    target[9] = r.brRadiusY;
-    target[10] = r.blRadiusX;
-    target[11] = r.blRadiusY;
-    return target;
+  JSFloat32Array writeRRect1(ui.RRect r) {
+    _writeRRect(_rrect1View, r);
+    return _rrect1;
   }
 
-  JSFloat32Array writeRRect1(ui.RRect r) => _writeRRect(_rrect1, r);
-
-  JSFloat32Array writeRRect2(ui.RRect r) => _writeRRect(_rrect2, r);
+  JSFloat32Array writeRRect2(ui.RRect r) {
+    _writeRRect(_rrect2View, r);
+    return _rrect2;
+  }
 
   JSFloat32Array writeMatrix4(Float64List matrix4) {
+    final Float32List view = _matrixView;
     for (var r = 0; r < 4; r++) {
       for (var c = 0; c < 4; c++) {
-        _matrix[c * 4 + r] = matrix4[r * 4 + c];
+        view[c * 4 + r] = matrix4[r * 4 + c];
       }
     }
     return _matrix;
@@ -276,7 +293,11 @@ class CkCanvas implements BackendCanvas {
   }
 
   @override
-  ui.Rect getDestinationClipBounds() => _scratch.readDeviceClipBounds(_skCanvas);
+  ui.Rect getDestinationClipBounds() {
+    final _CkCanvasScratchBuffers scratch = _scratch;
+    _skCanvas.getDeviceClipBoundsIntoJs(scratch.deviceClipBoundsOutput);
+    return scratch.readDeviceClipBounds();
+  }
 
   @override
   void clear(ui.Color color) {

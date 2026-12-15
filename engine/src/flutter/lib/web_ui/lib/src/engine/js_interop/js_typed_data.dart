@@ -10,10 +10,3 @@ extension TypedArrayExtension on JSTypedArray {
   external void set(JSTypedArray source, int start);
   external int get length;
 }
-
-/// Low-level element write on [JSFloat32Array] that avoids `.toDart` wrapper
-/// allocation on `dart2wasm`.
-extension JSFloat32ArrayExtension on JSFloat32Array {
-  /// Writes [value] into the element at [index].
-  external void operator []=(int index, double value);
-}
