@@ -187,10 +187,7 @@ void main() {
 
     // The scene rendered for the view hosting the dialog has the same payload
     // attached.
-    expect(
-      lastAttachedRegions,
-      equals(debugLastHitTestRegionsFor(RendererBinding.instance.rootPipelineOwner)),
-    );
+    expect(lastAttachedRegions, equals(_lastPayload()));
   });
 
   testWidgets('attaches hit-test regions to the scene of an explicit View widget', (
@@ -288,10 +285,7 @@ void main() {
     // The barrier's IgnorePointer flips while the home route is not repainted.
     expect(homePainter.count, homePaintCount);
     expect(_lastRegions(), <int, Set<Rect>>{1: <Rect>{}});
-    expect(
-      lastAttachedRegions,
-      equals(debugLastHitTestRegionsFor(RendererBinding.instance.rootPipelineOwner)),
-    );
+    expect(lastAttachedRegions, equals(_lastPayload()));
   });
 
   testWidgets('render boxes that have never been laid out are skipped', (

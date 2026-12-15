@@ -139,9 +139,10 @@ abstract class ViewRasterizer {
   /// Draws the [layerTree] at [frameSize] (in physical pixels) to the screen
   /// for the view associated with this rasterizer.
   ///
-  /// [hitTestRegions], if provided, carries the hit-test regions attached to
-  /// this scene and is forwarded to [viewEmbedder] right before submitting the
-  /// frame so hit-test proxies stay paired with this scene.
+  /// [hitTestRegions] carries the hit-test regions attached to this scene (or
+  /// `null` to clear any active hit-test proxies) and is forwarded to
+  /// [viewEmbedder] right before submitting the frame so hit-test proxies stay
+  /// paired with this scene.
   Future<void> draw(
     LayerTree layerTree,
     ui.Size frameSize,

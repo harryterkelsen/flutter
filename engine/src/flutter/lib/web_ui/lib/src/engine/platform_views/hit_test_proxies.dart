@@ -32,8 +32,8 @@ List<HitTestProxyGroup> decodeHitTestRegions(Float64List regions) {
     final int count = rawCount.toInt();
     index += 2;
     final int remainingRects = (regions.length - index) ~/ 4;
-    assert(count >= 0 && count <= remainingRects, 'Malformed hit-test regions: $regions');
     if (count < 0 || count > remainingRects) {
+      assert(false, 'Malformed hit-test regions: $regions');
       break;
     }
     final rects = <ui.Rect>[

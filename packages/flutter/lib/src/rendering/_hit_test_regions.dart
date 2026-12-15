@@ -278,6 +278,10 @@ void Function(ui.Scene scene, Float64List? regions)? debugAttachHitTestRegionsTo
 
 /// Attaches [regions] to [scene] on the web so the engine pairs them
 /// atomically with [scene] when rendering.
+///
+/// Passing `null` clears any regions previously attached to [scene]. This is a
+/// no-op on non-web platforms.
+@internal
 void attachHitTestRegionsToScene(ui.Scene scene, Float64List? regions) {
   if (kDebugMode && debugAttachHitTestRegionsToSceneOverride != null) {
     debugAttachHitTestRegionsToSceneOverride!(scene, regions);

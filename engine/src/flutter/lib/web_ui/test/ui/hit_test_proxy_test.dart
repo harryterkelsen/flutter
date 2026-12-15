@@ -373,103 +373,116 @@ Future<void> testMain() async {
     });
   }
 
+  // Queues Frame N (holding in `prepareToDraw` then `rasterize`), drops Frame
+  // N + 1 from `renderQueue.next` by queuing Frame N + 2 with [finalRegions],
+  // verifies Frame N commits its own regions first, and then lets Frame N + 2
+  // commit [finalRegions].
+  Future<void> expectAtomicRenderQueuePairing({
+    required Float64List? finalRegions,
+    required void Function() expectAfterFinalScene,
+  }) async {
+    EngineFlutterDisplay.instance.debugOverrideDevicePixelRatio(1);
+    await createPlatformView(_pv1, _platformViewType);
+    await createPlatformView(_pv2, _platformViewType);
+
+    final _HoldingViewRasterizer holdingRasterizer = _installHoldingRasterizer();
+    const frameSize = ui.Size(400, 300);
+
+    // Frame N: pauses in prepareToDraw() before updateHitTestRegions/submitFrame.
+    final scene1PrepareStarted = Completer<void>();
+    final scene1PrepareHold = Completer<void>();
+    holdingRasterizer
+      ..prepareStarted = scene1PrepareStarted
+      ..prepareCompleter = scene1PrepareHold;
+
+    final ui.Scene scene1 = _buildDialogScene(1);
+    addTearDown(scene1.dispose);
+    ui_web.setSceneHitTestRegions(
+      scene1,
+      _payload(<(int, List<ui.Rect>)>[
+        (_pv1, <ui.Rect>[_barrierRect]),
+      ], 1),
+    );
+    final Future<void> frame1Done = renderer.renderScene(scene1, implicitView, size: frameSize);
+    await scene1PrepareStarted.future;
+    expect(_proxies(), isEmpty);
+
+    // While Frame N awaits prepareToDraw(), queue Frame N + 1 and then replace
+    // it in renderQueue.next with Frame N + 2.
+    final ui.Scene scene2 = _buildDialogScene(1);
+    addTearDown(scene2.dispose);
+    ui_web.setSceneHitTestRegions(
+      scene2,
+      _payload(<(int, List<ui.Rect>)>[
+        (_pv1, <ui.Rect>[_pv2Rect]),
+      ], 1),
+    );
+    final Future<void> frame2Done = renderer.renderScene(scene2, implicitView, size: frameSize);
+
+    final ui.Scene scene3 = _buildDialogScene(1);
+    addTearDown(scene3.dispose);
+    if (finalRegions != null) {
+      ui_web.setSceneHitTestRegions(scene3, finalRegions);
+    }
+    final Future<void> frame3Done = renderer.renderScene(scene3, implicitView, size: frameSize);
+
+    // Frame N + 1 was dropped from renderQueue.next without rendering.
+    await expectLater(frame2Done, completes);
+    expect(_proxies(), isEmpty);
+
+    // Hold Frame N inside rasterize() to verify it does not commit proxies
+    // until rasterization completes, then hold Frame N + 2 in prepareToDraw()
+    // so we can verify Frame N committed its own regions before Frame N + 2
+    // updates them.
+    final scene1RasterizeStarted = Completer<void>();
+    final scene1RasterizeHold = Completer<void>();
+    holdingRasterizer
+      ..prepareStarted = null
+      ..prepareCompleter = null
+      ..rasterizeStarted = scene1RasterizeStarted
+      ..rasterizeCompleter = scene1RasterizeHold;
+    scene1PrepareHold.complete();
+
+    await scene1RasterizeStarted.future;
+    expect(holdingRasterizer.rasterizeCallCount, 1);
+    expect(_proxies(), isEmpty);
+
+    final scene3PrepareStarted = Completer<void>();
+    final scene3PrepareHold = Completer<void>();
+    holdingRasterizer
+      ..prepareStarted = scene3PrepareStarted
+      ..prepareCompleter = scene3PrepareHold
+      ..rasterizeStarted = null
+      ..rasterizeCompleter = null;
+    scene1RasterizeHold.complete();
+
+    await Future.wait(<Future<void>>[frame1Done, scene3PrepareStarted.future]);
+    expect(holdingRasterizer.rasterizeCallCount, 1);
+    expect(_sceneChildren(), <String>['pv-$_pv1', 'proxy', 'pv-$_pv2']);
+    _expectSingleProxyRects(<ui.Rect>[_barrierRect]);
+
+    // Release Frame N + 2; it renders next and applies its own regions.
+    holdingRasterizer
+      ..prepareStarted = null
+      ..prepareCompleter = null;
+    scene3PrepareHold.complete();
+
+    await frame3Done;
+    expect(holdingRasterizer.rasterizeCallCount, 2);
+    expectAfterFinalScene();
+  }
+
   test(
     'pairs hit-test regions atomically with each queued scene across RenderQueue and prepareToDraw',
-    () async {
-      EngineFlutterDisplay.instance.debugOverrideDevicePixelRatio(1);
-      await createPlatformView(_pv1, _platformViewType);
-      await createPlatformView(_pv2, _platformViewType);
-
-      final _HoldingViewRasterizer holdingRasterizer = _installHoldingRasterizer();
-
-      const frameSize = ui.Size(400, 300);
-
-      // Frame N: pauses in prepareToDraw() before updateHitTestRegions/submitFrame.
-      final scene1PrepareStarted = Completer<void>();
-      final scene1PrepareHold = Completer<void>();
-      holdingRasterizer.prepareStarted = scene1PrepareStarted;
-      holdingRasterizer.prepareCompleter = scene1PrepareHold;
-
-      final ui.Scene scene1 = _buildDialogScene(1);
-      addTearDown(scene1.dispose);
-      ui_web.setSceneHitTestRegions(
-        scene1,
-        _payload(<(int, List<ui.Rect>)>[
-          (_pv1, <ui.Rect>[_barrierRect]),
-        ], 1),
-      );
-      final Future<void> frame1Done = renderer.renderScene(scene1, implicitView, size: frameSize);
-      await scene1PrepareStarted.future;
-      expect(_proxies(), isEmpty);
-
-      // While Frame N awaits prepareToDraw(), queue Frame N + 1 and then replace
-      // it in renderQueue.next with Frame N + 2, each carrying distinct regions.
-      final ui.Scene scene2 = _buildDialogScene(1);
-      addTearDown(scene2.dispose);
-      ui_web.setSceneHitTestRegions(
-        scene2,
-        _payload(<(int, List<ui.Rect>)>[
-          (_pv1, <ui.Rect>[_pv2Rect]),
-        ], 1),
-      );
-      final Future<void> frame2Done = renderer.renderScene(scene2, implicitView, size: frameSize);
-
-      final ui.Scene scene3 = _buildDialogScene(1);
-      addTearDown(scene3.dispose);
-      ui_web.setSceneHitTestRegions(
-        scene3,
-        _payload(<(int, List<ui.Rect>)>[
-          (_pv1, <ui.Rect>[_dialogRect]),
-        ], 1),
-      );
-      final Future<void> frame3Done = renderer.renderScene(scene3, implicitView, size: frameSize);
-
-      // Frame N + 1 was dropped from renderQueue.next without rendering.
-      await expectLater(frame2Done, completes);
-      expect(_proxies(), isEmpty);
-
-      // Hold Frame N inside rasterize() to verify it does not commit proxies
-      // until rasterization completes, then hold Frame N + 2 in prepareToDraw()
-      // so we can verify Frame N committed its own regions before Frame N + 2
-      // updates them.
-      final scene1RasterizeStarted = Completer<void>();
-      final scene1RasterizeHold = Completer<void>();
-      holdingRasterizer
-        ..prepareStarted = null
-        ..prepareCompleter = null
-        ..rasterizeStarted = scene1RasterizeStarted
-        ..rasterizeCompleter = scene1RasterizeHold;
-      scene1PrepareHold.complete();
-
-      await scene1RasterizeStarted.future;
-      expect(holdingRasterizer.rasterizeCallCount, 1);
-      expect(_proxies(), isEmpty);
-
-      final scene3PrepareStarted = Completer<void>();
-      final scene3PrepareHold = Completer<void>();
-      holdingRasterizer
-        ..prepareStarted = scene3PrepareStarted
-        ..prepareCompleter = scene3PrepareHold
-        ..rasterizeStarted = null
-        ..rasterizeCompleter = null;
-      scene1RasterizeHold.complete();
-
-      await Future.wait(<Future<void>>[frame1Done, scene3PrepareStarted.future]);
-      expect(holdingRasterizer.rasterizeCallCount, 1);
-      expect(_sceneChildren(), <String>['pv-$_pv1', 'proxy', 'pv-$_pv2']);
-      _expectSingleProxyRects(<ui.Rect>[_barrierRect]);
-
-      // Release Frame N + 2; it renders next and applies its own regions.
-      holdingRasterizer
-        ..prepareStarted = null
-        ..prepareCompleter = null;
-      scene3PrepareHold.complete();
-
-      await frame3Done;
-      expect(holdingRasterizer.rasterizeCallCount, 2);
-      expect(_sceneChildren(), <String>['pv-$_pv1', 'proxy', 'pv-$_pv2']);
-      _expectSingleProxyRects(<ui.Rect>[_dialogRect]);
-    },
+    () => expectAtomicRenderQueuePairing(
+      finalRegions: _payload(<(int, List<ui.Rect>)>[
+        (_pv1, <ui.Rect>[_dialogRect]),
+      ], 1),
+      expectAfterFinalScene: () {
+        expect(_sceneChildren(), <String>['pv-$_pv1', 'proxy', 'pv-$_pv2']);
+        _expectSingleProxyRects(<ui.Rect>[_dialogRect]);
+      },
+    ),
   );
 
   test('disposing ViewRasterizer while prepareToDraw awaits skips proxy injection and drains queued frames', () async {
@@ -734,90 +747,13 @@ Future<void> testMain() async {
 
   test(
     'clears proxies only after an in-flight scene finishes when a queued scene has null regions',
-    () async {
-      EngineFlutterDisplay.instance.debugOverrideDevicePixelRatio(1);
-      await createPlatformView(_pv1, _platformViewType);
-      await createPlatformView(_pv2, _platformViewType);
-
-      final _HoldingViewRasterizer holdingRasterizer = _installHoldingRasterizer();
-      const frameSize = ui.Size(400, 300);
-
-      final scene1PrepareStarted = Completer<void>();
-      final scene1PrepareHold = Completer<void>();
-      holdingRasterizer
-        ..prepareStarted = scene1PrepareStarted
-        ..prepareCompleter = scene1PrepareHold;
-
-      final ui.Scene scene1 = _buildDialogScene(1);
-      addTearDown(scene1.dispose);
-      ui_web.setSceneHitTestRegions(
-        scene1,
-        _payload(<(int, List<ui.Rect>)>[
-          (_pv1, <ui.Rect>[_barrierRect]),
-        ], 1),
-      );
-      final Future<void> frame1Done = renderer.renderScene(scene1, implicitView, size: frameSize);
-      await scene1PrepareStarted.future;
-
-      // Queue a frame with regions, then supersede it with a null-regions frame.
-      final ui.Scene scene2 = _buildDialogScene(1);
-      addTearDown(scene2.dispose);
-      ui_web.setSceneHitTestRegions(
-        scene2,
-        _payload(<(int, List<ui.Rect>)>[
-          (_pv1, <ui.Rect>[_pv2Rect]),
-        ], 1),
-      );
-      final Future<void> frame2Done = renderer.renderScene(scene2, implicitView, size: frameSize);
-
-      final ui.Scene scene3 = _buildDialogScene(1);
-      addTearDown(scene3.dispose);
-      final Future<void> frame3Done = renderer.renderScene(scene3, implicitView, size: frameSize);
-
-      await expectLater(frame2Done, completes);
-      expect(_proxies(), isEmpty);
-
-      // Frame 1 must not mutate the DOM until rasterize() finishes, and must
-      // commit its own regions before Frame 3 runs and clears them.
-      final scene1RasterizeStarted = Completer<void>();
-      final scene1RasterizeHold = Completer<void>();
-      holdingRasterizer
-        ..prepareStarted = null
-        ..prepareCompleter = null
-        ..rasterizeStarted = scene1RasterizeStarted
-        ..rasterizeCompleter = scene1RasterizeHold;
-      scene1PrepareHold.complete();
-
-      await scene1RasterizeStarted.future;
-      expect(holdingRasterizer.rasterizeCallCount, 1);
-      expect(_proxies(), isEmpty);
-
-      final scene3PrepareStarted = Completer<void>();
-      final scene3PrepareHold = Completer<void>();
-      holdingRasterizer
-        ..prepareStarted = scene3PrepareStarted
-        ..prepareCompleter = scene3PrepareHold
-        ..rasterizeStarted = null
-        ..rasterizeCompleter = null;
-      scene1RasterizeHold.complete();
-
-      await Future.wait(<Future<void>>[frame1Done, scene3PrepareStarted.future]);
-      expect(holdingRasterizer.rasterizeCallCount, 1);
-      expect(_sceneChildren(), <String>['pv-$_pv1', 'proxy', 'pv-$_pv2']);
-      final List<DomElement> scene1Rects = _singleProxy().children.toList();
-      expect(scene1Rects, hasLength(1));
-      _expectProxyRect(scene1Rects.single, _barrierRect);
-
-      holdingRasterizer
-        ..prepareStarted = null
-        ..prepareCompleter = null;
-      scene3PrepareHold.complete();
-
-      await frame3Done;
-      expect(holdingRasterizer.rasterizeCallCount, 2);
-      expect(_proxies(), isEmpty);
-      expect(_sceneChildren(), <String>['pv-$_pv1', 'pv-$_pv2']);
-    },
+    () => expectAtomicRenderQueuePairing(
+      finalRegions: null,
+      expectAfterFinalScene: () {
+        expect(_proxies(), isEmpty);
+        expect(_sceneChildren(), <String>['pv-$_pv1', 'pv-$_pv2']);
+      },
+    ),
   );
 
   test('removes proxies when all groups have zero rects and ignores zero-size frames', () async {

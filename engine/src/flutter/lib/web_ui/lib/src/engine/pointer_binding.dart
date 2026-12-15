@@ -1191,6 +1191,10 @@ class _PointerAdapter extends _BaseAdapter with _WheelEventListenerMixin {
   /// Presses on platform view content, the text editing host and the semantics
   /// host are not captured, so those elements keep receiving their own pointer
   /// events.
+  bool _isFlutterContentTarget(DomEventTarget? target) {
+    return target == _viewTarget || target == _view.dom.platformViewsHost;
+  }
+
   void _capturePointerIfFlutterContent(DomPointerEvent event) {
     // Only capture when `event.target` is the view root (`<flutter-view>`) or
     // the glass pane (`_view.dom.platformViewsHost`, i.e. `<flt-glass-pane>`).
@@ -1206,11 +1210,8 @@ class _PointerAdapter extends _BaseAdapter with _WheelEventListenerMixin {
     // `<slot>`, so the browser does not retarget their events to
     // `<flt-glass-pane>`—`event.target` remains the platform view element
     // itself. Likewise, presses on text fields or semantics nodes have an
-    // `event.target` inside `textEditingHost` or `semanticsHost`. All of those
-    // satisfy `target != _viewTarget && target != _view.dom.platformViewsHost`
-    // and return early without capturing.
-    final DomEventTarget? target = event.target;
-    if (target != _viewTarget && target != _view.dom.platformViewsHost) {
+    // `event.target` inside `textEditingHost` or `semanticsHost`.
+    if (!_isFlutterContentTarget(event.target)) {
       return;
     }
     final double? pointerId = event.pointerId;
@@ -1250,9 +1251,9 @@ class _PointerAdapter extends _BaseAdapter with _WheelEventListenerMixin {
       _capturePointerIfFlutterContent(event);
 
       // Presses on hit-test proxies inside the glass pane's shadow root are
-      // retargeted to `platformViewsHost`, and are presses on Flutter content
+      // retargeted to `platformViewsHost`, and count as Flutter content just
       // like presses on the view itself.
-      if (event.target == _viewTarget || event.target == _view.dom.platformViewsHost) {
+      if (_isFlutterContentTarget(event.target)) {
         // Ensure smooth focus transitions between text fields within the Flutter view.
         // Without preventing the default and this delay, the engine may not have fully
         // rendered the next input element, leading to the focus incorrectly returning to
