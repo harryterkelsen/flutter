@@ -889,14 +889,13 @@ bool _isSimple2dScaleTranslate(Matrix4 transform) {
 bool debugIsSimple2dScaleTranslate(Matrix4 transform) => _isSimple2dScaleTranslate(transform);
 
 // Maps [localRect] by [transform] into the root coordinate space, using a fast
-// path when [isSimple] (from [_isSimple2dScaleTranslate]) is true and
-// [localRect] contains no NaN coordinates.
+// path when [isSimple] (from [_isSimple2dScaleTranslate]) is true.
 //
 // Because [_isSimple2dScaleTranslate] guarantees positive finite scale factors
-// and finite translations, scaling and translating infinite edges preserves
-// their sign without producing `0.0 * infinity = NaN` off-diagonal terms.
+// and finite translations, scaling and translating preserves both infinite and
+// NaN edges without producing `0.0 * infinity = NaN` off-diagonal terms.
 Rect _toGlobal(Rect localRect, Matrix4 transform, {required bool isSimple}) {
-  if (isSimple && !localRect.hasNaN) {
+  if (isSimple) {
     final Float64List s = transform.storage;
     final double sx = s[0];
     final double sy = s[5];
@@ -1218,9 +1217,8 @@ Float64List? computeHitTestRegions(
     assert(rect.isFinite && !rect.isEmpty);
     for (var i = 0; i < groups.length; i++) {
       final Rect platformViewRect = groups[i].platformViewRect;
-      if (platformViewRect.isFinite &&
-          !platformViewRect.isEmpty &&
-          rect.overlaps(platformViewRect)) {
+      assert(platformViewRect.isFinite && !platformViewRect.isEmpty);
+      if (rect.overlaps(platformViewRect)) {
         return true;
       }
     }
@@ -1229,8 +1227,9 @@ Float64List? computeHitTestRegions(
 
   // Non-finite clips (such as single-axis infinite clips or clips whose scaled
   // edge overflows to infinity) must not prune subtrees because intersecting
-  // them with a finite child rect can still overlap a platform view. NaN clips
-  // fall through conservatively and drop child claims individually.
+  // them with a finite child rect can still overlap a platform view.
+  // Transform-induced NaN clips fall through conservatively and drop child
+  // claims or platform views individually.
   bool clipMissesAllPlatformViews(Rect clip) {
     return clip.isEmpty || (clip.isFinite && !overlapsAnyPlatformView(clip));
   }
@@ -1370,9 +1369,8 @@ Float64List? computeHitTestRegions(
       var coversAll = true;
       for (var i = 0; i < groups.length; i++) {
         final Rect platformViewRect = groups[i].platformViewRect;
-        if (platformViewRect.isFinite &&
-            !platformViewRect.isEmpty &&
-            !_rectContains(claimedRect, platformViewRect)) {
+        assert(platformViewRect.isFinite && !platformViewRect.isEmpty);
+        if (!_rectContains(claimedRect, platformViewRect)) {
           coversAll = false;
           break;
         }
@@ -2659,9 +2657,8 @@ class _DebugHitTestRegionVerifier {
         }
         for (var platformViewIndex = 0; platformViewIndex <= groupIndex; platformViewIndex++) {
           final Rect platformViewRect = groups[platformViewIndex].platformViewRect;
-          if (!platformViewRect.isFinite ||
-              platformViewRect.isEmpty ||
-              !rect.overlaps(platformViewRect)) {
+          assert(platformViewRect.isFinite && !platformViewRect.isEmpty);
+          if (!rect.overlaps(platformViewRect)) {
             continue;
           }
           final Rect overlap = rect.intersect(platformViewRect);
@@ -2707,9 +2704,7 @@ class _DebugHitTestRegionVerifier {
   void _checkUnderClaims() {
     for (var platformViewIndex = 0; platformViewIndex < groups.length; platformViewIndex++) {
       final Rect platformViewRect = groups[platformViewIndex].platformViewRect;
-      if (!platformViewRect.isFinite || platformViewRect.isEmpty) {
-        continue;
-      }
+      assert(platformViewRect.isFinite && !platformViewRect.isEmpty);
       for (var gy = 0; gy < _gridDivisions; gy++) {
         final double y =
             platformViewRect.top + platformViewRect.height * ((gy + 0.5) / _gridDivisions);
