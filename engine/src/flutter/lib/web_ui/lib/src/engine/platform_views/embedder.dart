@@ -330,10 +330,20 @@ class PlatformViewEmbedder {
         continue;
       }
       final _HitTestProxy? proxy = _hitTestProxies[entity.viewId];
-      if (proxy != null &&
-          proxy.devicePixelRatio == devicePixelRatio &&
-          (identical(proxy.rects, entity.rects) || listEquals(proxy.rects, entity.rects))) {
-        continue;
+      if (proxy != null && proxy.devicePixelRatio == devicePixelRatio) {
+        if (identical(proxy.rects, entity.rects)) {
+          continue;
+        }
+        if (listEquals(proxy.rects, entity.rects)) {
+          // Adopt the live rect list reference so subsequent unchanged frames
+          // take the O(1) identity path and the prior list can be collected.
+          _hitTestProxies[entity.viewId] = (
+            element: proxy.element,
+            rects: entity.rects,
+            devicePixelRatio: devicePixelRatio,
+          );
+          continue;
+        }
       }
       final DomElement element = proxy?.element ?? _hitTestProxyPool.acquireProxyElement();
       _hitTestProxyPool.updateProxyElement(
@@ -357,7 +367,6 @@ class PlatformViewEmbedder {
   void _removeHitTestProxy(int viewId) {
     final DomElement? element = _hitTestProxies.remove(viewId)?.element;
     if (element != null) {
-      element.remove();
       _hitTestProxyPool.releaseProxyElement(element);
     }
   }

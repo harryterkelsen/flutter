@@ -95,9 +95,10 @@ class HitTestProxyPool {
     return element;
   }
 
-  /// Detaches any child rect elements of [element] and returns both the
-  /// children and [element] to this pool for reuse, up to the pool caps.
+  /// Detaches [element] and its child rect elements from the DOM and returns
+  /// them to this pool for reuse, up to the pool caps.
   void releaseProxyElement(DomElement element) {
+    element.remove();
     for (
       DomElement? child = element.lastElementChild;
       child != null;

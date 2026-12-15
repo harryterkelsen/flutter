@@ -1025,9 +1025,7 @@ Float64List? computeHitTestRegions(RenderObject root, {bool enableEarlyStop = tr
   }
 
   bool overlapsAnyPlatformView(Rect rect) {
-    if (!rect.isFinite || rect.isEmpty) {
-      return false;
-    }
+    assert(rect.isFinite && !rect.isEmpty);
     for (var i = 0; i < groups.length; i++) {
       final Rect platformViewRect = groups[i].platformViewRect;
       if (platformViewRect.isFinite &&
@@ -1052,6 +1050,11 @@ Float64List? computeHitTestRegions(RenderObject root, {bool enableEarlyStop = tr
         canClaim &&
         !currentGroupFullyCovered &&
         skippedAtGroupCount != groups.length;
+  }
+
+  bool canPruneSubtree(bool canClaim, int? skippedAtGroupCount) {
+    return allPlatformViewsVisited() &&
+        (currentGroupFullyCovered || !canClaim || skippedAtGroupCount == groups.length);
   }
 
   // Per-depth Matrix4 stack reused across the walk so only one Matrix4 per tree
@@ -1181,20 +1184,23 @@ Float64List? computeHitTestRegions(RenderObject root, {bool enableEarlyStop = tr
 
   // Cursor state hoisted outside [visit] so a single [visitChild] closure is
   // reused across the entire walk without per-node allocations. [visitChild]
-  // snapshots the fields needed across sibling iterations before recursing to
+  // snapshots the sibling-invariant fields below before recursing to
   // `depth + 1` and restores them afterwards.
   late RenderObject currentParent;
   var currentDepth = 0;
   var currentParentTransformIsSimple = true;
   Rect? currentWalkPaintClip;
   Rect? currentDescendantsHitClip;
-  var currentHasDescendantsHitClip = false;
-  Rect? currentGlobalBounds;
-  _HitTestRegionHooks? currentHooks;
-  bool? currentHitTestsWithinBounds;
+  var currentNeedsDescendantsHitClip = false;
   var currentChildrenCanClaim = true;
   var currentIsPainted = true;
   int? currentClaimsSkippedAtGroupCount;
+
+  // First-child-only cursor inputs consumed and cleared on the first laid-out
+  // child when [currentNeedsDescendantsHitClip] is true.
+  Rect? currentGlobalBounds;
+  _HitTestRegionHooks? currentHooks;
+  bool? currentHitTestsWithinBounds;
 
   // Visits [node] at tree [depth] and its descendants in paint order (see
   // above). [transform] maps [node]'s local coordinates to the root's,
@@ -1287,8 +1293,7 @@ Float64List? computeHitTestRegions(RenderObject root, {bool enableEarlyStop = tr
       return;
     }
 
-    if (allPlatformViewsVisited() &&
-        (currentGroupFullyCovered || !canClaim || claimsSkippedAtGroupCount == groups.length)) {
+    if (canPruneSubtree(canClaim, claimsSkippedAtGroupCount)) {
       return;
     }
 
@@ -1339,27 +1344,22 @@ Float64List? computeHitTestRegions(RenderObject root, {bool enableEarlyStop = tr
     final int? descendantsClaimsSkippedAtGroupCount = nodeClaimedOwnBounds
         ? groups.length
         : claimsSkippedAtGroupCount;
-    final bool hasDescendantsHitClip =
-        !childrenCanClaim ||
-        box == null ||
-        (paintClip != null && paintClip.isEmpty) ||
-        (hitClip != null && hitClip.isEmpty);
+    final bool needsDescendantsHitClip =
+        childrenCanClaim &&
+        box != null &&
+        (paintClip == null || !paintClip.isEmpty) &&
+        (hitClip == null || !hitClip.isEmpty);
 
     // Descend into the painted children in paint order, accumulating each
     // child's paint transform and clips, unless all registered platform views
     // have already been visited and no descendant can add an uncovered region.
-    final bool skipChildren =
-        allPlatformViewsVisited() &&
-        (currentGroupFullyCovered ||
-            !childrenCanClaim ||
-            descendantsClaimsSkippedAtGroupCount == groups.length);
-    if (!skipChildren) {
+    if (!canPruneSubtree(childrenCanClaim, descendantsClaimsSkippedAtGroupCount)) {
       currentParent = node;
       currentDepth = depth;
       currentParentTransformIsSimple = isSimpleTransform;
       currentWalkPaintClip = paintClip;
       currentDescendantsHitClip = hitClip;
-      currentHasDescendantsHitClip = hasDescendantsHitClip;
+      currentNeedsDescendantsHitClip = needsDescendantsHitClip;
       currentGlobalBounds = globalBounds;
       currentHooks = hooks;
       currentHitTestsWithinBounds = hitTestsWithinBounds;
@@ -1386,8 +1386,7 @@ Float64List? computeHitTestRegions(RenderObject root, {bool enableEarlyStop = tr
   }
 
   visitChild = (RenderObject child) {
-    if (allPlatformViewsVisited() &&
-        (currentGroupFullyCovered || currentClaimsSkippedAtGroupCount == groups.length)) {
+    if (canPruneSubtree(currentChildrenCanClaim, currentClaimsSkippedAtGroupCount)) {
       return;
     }
     // A box that has never been laid out (for example, an overlay entry
@@ -1406,14 +1405,18 @@ Float64List? computeHitTestRegions(RenderObject root, {bool enableEarlyStop = tr
     final parentIsPainted = currentIsPainted;
     var claimsSkippedAtGroupCount = currentClaimsSkippedAtGroupCount;
 
-    if (!currentHasDescendantsHitClip) {
-      currentHasDescendantsHitClip = true;
+    if (currentNeedsDescendantsHitClip) {
+      currentNeedsDescendantsHitClip = false;
+      final globalBounds = currentGlobalBounds;
+      final hooks = currentHooks;
+      final hitTestsWithinBounds = currentHitTestsWithinBounds;
+      currentGlobalBounds = null;
+      currentHooks = null;
+      currentHitTestsWithinBounds = null;
       final box = node as RenderBox;
       final bool withinBounds =
-          currentHitTestsWithinBounds ??
-          !_hitTestsChildrenOutsideBoundsFor(box, hooks: currentHooks);
+          hitTestsWithinBounds ?? !_hitTestsChildrenOutsideBoundsFor(box, hooks: hooks);
       if (withinBounds) {
-        final globalBounds = currentGlobalBounds;
         descendantsHitClip = globalBounds != null
             ? _intersectClip(descendantsHitClip, globalBounds)
             : box.size.isEmpty
@@ -1437,7 +1440,6 @@ Float64List? computeHitTestRegions(RenderObject root, {bool enableEarlyStop = tr
     }
 
     var childPaintClip = paintClip;
-    final childHitClip = descendantsHitClip;
     var childClaimsSkippedAtGroupCount = claimsSkippedAtGroupCount;
     final Rect? localClip = _paintClipOf(node, child);
     if (localClip != null) {
@@ -1457,7 +1459,7 @@ Float64List? computeHitTestRegions(RenderObject root, {bool enableEarlyStop = tr
         (localClip != null ? groups.isNotEmpty : childClaimsSkippedAtGroupCount != null) &&
         childClaimsSkippedAtGroupCount != groups.length &&
         ((childPaintClip != null && clipMissesAllPlatformViews(childPaintClip)) ||
-            (childHitClip != null && clipMissesAllPlatformViews(childHitClip)))) {
+            (descendantsHitClip != null && clipMissesAllPlatformViews(descendantsHitClip)))) {
       childClaimsSkippedAtGroupCount = groups.length;
     }
 
@@ -1475,7 +1477,7 @@ Float64List? computeHitTestRegions(RenderObject root, {bool enableEarlyStop = tr
       nextDepth,
       childTransform,
       childPaintClip,
-      childHitClip,
+      descendantsHitClip,
       canClaim: childrenCanClaim,
       isPainted: parentIsPainted && node.paintsChild(child),
       claimsSkippedAtGroupCount: childClaimsSkippedAtGroupCount,
@@ -1486,7 +1488,7 @@ Float64List? computeHitTestRegions(RenderObject root, {bool enableEarlyStop = tr
     currentParentTransformIsSimple = parentTransformIsSimple;
     currentWalkPaintClip = paintClip;
     currentDescendantsHitClip = descendantsHitClip;
-    currentHasDescendantsHitClip = true;
+    currentNeedsDescendantsHitClip = false;
     currentChildrenCanClaim = childrenCanClaim;
     currentIsPainted = parentIsPainted;
     currentClaimsSkippedAtGroupCount = claimsSkippedAtGroupCount;

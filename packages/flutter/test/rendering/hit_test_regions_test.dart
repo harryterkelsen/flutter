@@ -4204,7 +4204,9 @@ void main() {
         final Float64List? regions = attached.last;
         expect(targetOverPv2.visitCount, expectedVisits);
         expect(regions, _payload(expectedGroups));
+        targetOverPv2.visitCount = 0;
         expect(computeHitTestRegions(view, enableEarlyStop: false), equals(regions));
+        expect(targetOverPv2.visitCount, 1);
         return regions;
       }
 
@@ -4220,7 +4222,6 @@ void main() {
         1: [pv1Cover],
       });
       expect(frame2, isNot(same(frame1)));
-      expect(targetOverPv2.visitCount, 1);
 
       // Frame 3: unchanged while PV2 is transparent -> reuses frame2 reference.
       targetOverPv2.visitCount = 0;
