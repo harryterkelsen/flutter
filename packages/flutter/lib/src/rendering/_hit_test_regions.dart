@@ -567,9 +567,10 @@ Float64List _encodeHitTestRegionGroups(List<_PlatformViewHitTestGroup> groups) {
 ///   visible, or children kept alive while scrolled out of view).
 /// * Subtrees whose parent returns false from [RenderObject.paintsChild] (such
 ///   as a zero-opacity [RenderOpacity], [RenderAnimatedOpacity],
-///   [RenderSliverOpacity], or [RenderSliverAnimatedOpacity]) are not painted,
-///   so platform views inside them do not start a group, while render boxes
-///   inside them that can still be hit still claim regions over earlier
+///   [RenderSliverOpacity], or [RenderSliverAnimatedOpacity], or a hidden
+///   [Visibility] or [SliverVisibility] with `maintainSize: true`) are not
+///   painted, so platform views inside them do not start a group, while render
+///   boxes inside them that can still be hit still claim regions over earlier
 ///   painted platform views.
 /// * Each child's transform is computed with [RenderObject.applyPaintTransform],
 ///   so the rectangles are in the same coordinate space as the root (physical
@@ -688,7 +689,8 @@ Float64List? computeHitTestRegions(RenderObject root) {
   // cannot reach [node] because an ancestor blocks hits to its children (see
   // [_hitTestsChildrenFor]), and [isPainted] is false when an ancestor's
   // [RenderObject.paintsChild] returned false (for example, a zero-opacity
-  // [RenderOpacity] or [RenderSliverOpacity]).
+  // [RenderOpacity] or [RenderSliverOpacity], or a hidden [Visibility] or
+  // [SliverVisibility] with `maintainSize: true`).
   void visit(
     RenderObject node,
     Matrix4 transform,
@@ -709,9 +711,10 @@ Float64List? computeHitTestRegions(RenderObject root) {
 
     // A painted, non-transparent platform view starts a new group. Everything
     // visited after this point paints on top of it. Unpainted platform views
-    // (such as those inside Opacity(0.0)) and platform views that do not
-    // hit-test themselves (such as PlatformViewHitTestBehavior.transparent
-    // views) do not receive pointer events and are skipped.
+    // (such as those inside Opacity(0.0) or a hidden Visibility with
+    // maintainSize: true) and platform views that do not hit-test themselves
+    // (such as PlatformViewHitTestBehavior.transparent views) do not receive
+    // pointer events and are skipped.
     //
     // Only [paintClip] applies to platform views, not [hitClip]: a platform
     // view overflowing a non-clipping RenderBox ancestor (such as an
