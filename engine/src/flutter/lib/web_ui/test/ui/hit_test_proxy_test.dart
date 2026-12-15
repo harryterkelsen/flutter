@@ -1427,7 +1427,7 @@ Future<void> testMain() async {
       final DomElement pooledProxy = _singleProxy();
       final List<DomElement> pooledChildren = pooledProxy.children.toList();
       expect(pooledChildren, hasLength(2));
-      _expectProxyScale(pooledProxy, 1);
+      _expectElementScale(pooledProxy, 1);
 
       // Frame 2 at dpr 1: clear regions via null so pooledProxy returns to the
       // pool retaining its scale(1) inline transform.
@@ -1446,7 +1446,7 @@ Future<void> testMain() async {
         ], 2),
       );
       expect(_singleProxy(), pooledProxy);
-      _expectProxyScale(pooledProxy, 2);
+      _expectElementScale(pooledProxy, 2);
       _expectSingleProxyRects(<ui.Rect>[_dialogRect]);
       expect(pooledProxy.children.single, isIn(pooledChildren));
       expect(_elementAt(_dialogPoint), pooledProxy.children.single);
@@ -1466,7 +1466,7 @@ Future<void> testMain() async {
         ], 1),
       );
       expect(_singleProxy(), pooledProxy);
-      _expectProxyScale(pooledProxy, 1);
+      _expectElementScale(pooledProxy, 1);
       _expectSingleProxyRects(<ui.Rect>[_cornerRect]);
       expect(pooledProxy.children.single, isIn(pooledChildren));
       expect(_elementAt(_cornerPoint), pooledProxy.children.single);
@@ -1535,9 +1535,9 @@ Future<void> testMain() async {
       expect(frame3Proxies.where(frame1Proxies.contains).length, 16);
       expect(frame3Rects.where(frame1Rects.contains).length, 128);
       final List<ui.Rect> frame3ExpectedRects = buildBurstRects(5);
-      _expectProxyRect(frame3Proxy0Children.first, frame3ExpectedRects.first);
-      _expectProxyRect(frame3Proxy0Children.last, frame3ExpectedRects.last);
-      _expectProxyRect(
+      _expectElementRect(frame3Proxy0Children.first, frame3ExpectedRects.first);
+      _expectElementRect(frame3Proxy0Children.last, frame3ExpectedRects.last);
+      _expectElementRect(
         frame3Proxies.last.children.single,
         const ui.Rect.fromLTWH(5 + 17 * 2, 10, 20, 20),
       );
@@ -1556,7 +1556,7 @@ Future<void> testMain() async {
       final DomElement frame4Proxy0 = _proxies().first;
       expect(frame4Proxy0, frame3Proxies.first);
       expect(frame4Proxy0.children.toList(), hasLength(1));
-      _expectProxyRect(frame4Proxy0.children.single, shrunkRect);
+      _expectElementRect(frame4Proxy0.children.single, shrunkRect);
 
       // Frame 5: growing proxy 0 back to 135 rects reuses the 1 kept child plus
       // the 128 pooled children (129 total) and allocates 6 fresh rect divs.
@@ -1567,8 +1567,8 @@ Future<void> testMain() async {
       expect(frame5Proxy0Children, hasLength(burstRectCount));
       expect(frame5Proxy0Children.where(frame3Proxy0Children.contains).length, 129);
       final List<ui.Rect> frame5ExpectedRects = buildBurstRects(12);
-      _expectProxyRect(frame5Proxy0Children.first, frame5ExpectedRects.first);
-      _expectProxyRect(frame5Proxy0Children.last, frame5ExpectedRects.last);
+      _expectElementRect(frame5Proxy0Children.first, frame5ExpectedRects.first);
+      _expectElementRect(frame5Proxy0Children.last, frame5ExpectedRects.last);
     },
   );
 
