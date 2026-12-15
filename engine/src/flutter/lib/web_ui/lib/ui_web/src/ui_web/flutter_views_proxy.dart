@@ -17,9 +17,9 @@ import 'package:ui/ui.dart' as ui;
 /// Scenes that weren't built by the engine's [ui.SceneBuilder] are ignored.
 ///
 /// Used by Flutter's rendering library; apps shouldn't call this directly.
-// Low-level helper for Flutter's rendering library (`dart:ui_web` is accessible
-// from `package:flutter`, while `@internal` blocks cross-package imports).
 void setSceneHitTestRegions(ui.Scene scene, Float64List? regions) {
+  // Low-level helper for Flutter's rendering library (`dart:ui_web` is accessible
+  // from `package:flutter`, while `@internal` blocks cross-package imports).
   if (scene is LayerScene) {
     scene.hitTestRegions = regions;
   }

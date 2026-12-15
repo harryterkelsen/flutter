@@ -119,6 +119,15 @@ void main() {
     });
   }
 
+  List<(ui.Scene, Float64List?)> captureAttachedRegions() {
+    final attached = <(ui.Scene, Float64List?)>[];
+    debugAttachHitTestRegionsToSceneOverride = (ui.Scene scene, Float64List? regions) {
+      attached.add((scene, regions));
+    };
+    addTearDown(() => debugAttachHitTestRegionsToSceneOverride = null);
+    return attached;
+  }
+
   void enableTimelineCollection() {
     FlutterTimeline.debugCollectionEnabled = true;
     addTearDown(() {
@@ -135,11 +144,7 @@ void main() {
     WidgetTester tester,
   ) async {
     enablePass(tester);
-    Float64List? lastAttachedRegions;
-    debugAttachHitTestRegionsToSceneOverride = (ui.Scene scene, Float64List? regions) {
-      lastAttachedRegions = regions;
-    };
-    addTearDown(() => debugAttachHitTestRegionsToSceneOverride = null);
+    final List<(ui.Scene, Float64List?)> attached = captureAttachedRegions();
     const homeButton = Rect.fromLTWH(20, 30, 80, 40);
     const barrier = Rect.fromLTWH(0, 0, 800, 600);
     const dialogHeader = Rect.fromLTWH(100, 100, 200, 40);
@@ -187,18 +192,14 @@ void main() {
 
     // The scene rendered for the view hosting the dialog has the same payload
     // attached.
-    expect(lastAttachedRegions, equals(_lastPayload()));
+    expect(attached.last.$2, equals(_lastPayload()));
   });
 
   testWidgets('attaches hit-test regions to the scene of an explicit View widget', (
     WidgetTester tester,
   ) async {
     enablePass(tester);
-    final attached = <(ui.Scene, Float64List?)>[];
-    debugAttachHitTestRegionsToSceneOverride = (ui.Scene scene, Float64List? regions) {
-      attached.add((scene, regions));
-    };
-    addTearDown(() => debugAttachHitTestRegionsToSceneOverride = null);
+    final List<(ui.Scene, Float64List?)> attached = captureAttachedRegions();
 
     Widget buildView({required bool withPlatformView}) {
       return View(
@@ -208,14 +209,8 @@ void main() {
           child: Stack(
             children: <Widget>[
               if (withPlatformView)
-                Positioned.fromRect(
-                  rect: const Rect.fromLTWH(0, 0, 400, 400),
-                  child: _platformView(1),
-                ),
-              Positioned.fromRect(
-                rect: const Rect.fromLTWH(10, 20, 100, 50),
-                child: const Listener(behavior: HitTestBehavior.opaque),
-              ),
+                _positioned(const Rect.fromLTWH(0, 0, 400, 400), _platformView(1)),
+              _opaqueTarget(const Rect.fromLTWH(10, 20, 100, 50)),
             ],
           ),
         ),
@@ -249,11 +244,7 @@ void main() {
     WidgetTester tester,
   ) async {
     enablePass(tester);
-    Float64List? lastAttachedRegions;
-    debugAttachHitTestRegionsToSceneOverride = (ui.Scene scene, Float64List? regions) {
-      lastAttachedRegions = regions;
-    };
-    addTearDown(() => debugAttachHitTestRegionsToSceneOverride = null);
+    final List<(ui.Scene, Float64List?)> attached = captureAttachedRegions();
     final homePainter = _PaintCounter();
     late BuildContext homeContext;
 
@@ -285,7 +276,7 @@ void main() {
     // The barrier's IgnorePointer flips while the home route is not repainted.
     expect(homePainter.count, homePaintCount);
     expect(_lastRegions(), <int, Set<Rect>>{1: <Rect>{}});
-    expect(lastAttachedRegions, equals(_lastPayload()));
+    expect(attached.last.$2, equals(_lastPayload()));
   });
 
   testWidgets('render boxes that have never been laid out are skipped', (

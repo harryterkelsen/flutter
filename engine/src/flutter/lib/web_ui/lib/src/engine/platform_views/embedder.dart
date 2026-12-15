@@ -540,6 +540,9 @@ class PlatformViewEmbedder {
         reason: 'These views have not been created, or they have been deleted.',
       );
     } else if (indexMap == null && _hitTestRegionGroups.isNotEmpty) {
+      // A hit-test proxy element can be missing from sceneHost even when the
+      // composition order stays the same (for example, if it was detached
+      // outside the embedder). Keep the canvas indices and reconcile the DOM.
       for (final CompositionEntity entity in composition.entities) {
         if (entity is CompositionHitTestProxy &&
             _hitTestProxies[entity.viewId]?.element.parentNode != sceneHost) {

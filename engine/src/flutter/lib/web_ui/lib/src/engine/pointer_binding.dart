@@ -1177,6 +1177,12 @@ class _PointerAdapter extends _BaseAdapter with _WheelEventListenerMixin {
     );
   }
 
+  /// Whether [target] is the view root or the glass pane, where presses on
+  /// Flutter content (including hit-test proxies) are targeted.
+  bool _isFlutterContentTarget(DomEventTarget? target) {
+    return target == _viewTarget || target == _view.dom.platformViewsHost;
+  }
+
   /// Captures the pointer of [event] to [_viewTarget] if the press landed on
   /// Flutter content.
   ///
@@ -1191,10 +1197,6 @@ class _PointerAdapter extends _BaseAdapter with _WheelEventListenerMixin {
   /// Presses on platform view content, the text editing host and the semantics
   /// host are not captured, so those elements keep receiving their own pointer
   /// events.
-  bool _isFlutterContentTarget(DomEventTarget? target) {
-    return target == _viewTarget || target == _view.dom.platformViewsHost;
-  }
-
   void _capturePointerIfFlutterContent(DomPointerEvent event) {
     // Only capture when `event.target` is the view root (`<flutter-view>`) or
     // the glass pane (`_view.dom.platformViewsHost`, i.e. `<flt-glass-pane>`).
