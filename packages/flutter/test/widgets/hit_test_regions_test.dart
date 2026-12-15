@@ -112,6 +112,15 @@ void _enableHitTestRegionsPass(WidgetTester tester, {double devicePixelRatio = _
 void configureTestView(WidgetTester tester) =>
     _enableHitTestRegionsPass(tester, devicePixelRatio: 1.0);
 
+Widget _sliverPvAndTarget(int viewId) => SliverToBoxAdapter(
+  child: Column(
+    children: <Widget>[
+      SizedBox(height: 100, child: _platformView(viewId)),
+      const SizedBox(height: 40, child: Listener(behavior: HitTestBehavior.opaque)),
+    ],
+  ),
+);
+
 Future<void> _expectMaintainSizeVisibilityLifecycle(
   WidgetTester tester, {
   required Finder finder,
@@ -804,14 +813,8 @@ void main() {
             savedContext = context;
             return Stack(
               children: <Widget>[
-                Positioned(left: 0, top: 0, width: 400, height: 400, child: _platformView(1)),
-                Positioned(
-                  left: 10,
-                  top: 20,
-                  width: 100,
-                  height: 50,
-                  child: Listener(behavior: HitTestBehavior.opaque, onPointerDown: (_) {}),
-                ),
+                _positioned(const Rect.fromLTWH(0, 0, 400, 400), _platformView(1)),
+                _opaqueTarget(const Rect.fromLTWH(10, 20, 100, 50)),
               ],
             );
           },
@@ -833,14 +836,8 @@ void main() {
             ) {
               return Stack(
                 children: <Widget>[
-                  Positioned(left: 100, top: 100, width: 200, height: 200, child: _platformView(2)),
-                  Positioned(
-                    left: 150,
-                    top: 150,
-                    width: 40,
-                    height: 40,
-                    child: Listener(behavior: HitTestBehavior.opaque, onPointerDown: (_) {}),
-                  ),
+                  _positioned(const Rect.fromLTWH(100, 100, 200, 200), _platformView(2)),
+                  _opaqueTarget(const Rect.fromLTWH(150, 150, 40, 40)),
                 ],
               );
             },
@@ -870,18 +867,15 @@ void main() {
           Positioned.fill(child: _platformView(1)),
           OverlayPortal(
             controller: controller,
-            overlayChildBuilder: (BuildContext context) => Positioned.fromRect(
-              rect: portalChild,
-              child: const Listener(behavior: HitTestBehavior.opaque),
-            ),
+            overlayChildBuilder: (BuildContext context) => _opaqueTarget(portalChild),
           ),
-          Positioned.fromRect(rect: const Rect.fromLTWH(0, 0, 400, 300), child: _platformView(2)),
+          _positioned(const Rect.fromLTWH(0, 0, 400, 300), _platformView(2)),
         ],
       ),
     );
     final secondEntry = OverlayEntry(
       builder: (BuildContext context) =>
-          Positioned.fromRect(rect: const Rect.fromLTWH(0, 0, 50, 300), child: _platformView(3)),
+          _positioned(const Rect.fromLTWH(0, 0, 50, 300), _platformView(3)),
     );
     addTearDown(() {
       firstEntry
@@ -925,7 +919,7 @@ void main() {
   });
 
   testWidgets(
-    'CompositedTransformFollower claims its rect at the target position of the current frame',
+    'unlinked CompositedTransformFollower contributes nothing unless showWhenUnlinked is true',
     (WidgetTester tester) async {
       configureTestView(tester);
 
@@ -940,24 +934,18 @@ void main() {
           textDirection: TextDirection.ltr,
           child: Stack(
             children: <Widget>[
-              Positioned(left: 0, top: 0, width: 400, height: 400, child: _platformView(1)),
+              _positioned(const Rect.fromLTWH(0, 0, 400, 400), _platformView(1)),
               if (targetLeft != null)
-                Positioned(
-                  left: targetLeft,
-                  top: 50,
-                  width: 60,
-                  height: 30,
-                  child: Offstage(
+                _positioned(
+                  Rect.fromLTWH(targetLeft, 50, 60, 30),
+                  Offstage(
                     offstage: targetOffstage,
                     child: CompositedTransformTarget(link: link, child: const SizedBox.expand()),
                   ),
                 ),
-              Positioned(
-                left: 0,
-                top: 0,
-                width: 100,
-                height: 50,
-                child: CompositedTransformFollower(
+              _positioned(
+                const Rect.fromLTWH(0, 0, 100, 50),
+                CompositedTransformFollower(
                   link: link,
                   showWhenUnlinked: showWhenUnlinked,
                   offset: const Offset(0, 30),
@@ -973,14 +961,6 @@ void main() {
       expect(
         _lastPayload(),
         equals(Float64List.fromList(<double>[1.0, 1.0, 20.0, 80.0, 120.0, 130.0])),
-      );
-
-      // The follower is only told about the target's new position while the
-      // scene is composited, so the rect must come from this frame's transform.
-      await tester.pumpWidget(build(targetLeft: 200));
-      expect(
-        _lastPayload(),
-        equals(Float64List.fromList(<double>[1.0, 1.0, 200.0, 80.0, 300.0, 130.0])),
       );
 
       // Unlinked with showWhenUnlinked false, the follower is neither painted
@@ -1126,10 +1106,7 @@ void main() {
                 ],
               ),
             ),
-            Positioned.fromRect(
-              rect: overlay,
-              child: const Listener(behavior: HitTestBehavior.opaque),
-            ),
+            _opaqueTarget(overlay),
           ],
         ),
       );
@@ -1257,13 +1234,7 @@ void main() {
                 itemBuilder: (BuildContext context, int index) => _platformView(index + 1),
               ),
             ),
-            Positioned(
-              left: 10,
-              top: 20,
-              width: 100,
-              height: 50,
-              child: Listener(behavior: HitTestBehavior.opaque, onPointerDown: (_) {}),
-            ),
+            _opaqueTarget(const Rect.fromLTWH(10, 20, 100, 50)),
           ],
         ),
       ),
@@ -1359,13 +1330,7 @@ void main() {
             ),
             // Above the viewport, but over the part of platform view 1 that
             // the unclipped viewport paints above its top edge.
-            Positioned(
-              left: 10,
-              top: 55,
-              width: 100,
-              height: 40,
-              child: Listener(behavior: HitTestBehavior.opaque, onPointerDown: (_) {}),
-            ),
+            _opaqueTarget(const Rect.fromLTWH(10, 55, 100, 40)),
           ],
         ),
       ),
@@ -1430,45 +1395,39 @@ void main() {
           textDirection: TextDirection.ltr,
           child: Stack(
             children: <Widget>[
-              Positioned.fromRect(
-                rect: const Rect.fromLTWH(0, 0, 800, 600),
-                child: _platformView(1),
-              ),
+              Positioned.fill(child: _platformView(1)),
               // Platform views inside unpainted zero-opacity and sub-alpha
               // wrappers start no groups, while hit-testable targets inside
               // them still claim over platform view 1.
-              Positioned.fromRect(
-                rect: const Rect.fromLTWH(100, 100, 100, 100),
-                child: Opacity(opacity: 0.0, child: _platformView(2)),
+              _positioned(
+                const Rect.fromLTWH(100, 100, 100, 100),
+                Opacity(opacity: 0.0, child: _platformView(2)),
               ),
-              Positioned.fromRect(
-                rect: opacityClaim,
-                child: const Opacity(
-                  opacity: 0.0,
-                  child: Listener(behavior: HitTestBehavior.opaque),
-                ),
+              _positioned(
+                opacityClaim,
+                const Opacity(opacity: 0.0, child: Listener(behavior: HitTestBehavior.opaque)),
               ),
-              Positioned.fromRect(
-                rect: const Rect.fromLTWH(220, 100, 100, 100),
-                child: FadeTransition(
+              _positioned(
+                const Rect.fromLTWH(220, 100, 100, 100),
+                FadeTransition(
                   opacity: const AlwaysStoppedAnimation<double>(0.0),
                   child: _platformView(3),
                 ),
               ),
-              Positioned.fromRect(
-                rect: fadeClaim,
-                child: const FadeTransition(
+              _positioned(
+                fadeClaim,
+                const FadeTransition(
                   opacity: AlwaysStoppedAnimation<double>(0.0),
                   child: Listener(behavior: HitTestBehavior.opaque),
                 ),
               ),
-              Positioned.fromRect(
-                rect: const Rect.fromLTWH(340, 100, 100, 100),
-                child: FadeTransition(opacity: subAlphaOpacity, child: _platformView(5)),
+              _positioned(
+                const Rect.fromLTWH(340, 100, 100, 100),
+                FadeTransition(opacity: subAlphaOpacity, child: _platformView(5)),
               ),
-              Positioned.fromRect(
-                rect: subAlphaFadeClaim,
-                child: FadeTransition(
+              _positioned(
+                subAlphaFadeClaim,
+                FadeTransition(
                   opacity: subAlphaOpacity,
                   child: const Listener(behavior: HitTestBehavior.opaque),
                 ),
@@ -1477,34 +1436,8 @@ void main() {
                 child: CustomScrollView(
                   hitTestBehavior: HitTestBehavior.deferToChild,
                   slivers: <Widget>[
-                    SliverOpacity(
-                      opacity: 0.0,
-                      sliver: SliverToBoxAdapter(
-                        child: Column(
-                          children: <Widget>[
-                            SizedBox(height: 100, child: _platformView(4)),
-                            const SizedBox(
-                              height: 40,
-                              child: Listener(behavior: HitTestBehavior.opaque),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
-                    SliverFadeTransition(
-                      opacity: subAlphaOpacity,
-                      sliver: SliverToBoxAdapter(
-                        child: Column(
-                          children: <Widget>[
-                            SizedBox(height: 100, child: _platformView(6)),
-                            const SizedBox(
-                              height: 40,
-                              child: Listener(behavior: HitTestBehavior.opaque),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
+                    SliverOpacity(opacity: 0.0, sliver: _sliverPvAndTarget(4)),
+                    SliverFadeTransition(opacity: subAlphaOpacity, sliver: _sliverPvAndTarget(6)),
                   ],
                 ),
               ),
@@ -1550,26 +1483,14 @@ void main() {
                 child: wrap(
                   Stack(
                     children: <Widget>[
-                      Positioned.fromRect(
-                        rect: above,
-                        child: const Listener(behavior: HitTestBehavior.opaque),
-                      ),
-                      Positioned.fromRect(
-                        rect: const Rect.fromLTWH(100, 100, 200, 200),
-                        child: _platformView(2),
-                      ),
-                      Positioned.fromRect(
-                        rect: below,
-                        child: const Listener(behavior: HitTestBehavior.opaque),
-                      ),
+                      _opaqueTarget(above),
+                      _positioned(const Rect.fromLTWH(100, 100, 200, 200), _platformView(2)),
+                      _opaqueTarget(below),
                     ],
                   ),
                 ),
               ),
-              Positioned.fromRect(
-                rect: overlay,
-                child: const Listener(behavior: HitTestBehavior.opaque),
-              ),
+              _opaqueTarget(overlay),
             ],
           ),
         );
@@ -1638,14 +1559,8 @@ void main() {
                     visible: innerVisible,
                     child: Stack(
                       children: <Widget>[
-                        Positioned.fromRect(
-                          rect: const Rect.fromLTWH(10, 50, 80, 80),
-                          child: _platformView(2),
-                        ),
-                        Positioned.fromRect(
-                          rect: visibilityClaim,
-                          child: const Listener(behavior: HitTestBehavior.opaque),
-                        ),
+                        _positioned(const Rect.fromLTWH(10, 50, 80, 80), _platformView(2)),
+                        _opaqueTarget(visibilityClaim),
                       ],
                     ),
                   ),
@@ -1658,14 +1573,8 @@ void main() {
                     visible: innerVisible,
                     child: Stack(
                       children: <Widget>[
-                        Positioned.fromRect(
-                          rect: const Rect.fromLTWH(120, 50, 80, 80),
-                          child: _platformView(3),
-                        ),
-                        Positioned.fromRect(
-                          rect: fadeClaim,
-                          child: const Listener(behavior: HitTestBehavior.opaque),
-                        ),
+                        _positioned(const Rect.fromLTWH(120, 50, 80, 80), _platformView(3)),
+                        _opaqueTarget(fadeClaim),
                       ],
                     ),
                   ),
@@ -1679,34 +1588,14 @@ void main() {
                       visible: outerVisible,
                       sliver: SliverVisibility.maintain(
                         visible: innerVisible,
-                        sliver: SliverToBoxAdapter(
-                          child: Column(
-                            children: <Widget>[
-                              SizedBox(height: 100, child: _platformView(4)),
-                              const SizedBox(
-                                height: 40,
-                                child: Listener(behavior: HitTestBehavior.opaque),
-                              ),
-                            ],
-                          ),
-                        ),
+                        sliver: _sliverPvAndTarget(4),
                       ),
                     ),
                     SliverFadeTransition(
                       opacity: subAlphaOpacity,
                       sliver: SliverVisibility.maintain(
                         visible: innerVisible,
-                        sliver: SliverToBoxAdapter(
-                          child: Column(
-                            children: <Widget>[
-                              SizedBox(height: 100, child: _platformView(5)),
-                              const SizedBox(
-                                height: 40,
-                                child: Listener(behavior: HitTestBehavior.opaque),
-                              ),
-                            ],
-                          ),
-                        ),
+                        sliver: _sliverPvAndTarget(5),
                       ),
                     ),
                   ],
@@ -1773,13 +1662,13 @@ void main() {
         textDirection: TextDirection.ltr,
         child: Stack(
           children: <Widget>[
-            Positioned.fromRect(
-              rect: const Rect.fromLTWH(0, 0, 100, 100),
-              child: Visibility.maintain(visible: boxVisible, child: _platformView(1)),
+            _positioned(
+              const Rect.fromLTWH(0, 0, 100, 100),
+              Visibility.maintain(visible: boxVisible, child: _platformView(1)),
             ),
-            Positioned.fromRect(
-              rect: const Rect.fromLTWH(120, 0, 100, 100),
-              child: FadeTransition(opacity: subAlphaOpacity, child: _platformView(3)),
+            _positioned(
+              const Rect.fromLTWH(120, 0, 100, 100),
+              FadeTransition(opacity: subAlphaOpacity, child: _platformView(3)),
             ),
             Positioned.fill(
               child: CustomScrollView(

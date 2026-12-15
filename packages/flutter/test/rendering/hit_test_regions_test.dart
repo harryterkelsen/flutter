@@ -86,12 +86,13 @@ RenderSliver _sliver(double height, RenderBox child) {
 }
 
 /// [viewport] filling the screen over platform view 0, which also fills it.
-RenderStack _overPlatformView0(RenderViewport viewport) {
-  return _stack(<RenderBox>[
-    _at(const Rect.fromLTWH(0, 0, 800, 600), _platformView(0)),
-    _at(const Rect.fromLTWH(0, 0, 800, 600), viewport),
-  ]);
-}
+RenderStack _overPlatformView0(RenderViewport viewport) =>
+    _stack([_pvAt(_ltwh(0, 0, 800, 600), 0), _at(_ltwh(0, 0, 800, 600), viewport)]);
+
+RenderBox _sized(double width, double height, RenderBox child) => RenderConstrainedBox(
+  additionalConstraints: BoxConstraints.tightFor(width: width, height: height),
+  child: child,
+);
 
 /// Paints the children of a [RenderFlow] at [offsets], in [paintOrder].
 ///
@@ -1529,21 +1530,16 @@ void main() {
       // Scrolled past the first sliver, which is laid out but not visible, so
       // the group does not paint it: platform view 1 starts no group and the
       // hit target's claim stays with platform view 0.
-      expect(
-        regionsFor(root),
-        _payload(<int, List<Rect>>{
-          0: <Rect>[const Rect.fromLTRB(400, 0, 800, 200)],
-        }),
-      );
+      expect(regionsFor(root), _oneGroup(0, [_ltrb(400, 0, 800, 200)]));
 
       // Scrolled back, the group paints platform view 1 before the hit target,
       // so the hit target's claim is attributed to platform view 1.
       viewport.offset = ViewportOffset.zero();
       expect(
         regionsAfterFrame(),
-        _payload(<int, List<Rect>>{
-          0: <Rect>[],
-          1: <Rect>[const Rect.fromLTRB(400, 0, 800, 500)],
+        _payload({
+          0: [],
+          1: [_ltrb(400, 0, 800, 500)],
         }),
       );
     });
@@ -1569,21 +1565,16 @@ void main() {
       // painted over platform view 1 and the hit target beside it.
       expect(
         regionsFor(root),
-        _payload(<int, List<Rect>>{
-          0: <Rect>[],
-          1: <Rect>[const Rect.fromLTRB(400, 100, 800, 600), const Rect.fromLTRB(0, 0, 800, 100)],
+        _payload({
+          0: [],
+          1: [_ltrb(400, 100, 800, 600), _ltrb(0, 0, 800, 100)],
         }),
       );
 
       // Scrolled past the header and the platform view 1 sliver, only the hit
       // target is painted, over platform view 0.
       viewport.offset = ViewportOffset.fixed(350);
-      expect(
-        regionsAfterFrame(),
-        _payload(<int, List<Rect>>{
-          0: <Rect>[const Rect.fromLTRB(400, 0, 800, 250)],
-        }),
-      );
+      expect(regionsAfterFrame(), _oneGroup(0, [_ltrb(400, 0, 800, 250)]));
     });
 
     test('a platform view in a RenderSliverCrossAxisGroup under an ignoring '
@@ -1602,12 +1593,12 @@ void main() {
       // The ignored hit target beside platform view 1 claims nothing, but the
       // header before the group, which the viewport paints after it, is
       // painted over platform view 1.
-      const header = Rect.fromLTRB(0, 0, 800, 100);
+      final Rect header = _ltrb(0, 0, 800, 100);
       expect(
         regionsFor(root),
-        _payload(<int, List<Rect>>{
-          0: <Rect>[],
-          1: <Rect>[header],
+        _payload({
+          0: [],
+          1: [header],
         }),
       );
 
@@ -1616,9 +1607,9 @@ void main() {
       ignorePointer.ignoring = false;
       expect(
         regionsAfterFrame(),
-        _payload(<int, List<Rect>>{
-          0: <Rect>[],
-          1: <Rect>[const Rect.fromLTRB(400, 100, 800, 600), header],
+        _payload({
+          0: [],
+          1: [_ltrb(400, 100, 800, 600), header],
         }),
       );
     });
@@ -1895,8 +1886,8 @@ void main() {
 
     test('sub-alpha RenderAnimatedOpacity and RenderSliverAnimatedOpacity subtrees claim over '
         'earlier platform views without starting groups', () {
-      const boxClaim = Rect.fromLTWH(10, 10, 50, 40);
-      const sliverClaim = Rect.fromLTWH(10, 300, 150, 40);
+      final Rect boxClaim = _ltwh(10, 10, 50, 40);
+      final Rect sliverClaim = _ltwh(10, 300, 150, 40);
       final opacityNotifier = ValueNotifier<double>(0.4 / 255);
       final swappedOpacityNotifier = ValueNotifier<double>(0.4 / 255);
       addTearDown(opacityNotifier.dispose);
@@ -1906,26 +1897,20 @@ void main() {
 
       final animatedOpacity = RenderAnimatedOpacity(
         opacity: opacity,
-        child: _stack(<RenderBox>[
-          _at(const Rect.fromLTWH(0, 0, 100, 100), _platformView(2)),
-          _at(boxClaim, _hitTarget()),
-        ]),
+        child: _stack([_pvAt(_ltwh(0, 0, 100, 100), 2), _targetAt(boxClaim)]),
       );
       final sliverAnimatedOpacity = RenderSliverAnimatedOpacity(
         opacity: opacity,
         sliver: _sliver(
           200,
-          _stack(<RenderBox>[
-            _at(const Rect.fromLTWH(0, 0, 200, 200), _platformView(3)),
-            _at(const Rect.fromLTWH(10, 100, 150, 40), _hitTarget()),
-          ]),
+          _stack([_pvAt(_ltwh(0, 0, 200, 200), 3), _targetAt(_ltwh(10, 100, 150, 40))]),
         ),
       );
-      final RenderStack root = _stack(<RenderBox>[
-        _at(const Rect.fromLTWH(0, 0, 800, 600), _platformView(1)),
-        _at(const Rect.fromLTWH(0, 0, 200, 200), animatedOpacity),
+      final RenderStack root = _stack([
+        _pvAt(_ltwh(0, 0, 800, 600), 1),
+        _at(_ltwh(0, 0, 200, 200), animatedOpacity),
         _at(
-          const Rect.fromLTWH(0, 200, 800, 400),
+          _ltwh(0, 200, 800, 400),
           RenderViewport(
             crossAxisDirection: AxisDirection.right,
             offset: ViewportOffset.zero(),
@@ -1934,13 +1919,11 @@ void main() {
         ),
       ]);
 
-      final Float64List unpaintedExpected = _payload(<int, List<Rect>>{
-        1: <Rect>[boxClaim, sliverClaim],
-      });
-      final Float64List paintedExpected = _payload(<int, List<Rect>>{
-        1: <Rect>[],
-        2: <Rect>[boxClaim],
-        3: <Rect>[sliverClaim],
+      final Float64List unpaintedExpected = _oneGroup(1, [boxClaim, sliverClaim]);
+      final Float64List paintedExpected = _payload({
+        1: [],
+        2: [boxClaim],
+        3: [sliverClaim],
       });
 
       // Opacities below 0.5 / 255 round to alpha 0, so neither platform view
@@ -2044,14 +2027,14 @@ void main() {
 
     test('sub-alpha animated opacity over a sole platform view or absorbing AbsorbPointer '
         'clears and toggles cleanly', () {
-      const absorberRect = Rect.fromLTWH(20, 20, 120, 120);
+      final Rect absorberRect = _ltwh(20, 20, 120, 120);
       final opacityNotifier = ValueNotifier<double>(0.4 / 255);
       addTearDown(opacityNotifier.dispose);
       final opacity = Animation<double>.fromValueListenable(opacityNotifier);
 
       // Sole platform view inside a sub-alpha animated opacity and absorbing
       // AbsorbPointer: attached PV is unpainted, so regions clear to null.
-      final RenderStack soleRoot = _stack(<RenderBox>[
+      final RenderStack soleRoot = _stack([
         _at(
           absorberRect,
           RenderAnimatedOpacity(
@@ -2063,12 +2046,7 @@ void main() {
       expect(regionsFor(soleRoot), isNull);
 
       opacityNotifier.value = 0.5 / 255;
-      expect(
-        regionsAfterFrame(),
-        _payload(<int, List<Rect>>{
-          1: <Rect>[absorberRect],
-        }),
-      );
+      expect(regionsAfterFrame(), _oneGroup(1, [absorberRect]));
 
       // Rapid toggles across the alpha rounding / repaint-boundary threshold
       // within a single frame resolve to the final state without stale regions.
@@ -2080,19 +2058,13 @@ void main() {
       opacityNotifier.value = 0.5 / 255;
       opacityNotifier.value = 0.49 / 255;
       opacityNotifier.value = 0.5 / 255;
-      expect(
-        regionsAfterFrame(),
-        _payload(<int, List<Rect>>{
-          1: <Rect>[absorberRect],
-        }),
-      );
+      expect(regionsAfterFrame(), _oneGroup(1, [absorberRect]));
 
       // With an earlier painted PV 0, an absorbing AbsorbPointer inside a
       // sub-alpha animated opacity claims on PV 0 without starting PV 1's group
       // until alpha >= 1.
       opacityNotifier.value = 0.4 / 255;
-      final RenderStack layeredRoot = _stack(<RenderBox>[
-        _at(const Rect.fromLTWH(0, 0, 400, 400), _platformView(0)),
+      final RenderStack layeredRoot = _pvStack(0, [
         _at(
           absorberRect,
           RenderAnimatedOpacity(
@@ -2101,19 +2073,14 @@ void main() {
           ),
         ),
       ]);
-      expect(
-        regionsFor(layeredRoot),
-        _payload(<int, List<Rect>>{
-          0: <Rect>[absorberRect],
-        }),
-      );
+      expect(regionsFor(layeredRoot), _oneGroup(0, [absorberRect]));
 
       opacityNotifier.value = 0.5 / 255;
       expect(
         regionsAfterFrame(),
-        _payload(<int, List<Rect>>{
-          0: <Rect>[],
-          1: <Rect>[absorberRect],
+        _payload({
+          0: [],
+          1: [absorberRect],
         }),
       );
     });
@@ -2130,10 +2097,7 @@ void main() {
           textDirection: TextDirection.ltr,
           child: _sliver(
             200,
-            _stack(<RenderBox>[
-              _at(const Rect.fromLTWH(0, 0, 400, 200), _platformView(1)),
-              _at(const Rect.fromLTWH(0, 0, 400, 200), _hitTarget()),
-            ]),
+            _stack([_pvAt(_ltwh(0, 0, 400, 200), 1), _targetAt(_ltwh(0, 0, 400, 200))]),
           ),
         );
         final viewport = RenderViewport(
@@ -2142,21 +2106,16 @@ void main() {
           clipBehavior: Clip.none,
           children: <RenderSliver>[sliverPadding],
         );
-        const overlay = Rect.fromLTWH(10, 10, 80, 40);
-        final RenderStack root = _stack(<RenderBox>[
-          _at(const Rect.fromLTWH(0, 0, 800, 600), _platformView(0)),
-          _at(const Rect.fromLTWH(0, 0, 800, 600), viewport),
-          _at(overlay, _hitTarget()),
+        final Rect overlay = _ltwh(10, 10, 80, 40);
+        final RenderStack root = _stack([
+          _pvAt(_ltwh(0, 0, 800, 600), 0),
+          _at(_ltwh(0, 0, 800, 600), viewport),
+          _targetAt(overlay),
         ]);
 
         // Neither PV 1 nor its scrolled-off hit target contributes; overlay stays
         // on PV 0.
-        expect(
-          regionsFor(root),
-          _payload(<int, List<Rect>>{
-            0: <Rect>[overlay],
-          }),
-        );
+        expect(regionsFor(root), _oneGroup(0, [overlay]));
         expect(sliverPadding.geometry!.visible, isTrue);
         expect(sliverPadding.child!.geometry!.visible, isFalse);
 
@@ -2169,9 +2128,9 @@ void main() {
         viewport.offset = ViewportOffset.zero();
         expect(
           regionsAfterFrame(),
-          _payload(<int, List<Rect>>{
-            0: <Rect>[],
-            1: <Rect>[const Rect.fromLTWH(0, 0, 400, 200), overlay],
+          _payload({
+            0: [],
+            1: [_ltwh(0, 0, 400, 200), overlay],
           }),
         );
         visitChildrenInPaintOrder(sliverPadding, visited.add);
@@ -2192,10 +2151,7 @@ void main() {
         // out a child straddling scrollOffset (mainAxisDelta < 0 and
         // mainAxisDelta + paintExtent > 0) while remainingPaintExtent == 0 and
         // geometry.visible == false; it must still visit nothing.
-        final child = RenderConstrainedBox(
-          additionalConstraints: const BoxConstraints.tightFor(width: 200, height: 200),
-          child: _hitTarget(),
-        );
+        final RenderBox child = _sized(200, 200, _hitTarget());
         final RenderSliverList list = _StaticSliverChildManager(<RenderBox>[child])
             .createRenderObject();
         final viewport = RenderViewport(
@@ -2205,10 +2161,7 @@ void main() {
           children: <RenderSliver>[list],
         );
         layout(
-          _stack(<RenderBox>[
-            _at(const Rect.fromLTWH(0, 0, 800, 600), _platformView(0)),
-            _at(const Rect.fromLTWH(0, 0, 800, 0), viewport),
-          ]),
+          _stack([_pvAt(_ltwh(0, 0, 800, 600), 0), _at(_ltwh(0, 0, 800, 0), viewport)]),
           phase: EnginePhase.composite,
         );
         expect(list.firstChild, child);
@@ -2226,76 +2179,48 @@ void main() {
         textDirection: TextDirection.ltr,
         children: <RenderBox>[
           // Index 0: a hit target over platform view 1.
-          _at(const Rect.fromLTWH(10, 20, 100, 50), _hitTarget()),
+          _targetAt(_ltwh(10, 20, 100, 50)),
           // Index 1: platform view 2 with a hit target on top of it.
           _at(
-            const Rect.fromLTWH(0, 0, 300, 300),
-            _stack(<RenderBox>[
-              _at(const Rect.fromLTWH(0, 0, 300, 300), _platformView(2)),
-              _at(const Rect.fromLTWH(50, 60, 40, 30), _hitTarget()),
-            ]),
+            _ltwh(0, 0, 300, 300),
+            _stack([_pvAt(_ltwh(0, 0, 300, 300), 2), _targetAt(_ltwh(50, 60, 40, 30))]),
           ),
         ],
       );
 
-      final RenderStack stack = _stack(<RenderBox>[
-        _at(const Rect.fromLTWH(0, 0, 400, 400), _platformView(1)),
-        _at(const Rect.fromLTWH(0, 0, 400, 400), indexedStack),
-      ]);
+      final RenderStack stack = _pvStack(1, [_at(_ltwh(0, 0, 400, 400), indexedStack)]);
 
       // Index 0 is displayed: the hidden platform view 2 and the hit target over
       // it are laid out but not painted, so they contribute neither a group nor
       // a rect.
-      expect(
-        regionsFor(stack),
-        _payload(<int, List<Rect>>{
-          1: <Rect>[const Rect.fromLTWH(10, 20, 100, 50)],
-        }),
-      );
+      expect(regionsFor(stack), _oneGroup(1, [_ltwh(10, 20, 100, 50)]));
 
       // Index 1 is displayed: the hidden hit target over platform view 1 does not
       // claim, and platform view 2 starts a group holding the hit target over it.
       indexedStack.index = 1;
       expect(
         regionsAfterFrame(),
-        _payload(<int, List<Rect>>{
-          1: const <Rect>[],
-          2: <Rect>[const Rect.fromLTWH(50, 60, 40, 30)],
+        _payload({
+          1: [],
+          2: [_ltwh(50, 60, 40, 30)],
         }),
       );
 
       // No index: nothing is displayed, so neither child contributes.
       indexedStack.index = null;
-      expect(regionsAfterFrame(), _payload(<int, List<Rect>>{1: const <Rect>[]}));
+      expect(regionsAfterFrame(), _oneGroup(1, []));
 
       // Back to index 0: its hit target claims again (nothing is left over from
       // the null index).
       indexedStack.index = 0;
-      expect(
-        regionsAfterFrame(),
-        _payload(<int, List<Rect>>{
-          1: <Rect>[const Rect.fromLTWH(10, 20, 100, 50)],
-        }),
-      );
+      expect(regionsAfterFrame(), _oneGroup(1, [_ltwh(10, 20, 100, 50)]));
     });
 
     test('RenderFlow children are walked in the order the delegate paints them', () {
-      final child0 = RenderConstrainedBox(
-        additionalConstraints: const BoxConstraints.tightFor(width: 100.0, height: 50.0),
-        child: _hitTarget(),
-      );
-      final child1 = RenderConstrainedBox(
-        additionalConstraints: const BoxConstraints.tightFor(width: 400.0, height: 400.0),
-        child: _platformView(1),
-      );
-      final child2 = RenderConstrainedBox(
-        additionalConstraints: const BoxConstraints.tightFor(width: 80.0, height: 40.0),
-        child: _hitTarget(),
-      );
-      final child3 = RenderConstrainedBox(
-        additionalConstraints: const BoxConstraints.tightFor(width: 60.0, height: 30.0),
-        child: _hitTarget(),
-      );
+      final RenderBox child0 = _sized(100, 50, _hitTarget());
+      final RenderBox child1 = _sized(400, 400, _platformView(1));
+      final RenderBox child2 = _sized(80, 40, _hitTarget());
+      final RenderBox child3 = _sized(60, 30, _hitTarget());
       final flow = RenderFlow(
         delegate: const _PaintOrderFlowDelegate(
           // Child 2 is painted first (under the platform view), then the
@@ -2307,14 +2232,10 @@ void main() {
         children: <RenderBox>[child0, child1, child2, child3],
       );
 
-      final RenderStack stack = _stack(<RenderBox>[_at(const Rect.fromLTWH(0, 0, 400, 400), flow)]);
-
       // Only child 0, painted after the platform view, claims its rect.
       expect(
-        regionsFor(stack),
-        _payload(<int, List<Rect>>{
-          1: <Rect>[const Rect.fromLTWH(10, 20, 100, 50)],
-        }),
+        regionsFor(_stack([_at(_ltwh(0, 0, 400, 400), flow)])),
+        _oneGroup(1, [_ltwh(10, 20, 100, 50)]),
       );
       expect(flow.paintsChild(child0), isTrue);
       expect(flow.paintsChild(child1), isTrue);
@@ -2327,17 +2248,12 @@ void main() {
       // RenderFlow hit tests children it paints fully transparent, so hit
       // targets inside them claim over earlier platform views while platform
       // views inside them are never painted and start no group.
-      final transparentChild = RenderConstrainedBox(
-        additionalConstraints: const BoxConstraints.tightFor(width: 100.0, height: 50.0),
-        child: _stack(<RenderBox>[
-          _at(const Rect.fromLTWH(0, 0, 100, 50), _platformView(2)),
-          _at(const Rect.fromLTWH(0, 0, 100, 50), _hitTarget()),
-        ]),
+      final RenderBox transparentChild = _sized(
+        100,
+        50,
+        _stack([_pvAt(_ltwh(0, 0, 100, 50), 2), _targetAt(_ltwh(0, 0, 100, 50))]),
       );
-      final paintedPlatformView = RenderConstrainedBox(
-        additionalConstraints: const BoxConstraints.tightFor(width: 400.0, height: 400.0),
-        child: _platformView(1),
-      );
+      final RenderBox paintedPlatformView = _sized(400, 400, _platformView(1));
       final flow = RenderFlow(
         delegate: const _PaintOrderFlowDelegate(
           paintOrder: <int>[1, 0],
@@ -2348,10 +2264,8 @@ void main() {
       );
 
       expect(
-        regionsFor(_stack(<RenderBox>[_at(const Rect.fromLTWH(0, 0, 400, 400), flow)])),
-        _payload(<int, List<Rect>>{
-          1: <Rect>[const Rect.fromLTWH(30, 40, 100, 50)],
-        }),
+        regionsFor(_stack([_at(_ltwh(0, 0, 400, 400), flow)])),
+        _oneGroup(1, [_ltwh(30, 40, 100, 50)]),
       );
       expect(flow.paintsChild(paintedPlatformView), isTrue);
       expect(flow.paintsChild(transparentChild), isFalse);
