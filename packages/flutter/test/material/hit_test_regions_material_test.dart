@@ -46,10 +46,12 @@ Widget _buildPlatformView(int viewId) {
 void _enableHitTestRegions(WidgetTester tester) {
   final bool initialAutomaticPointerInterceptorsEnabled = isAutomaticPointerInterceptorsEnabled;
   debugEnableHitTestRegionsOnAllPlatforms = true;
+  debugCheckHitTestRegions = true;
   isAutomaticPointerInterceptorsEnabled = true;
   tester.view.physicalSize = const Size(1200, 800);
   tester.view.devicePixelRatio = 1;
   addTearDown(() {
+    debugCheckHitTestRegions = false;
     isAutomaticPointerInterceptorsEnabled = initialAutomaticPointerInterceptorsEnabled;
     debugEnableHitTestRegionsOnAllPlatforms = false;
     tester.view.reset();
@@ -539,5 +541,43 @@ void main() {
       expect(debugLastHitTestRegionsFor(RendererBinding.instance.rootPipelineOwner), isNull);
       expect(lastAttachedRegions(), isNull);
     });
+
+    testWidgets('_enableHitTestRegions restores the initial flag value on teardown', (
+      WidgetTester tester,
+    ) async {
+      final bool initialFlag = isAutomaticPointerInterceptorsEnabled;
+      expect(initialFlag, isTrue);
+      // Registered before the helper's teardown, so it runs after it.
+      addTearDown(() {
+        final bool flagAfterHelper = isAutomaticPointerInterceptorsEnabled;
+        final bool checkAfterHelper = debugCheckHitTestRegions;
+        isAutomaticPointerInterceptorsEnabled = initialFlag;
+        expect(flagAfterHelper, isTrue, reason: 'the helper must restore the initial flag');
+        expect(checkAfterHelper, isFalse, reason: 'the helper must turn the cross-check off');
+      });
+
+      _enableHitTestRegions(tester);
+      isAutomaticPointerInterceptorsEnabled = false;
+      expect(debugCheckHitTestRegions, isTrue);
+    });
+  });
+
+  testWidgets('_enableHitTestRegions called twice restores the flag from before the first call', (
+    WidgetTester tester,
+  ) async {
+    final bool originalFlag = isAutomaticPointerInterceptorsEnabled;
+    isAutomaticPointerInterceptorsEnabled = false;
+    // Registered before both helper teardowns, so it runs after them. The
+    // second call sees the flag that the first call turned on.
+    addTearDown(() {
+      final bool flagAfterHelpers = isAutomaticPointerInterceptorsEnabled;
+      isAutomaticPointerInterceptorsEnabled = originalFlag;
+      expect(flagAfterHelpers, isFalse, reason: 'the helpers must restore the initial flag');
+    });
+
+    _enableHitTestRegions(tester);
+    _enableHitTestRegions(tester);
+    expect(isAutomaticPointerInterceptorsEnabled, isTrue);
+    expect(debugCheckHitTestRegions, isTrue);
   });
 }
