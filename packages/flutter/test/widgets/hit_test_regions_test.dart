@@ -199,6 +199,22 @@ class _PaintCounter extends CustomPainter {
   bool shouldRepaint(_PaintCounter oldDelegate) => false;
 }
 
+/// Paints nothing and answers every [hitTest] with [hit].
+class _HitTestPainter extends CustomPainter {
+  const _HitTestPainter(this.hit);
+
+  final bool? hit;
+
+  @override
+  void paint(Canvas canvas, Size size) {}
+
+  @override
+  bool? hitTest(Offset position) => hit;
+
+  @override
+  bool shouldRepaint(_HitTestPainter oldDelegate) => hit != oldDelegate.hit;
+}
+
 /// Keeps [child] alive when it is scrolled out of view.
 class _KeepAlive extends StatefulWidget {
   const _KeepAlive({required this.child});
@@ -1692,4 +1708,57 @@ void main() {
     },
     semanticsEnabled: false,
   );
+
+  testWidgets('CustomPaint and MouseRegion claim according to painter hitTest and opaque', (
+    WidgetTester tester,
+  ) async {
+    enablePass(tester);
+
+    const rect = Rect.fromLTWH(10, 20, 100, 50);
+    for (final (desc, painter, fg, claims) in const [
+      ('painter hit', _HitTestPainter(true), null, true),
+      ('painter miss', _HitTestPainter(false), null, false),
+      ('painter default', _HitTestPainter(null), null, true),
+      ('foreground hit', null, _HitTestPainter(true), true),
+      ('foreground miss', null, _HitTestPainter(false), false),
+      ('foreground default', null, _HitTestPainter(null), false),
+    ]) {
+      await tester.pumpWidget(
+        _stackOverPlatformView(<Widget>[
+          _positioned(rect, CustomPaint(painter: painter, foregroundPainter: fg)),
+        ]),
+      );
+      expect(_lastRegions(), <int, Set<Rect>>{
+        1: claims ? <Rect>{rect} : <Rect>{},
+      }, reason: desc);
+    }
+
+    // foregroundPainter claims post-order on a child platform view, while
+    // MouseRegion(opaque: false) claims nothing itself (its child still claims).
+    const childTarget = Rect.fromLTWH(210, 30, 40, 20);
+    const mouseRect = Rect.fromLTWH(200, 20, 100, 60);
+    await tester.pumpWidget(
+      _stackOverPlatformView(<Widget>[
+        _positioned(
+          rect,
+          CustomPaint(
+            painter: const _HitTestPainter(true),
+            foregroundPainter: const _HitTestPainter(true),
+            child: _platformView(2),
+          ),
+        ),
+        _positioned(
+          mouseRect,
+          MouseRegion(
+            opaque: false,
+            child: Stack(children: <Widget>[_opaqueTarget(const Rect.fromLTWH(10, 10, 40, 20))]),
+          ),
+        ),
+      ]),
+    );
+    expect(_lastRegions(), <int, Set<Rect>>{
+      1: <Rect>{rect},
+      2: <Rect>{rect, childTarget},
+    });
+  });
 }

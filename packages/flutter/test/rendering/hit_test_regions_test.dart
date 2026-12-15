@@ -193,6 +193,110 @@ class _StaticSliverChildManager extends RenderSliverBoxChildManager {
   void setDidUnderflow(bool value) {}
 }
 
+/// A box that accepts pointer events only within [regions] (in local
+/// coordinates) and reports them via [registerHitTestRegionVisitor].
+class _RegionHitTestBox extends RenderBox {
+  _RegionHitTestBox(this.regions) {
+    registerHitTestRegionVisitor(this, regions.forEach);
+  }
+
+  final List<Rect> regions;
+
+  @override
+  bool get sizedByParent => true;
+
+  @override
+  Size computeDryLayout(BoxConstraints constraints) => constraints.biggest;
+
+  @override
+  bool hitTest(BoxHitTestResult result, {required Offset position}) {
+    if (regions.any((Rect region) => region.contains(position))) {
+      result.add(BoxHitTestEntry(this, position));
+      return true;
+    }
+    return false;
+  }
+
+  // Without the registered visitor, the default rule would claim its bounds.
+  @override
+  bool hitTestSelf(Offset position) => true;
+}
+
+class _SubclassRegionHitTestBox extends _RegionHitTestBox {
+  _SubclassRegionHitTestBox(super.regions);
+}
+
+/// A proxy box that reports [regions] post-order via
+/// [registerPostOrderHitTestRegionVisitor].
+class _PostOrderRegionBox extends RenderProxyBox {
+  _PostOrderRegionBox(this.regions, {RenderBox? child}) : super(child) {
+    registerPostOrderHitTestRegionVisitor(this, regions.forEach);
+  }
+
+  final List<Rect> regions;
+}
+
+class _SubclassPostOrderRegionBox extends _PostOrderRegionBox {
+  _SubclassPostOrderRegionBox(super.regions, {super.child});
+}
+
+/// A sliver whose [hitTestSelf] returns true, to verify slivers never claim.
+class _SelfHitTestSliver extends RenderSliverToBoxAdapter {
+  _SelfHitTestSliver({super.child});
+
+  @override
+  bool hitTestSelf({required double mainAxisPosition, required double crossAxisPosition}) => true;
+}
+
+/// A box that fills its constraints and hits only at [point].
+class _PointHitTestBox extends RenderBox {
+  _PointHitTestBox(this.point);
+
+  final Offset point;
+
+  @override
+  bool get sizedByParent => true;
+
+  @override
+  Size computeDryLayout(BoxConstraints constraints) => constraints.biggest;
+
+  @override
+  bool hitTestSelf(Offset position) => position == point;
+}
+
+/// A painter that paints nothing and hits only at [point].
+class _PointHitTestPainter extends CustomPainter {
+  const _PointHitTestPainter(this.point);
+
+  final Offset point;
+
+  @override
+  void paint(Canvas canvas, Size size) {}
+
+  @override
+  bool hitTest(Offset position) => position == point;
+
+  @override
+  bool shouldRepaint(_PointHitTestPainter oldDelegate) => point != oldDelegate.point;
+}
+
+/// A painter that always hits and counts [hitTest] invocations.
+class _CountingHitTestPainter extends CustomPainter {
+  int calls = 0;
+
+  @override
+  void paint(Canvas canvas, Size size) {}
+
+  @override
+  bool hitTest(Offset position) {
+    calls += 1;
+    return true;
+  }
+
+  @override
+  bool shouldRepaint(_CountingHitTestPainter oldDelegate) => false;
+}
+
 /// Encodes [groups] in paint order as `[viewId, rectCount, l, t, r, b, ...]`,
 /// scaled by [scale] (the device pixel ratio).
 Float64List _payload(Map<int, List<Rect>> groups, {double scale = 1.0}) => Float64List.fromList([
@@ -224,6 +328,64 @@ class _NonHitTestablePlatformViewRenderBox extends PlatformViewRenderBox {
 
   @override
   bool hitTestSelf(Offset position) => false;
+}
+
+class _SelfHitTestAbsorbPointer extends RenderAbsorbPointer {
+  _SelfHitTestAbsorbPointer({super.absorbing, super.child});
+
+  @override
+  bool hitTestSelf(Offset position) => true;
+}
+
+class _SelfHitTestIgnorePointer extends RenderIgnorePointer {
+  _SelfHitTestIgnorePointer({super.ignoring, super.child});
+
+  @override
+  bool hitTestSelf(Offset position) => true;
+}
+
+/// A proxy box that registers [childrenHitTestable] via
+/// [registerHitTestRegionChildrenFilter].
+class _RenderChildHitTestGate extends RenderProxyBoxWithHitTestBehavior {
+  _RenderChildHitTestGate({required this.childrenHitTestable, super.behavior, super.child}) {
+    registerHitTestRegionChildrenFilter(this, () => childrenHitTestable);
+  }
+
+  bool childrenHitTestable;
+
+  @override
+  bool hitTestChildren(BoxHitTestResult result, {required Offset position}) =>
+      childrenHitTestable && super.hitTestChildren(result, position: position);
+}
+
+class _SubclassChildHitTestGate extends _RenderChildHitTestGate {
+  _SubclassChildHitTestGate({required super.childrenHitTestable, super.child});
+}
+
+/// A proxy box that forwards hits outside its own bounds while [outsideBounds]
+/// is true, registered via [registerHitTestRegionOutsideBoundsFilter].
+class _RenderHitTestOutsideBoundsGate extends RenderProxyBox {
+  _RenderHitTestOutsideBoundsGate({required this.outsideBounds, RenderBox? child}) : super(child) {
+    registerHitTestRegionOutsideBoundsFilter(this, () => outsideBounds);
+  }
+
+  bool outsideBounds;
+
+  @override
+  bool hitTest(BoxHitTestResult result, {required Offset position}) {
+    if (!outsideBounds && !size.contains(position)) {
+      return false;
+    }
+    if (hitTestChildren(result, position: position)) {
+      result.add(BoxHitTestEntry(this, position));
+      return true;
+    }
+    return false;
+  }
+}
+
+class _SubclassOutsideBoundsGate extends _RenderHitTestOutsideBoundsGate {
+  _SubclassOutsideBoundsGate({required super.outsideBounds, super.child});
 }
 
 ViewConfiguration _viewConfiguration({double devicePixelRatio = 1.0}) {
@@ -1147,6 +1309,27 @@ void main() {
         ..add(_targetAt(_ltwh(50, 50, 0, 0)));
       expect(regionsAfterFrame(), _oneGroup(2, []));
 
+      // Empty RenderCustomPaint skips painter and foregroundPainter hitTest,
+      // while a zero-size box with a registered region visitor still claims a
+      // non-empty padded local rect.
+      final painter = _CountingHitTestPainter();
+      final foregroundPainter = _CountingHitTestPainter();
+      expect(
+        regionsFor(
+          _pvStack(2, [
+            for (final size in const [Size.zero, Size(0, 50), Size(50, 0)])
+              _at(
+                const Offset(50, 50) & size,
+                RenderCustomPaint(painter: painter, foregroundPainter: foregroundPainter),
+              ),
+            _at(_ltwh(50, 50, 0, 0), _RegionHitTestBox([_ltrb(-10, -10, 10, 10)])),
+          ], size: 300),
+        ),
+        _oneGroup(2, [_ltrb(40, 40, 60, 60)]),
+      );
+      expect(painter.calls, 0);
+      expect(foregroundPainter.calls, 0);
+
       final Rect claim = _ltwh(120, 120, 80, 40);
       final Rect pvRect = _ltrb(100, 100, 300, 300);
       for (final (String label, Matrix4 matrix) in [
@@ -1404,6 +1587,7 @@ void main() {
           _pvStack(1, [
             _at(_ltwh(50, 50, 0, 0), _overflowBox(80, 80, _hitTarget())),
             _at(_ltwh(50, 150, 0, 0), _overflowBox(80, 80, RenderAbsorbPointer())),
+            _at(_ltwh(50, 250, 50, 0), _overflowBox(80, 80, _hitTarget())),
             _at(_ltwh(200, 100, 0, 100), rotatedZeroWidth(_overflowBox(100, 100, _hitTarget()))),
           ]),
         ),
@@ -2268,6 +2452,704 @@ void main() {
       );
       expect(flow.paintsChild(paintedPlatformView), isTrue);
       expect(flow.paintsChild(transparentChild), isFalse);
+    });
+
+    test('RenderMouseRegion claims its bounds only while opaque with HitTestBehavior.opaque, '
+        'without affecting children or nested platform views', () {
+      final Rect regionRect = _ltwh(20, 30, 200, 150);
+      final Rect childRect = _ltwh(30, 45, 60, 40);
+      final mouseRegion = RenderMouseRegion(
+        opaque: false,
+        child: _stack([_targetAt(_ltwh(10, 15, 60, 40))]),
+      );
+      final RenderStack root = _pvStack(1, [_at(regionRect, mouseRegion)]);
+      final cases = <(bool, HitTestBehavior, List<Rect>)>[
+        (false, HitTestBehavior.opaque, [childRect]),
+        (true, HitTestBehavior.opaque, [regionRect, childRect]),
+        (false, HitTestBehavior.opaque, [childRect]),
+        (true, HitTestBehavior.translucent, [childRect]),
+        (true, HitTestBehavior.deferToChild, [childRect]),
+        (false, HitTestBehavior.translucent, [childRect]),
+        (false, HitTestBehavior.deferToChild, [childRect]),
+        (true, HitTestBehavior.opaque, [regionRect, childRect]),
+      ];
+      for (var i = 0; i < cases.length; i += 1) {
+        final (bool opaque, HitTestBehavior behavior, List<Rect> claimed) = cases[i];
+        mouseRegion
+          ..opaque = opaque
+          ..hitTestBehavior = behavior;
+        expect(
+          i == 0 ? regionsFor(root) : regionsAfterFrame(),
+          _oneGroup(1, claimed),
+          reason: '$i: opaque=$opaque, $behavior',
+        );
+      }
+
+      // Nested mouse regions depend only on their own opaque flag, and platform
+      // views inside a non-opaque mouse region still start groups.
+      final Rect innerOpaque = _ltwh(30, 30, 50, 50);
+      final Rect overPv2 = _ltwh(130, 130, 40, 40);
+      final Rect outerOpaque = _ltwh(300, 300, 80, 80);
+      expect(
+        regionsFor(
+          _pvStack(1, [
+            _at(
+              _ltwh(20, 20, 300, 300),
+              RenderMouseRegion(
+                opaque: false,
+                child: _stack([
+                  _at(_ltwh(10, 10, 50, 50), RenderMouseRegion()),
+                  _pvAt(_ltwh(100, 100, 150, 150), 2),
+                  _targetAt(_ltwh(110, 110, 40, 40)),
+                ]),
+              ),
+            ),
+            _at(
+              outerOpaque,
+              RenderMouseRegion(
+                child: _stack([_at(_ltwh(10, 10, 20, 20), RenderMouseRegion(opaque: false))]),
+              ),
+            ),
+          ]),
+        ),
+        _payload({
+          1: [innerOpaque],
+          2: [overPv2, outerOpaque],
+        }),
+      );
+    });
+
+    test('AbsorbPointer, IgnorePointer subclasses, and CustomPaint painters claim in pre- or '
+        'post-order around child platform views', () {
+      final Rect wrapperRect = _ltwh(100, 100, 200, 200);
+      final Rect childRect = _ltwh(160, 160, 40, 40);
+      const center = Offset(100, 100);
+      final cases = <(String, RenderBox Function(RenderBox), bool, bool, bool)>[
+        ('absorbing AbsorbPointer', (c) => RenderAbsorbPointer(child: c), false, false, true),
+        (
+          'non-absorbing AbsorbPointer',
+          (c) => RenderAbsorbPointer(absorbing: false, child: c),
+          false,
+          true,
+          false,
+        ),
+        (
+          'absorbing AbsorbPointer subclass',
+          (c) => _SelfHitTestAbsorbPointer(child: c),
+          false,
+          false,
+          true,
+        ),
+        (
+          'non-absorbing AbsorbPointer subclass',
+          (c) => _SelfHitTestAbsorbPointer(absorbing: false, child: c),
+          true,
+          true,
+          false,
+        ),
+        (
+          'ignoring IgnorePointer subclass',
+          (c) => _SelfHitTestIgnorePointer(child: c),
+          false,
+          false,
+          false,
+        ),
+        (
+          'non-ignoring IgnorePointer subclass',
+          (c) => _SelfHitTestIgnorePointer(ignoring: false, child: c),
+          true,
+          true,
+          false,
+        ),
+        (
+          'CustomPaint painter',
+          (c) => RenderCustomPaint(painter: const _PointHitTestPainter(center), child: c),
+          true,
+          true,
+          false,
+        ),
+        (
+          'CustomPaint foregroundPainter',
+          (c) => RenderCustomPaint(foregroundPainter: const _PointHitTestPainter(center), child: c),
+          false,
+          true,
+          true,
+        ),
+        (
+          'CustomPaint painter + foregroundPainter',
+          (c) => RenderCustomPaint(
+            painter: const _PointHitTestPainter(center),
+            foregroundPainter: const _PointHitTestPainter(center),
+            child: c,
+          ),
+          true,
+          true,
+          true,
+        ),
+        (
+          'CustomPaint foregroundPainter miss',
+          (c) => RenderCustomPaint(
+            foregroundPainter: const _PointHitTestPainter(Offset.zero),
+            child: c,
+          ),
+          false,
+          true,
+          false,
+        ),
+        (
+          'opaque Listener (pre-order only)',
+          (c) => RenderPointerListener(behavior: HitTestBehavior.opaque, child: c),
+          true,
+          true,
+          false,
+        ),
+      ];
+      for (final (desc, wrap, before, childClaims, after) in cases) {
+        for (final underPv1 in const [true, false]) {
+          final RenderBox wrapper = wrap(
+            _stack([_pvAt(_ltwh(20, 20, 100, 100), 2), _targetAt(_ltwh(60, 60, 40, 40))]),
+          );
+          expect(
+            regionsFor(
+              _stack([if (underPv1) _pvAt(_ltwh(0, 0, 400, 400), 1), _at(wrapperRect, wrapper)]),
+            ),
+            _payload({
+              if (underPv1) 1: [if (before) wrapperRect],
+              2: [if (childClaims) childRect, if (after) wrapperRect],
+            }),
+            reason: '$desc (over PV1: $underPv1)',
+          );
+        }
+      }
+
+      // Nested post-order claims land in paint order on the last PV painted
+      // before each post-order claim (suppressed inner absorber claims nothing).
+      final Rect fgRect = _ltwh(50, 50, 300, 300);
+      final Rect absRect = _ltwh(100, 100, 100, 100);
+      final Rect targetRect = _ltwh(250, 250, 50, 50);
+      final Rect siblingRect = _ltwh(360, 0, 40, 40);
+      expect(
+        regionsFor(
+          _pvStack(1, [
+            _at(
+              fgRect,
+              RenderCustomPaint(
+                foregroundPainter: const _PointHitTestPainter(Offset(150, 150)),
+                child: _stack([
+                  _pvAt(_ltwh(0, 0, 100, 100), 2),
+                  _at(
+                    _ltwh(50, 50, 100, 100),
+                    RenderAbsorbPointer(
+                      child: _stack([
+                        _pvAt(_ltwh(0, 0, 50, 50), 3),
+                        _at(_ltwh(50, 50, 50, 50), RenderAbsorbPointer(child: _platformView(4))),
+                      ]),
+                    ),
+                  ),
+                  _targetAt(_ltwh(200, 200, 50, 50)),
+                ]),
+              ),
+            ),
+            _at(siblingRect, RenderAbsorbPointer(child: _platformView(5))),
+          ]),
+        ),
+        _payload({
+          1: [],
+          2: [],
+          3: [],
+          4: [absRect, targetRect, fgRect],
+          5: [siblingRect],
+        }),
+      );
+    });
+
+    test('registerHitTestRegionChildrenFilter gates box and sliver descendants while keeping '
+        'platform views and overriding built-in dispatch', () {
+      final gate = _RenderChildHitTestGate(
+        childrenHitTestable: false,
+        behavior: HitTestBehavior.translucent,
+        child: _stack([
+          _targetAt(_ltwh(10, 10, 60, 40)),
+          _pvAt(_ltwh(100, 100, 150, 150), 2),
+          _targetAt(_ltwh(110, 110, 40, 40)),
+        ]),
+      );
+      expect(
+        regionsFor(_pvStack(1, [_at(_ltwh(50, 50, 300, 300), gate)])),
+        _payload({1: [], 2: []}),
+      );
+      gate.childrenHitTestable = true;
+      expect(
+        regionsAfterFrame(),
+        _payload({
+          1: [_ltwh(60, 60, 60, 40)],
+          2: [_ltwh(160, 160, 40, 40)],
+        }),
+      );
+      gate.childrenHitTestable = false;
+      expect(regionsAfterFrame(), _payload({1: [], 2: []}));
+
+      // Also works on non-RenderBox (RenderSliver) instances.
+      var sliverChildrenHitTestable = false;
+      final RenderSliver sliver = _sliver(
+        150,
+        _stack([
+          _targetAt(_ltwh(10, 10, 40, 30)),
+          _pvAt(_ltwh(0, 50, 100, 100), 3),
+          _targetAt(_ltwh(10, 60, 40, 30)),
+        ]),
+      );
+      registerHitTestRegionChildrenFilter(sliver, () => sliverChildrenHitTestable);
+      final viewport = RenderViewport(
+        crossAxisDirection: AxisDirection.right,
+        offset: ViewportOffset.zero(),
+        children: [sliver],
+      );
+      expect(
+        regionsFor(_pvStack(1, [_at(_ltwh(0, 0, 400, 400), viewport)])),
+        _payload({1: [], 3: []}),
+      );
+      sliverChildrenHitTestable = true;
+      expect(
+        regionsAfterFrame(),
+        _payload({
+          1: [_ltwh(10, 10, 40, 30)],
+          3: [_ltwh(10, 60, 40, 30)],
+        }),
+      );
+
+      // Registered callback takes precedence over built-in RenderIgnorePointer.
+      final overriddenIgnorer = RenderIgnorePointer(child: _hitTarget());
+      registerHitTestRegionChildrenFilter(overriddenIgnorer, () => true);
+      expect(
+        regionsFor(_pvStack(1, [_at(_ltwh(10, 10, 50, 40), overriddenIgnorer)])),
+        _oneGroup(1, [_ltwh(10, 10, 50, 40)]),
+      );
+    });
+
+    test('computeHitTestRegions treats PlatformViewRenderBox as a leaf without invoking hooks', () {
+      final calledHooks = <String>[];
+      final PlatformViewRenderBox opaquePv = _platformView(1);
+      final PlatformViewRenderBox transparentPv = _platformView(
+        2,
+        hitTestBehavior: PlatformViewHitTestBehavior.transparent,
+      );
+      for (final (label, pv) in [('opaque', opaquePv), ('transparent', transparentPv)]) {
+        registerHitTestRegionChildrenFilter(pv, () {
+          calledHooks.add('$label:childrenFilter');
+          return false;
+        });
+        registerHitTestRegionOutsideBoundsFilter(pv, () {
+          calledHooks.add('$label:outsideBounds');
+          return true;
+        });
+        registerHitTestRegionPaintOrderVisitor(pv, (_) => calledHooks.add('$label:paintOrder'));
+        registerHitTestRegionVisitor(pv, (_) => calledHooks.add('$label:preOrder'));
+        registerPostOrderHitTestRegionVisitor(pv, (_) => calledHooks.add('$label:postOrder'));
+      }
+      final Rect claim = _ltwh(10, 10, 50, 50);
+      expect(
+        regionsFor(
+          _stack([
+            _at(_ltwh(0, 0, 200, 200), opaquePv),
+            _at(_ltwh(20, 20, 100, 100), transparentPv),
+            _targetAt(claim),
+          ]),
+        ),
+        _oneGroup(1, [claim]),
+      );
+      expect(calledHooks, isEmpty);
+    });
+
+    test('registerHitTestRegionVisitor and registerPostOrderHitTestRegionVisitor transform, clip, '
+        'isolate, and override built-in claims', () {
+      Matrix4 shiftAndScale() =>
+          Matrix4.translationValues(20, 10, 0)..multiply(Matrix4.diagonal3Values(2, 2, 1));
+
+      // Pre-order visitor: transforms, clips at x=215, scales by 2x DPR, allows
+      // rects beyond box bounds, and suppresses default hitTestSelf when empty.
+      binding.renderView.configuration = _viewConfiguration(devicePixelRatio: 2.0);
+      expect(
+        regionsFor(
+          _pvStack(1, [
+            _at(
+              _ltwh(0, 0, 215, 400),
+              RenderClipRect(
+                child: RenderTransform(
+                  transform: shiftAndScale(),
+                  child: _RegionHitTestBox([
+                    _ltrb(5, 5, 15, 15),
+                    _ltrb(90, 40, 110, 50),
+                    _ltrb(-5, -5, 5, 5),
+                  ]),
+                ),
+              ),
+            ),
+            _at(_ltwh(300, 0, 50, 50), _RegionHitTestBox(const [])),
+          ]),
+        ),
+        _oneGroup(1, [
+          _ltrb(30, 20, 50, 40),
+          _ltrb(200, 90, 215, 110),
+          _ltrb(10, 0, 30, 20),
+        ], scale: 2.0),
+      );
+
+      // Post-order visitor: claims after child PV2 with same transform/clip/DPR,
+      // and claims nothing when unreachable inside RenderIgnorePointer.
+      expect(
+        regionsFor(
+          _pvStack(1, [
+            _at(
+              _ltwh(0, 0, 215, 400),
+              RenderClipRect(
+                child: RenderTransform(
+                  transform: shiftAndScale(),
+                  child: _PostOrderRegionBox(
+                    [_ltrb(5, 5, 15, 15), _ltrb(90, 40, 110, 50)],
+                    child: _stack([_pvAt(_ltwh(0, 0, 50, 50), 2), _targetAt(_ltwh(60, 0, 20, 20))]),
+                  ),
+                ),
+              ),
+            ),
+            _at(
+              _ltwh(300, 0, 100, 100),
+              RenderIgnorePointer(
+                child: _PostOrderRegionBox([
+                  _ltrb(0, 0, 10, 10),
+                ], child: _stack([_pvAt(_ltwh(0, 0, 50, 50), 3)])),
+              ),
+            ),
+          ]),
+        ),
+        _payload({
+          1: [],
+          2: [_ltrb(140, 10, 180, 50), _ltrb(30, 20, 50, 40), _ltrb(200, 90, 215, 110)],
+          3: [],
+        }, scale: 2.0),
+      );
+
+      // Post-order claims restore their own transform and hit clip (not a
+      // descendant's), and a box's own region is clipped only by ancestors.
+      binding.renderView.configuration = _viewConfiguration();
+      final Rect fgRect = _ltwh(20, 20, 160, 160);
+      expect(
+        regionsFor(
+          _pvStack(1, [
+            _at(
+              fgRect,
+              RenderCustomPaint(
+                foregroundPainter: const _PointHitTestPainter(Offset(80, 80)),
+                child: _stack([
+                  _pvAt(_ltwh(0, 0, 40, 40), 2),
+                  _at(
+                    _ltwh(100, 100, 20, 20),
+                    RenderClipRect(
+                      child: RenderTransform(
+                        transform: Matrix4.diagonal3Values(2, 2, 1),
+                        child: _hitTarget(),
+                      ),
+                    ),
+                  ),
+                ]),
+              ),
+            ),
+            _at(
+              _ltwh(200, 200, 150, 150),
+              _stack([
+                _at(
+                  _ltwh(0, 0, 50, 50),
+                  _PostOrderRegionBox([
+                    _ltrb(25, 25, 200, 200),
+                  ], child: _stack([_pvAt(_ltwh(0, 0, 50, 50), 3)])),
+                ),
+              ]),
+            ),
+          ]),
+        ),
+        _payload({
+          1: [],
+          2: [_ltrb(120, 120, 140, 140), fgRect],
+          3: [_ltrb(225, 225, 350, 350)],
+        }),
+      );
+
+      // Pre- and post-order hooks override built-in RenderMouseRegion(opaque: false)
+      // and RenderAbsorbPointer(absorbing: true) dispatch.
+      final overriddenMouse = RenderMouseRegion(opaque: false);
+      registerHitTestRegionVisitor(overriddenMouse, (v) => v(_ltwh(5, 5, 20, 20)));
+      final overriddenAbsorber = RenderAbsorbPointer(child: _platformView(4));
+      registerPostOrderHitTestRegionVisitor(overriddenAbsorber, (v) => v(_ltwh(2, 2, 15, 15)));
+      expect(
+        regionsFor(
+          _pvStack(1, [
+            _at(_ltwh(10, 10, 50, 50), overriddenMouse),
+            _at(_ltwh(100, 100, 60, 60), overriddenAbsorber),
+          ]),
+        ),
+        _payload({
+          1: [_ltwh(15, 15, 20, 20)],
+          4: [_ltwh(102, 102, 15, 15)],
+        }),
+      );
+    });
+
+    test('registerHitTestRegionOutsideBoundsFilter and hitTestsChildrenOutsideBoundsFor govern '
+        'child hit bounds without clipping overflowing platform views', () {
+      final link = LayerLink();
+      for (final (box, expected) in <(RenderBox, bool)>[
+        (RenderConstrainedBox(additionalConstraints: const BoxConstraints()), false),
+        (_stack(const []), false),
+        (RenderConstrainedOverflowBox(), false),
+        (RenderTransform(transform: Matrix4.identity()), true),
+        (RenderFractionalTranslation(translation: Offset.zero), true),
+        (RenderFollowerLayer(link: link), true),
+      ]) {
+        expect(hitTestsChildrenOutsideBoundsFor(box), expected, reason: '${box.runtimeType}');
+      }
+
+      // Dynamic toggle on custom gate matches real RenderBox.hitTest.
+      final RenderBox target = _hitTarget();
+      final proxy = _RenderHitTestOutsideBoundsGate(
+        outsideBounds: false,
+        child: RenderFractionalTranslation(translation: const Offset(0.5, 0.5), child: target),
+      );
+      final RenderStack stack = _pvStack(1, [_at(_ltwh(100, 100, 50, 50), proxy)], size: 200);
+      expect(hitTestsChildrenOutsideBoundsFor(proxy), isFalse);
+      expect(regionsFor(stack), _oneGroup(1, [_ltrb(125, 125, 150, 150)]));
+      expect(_hitTargetsAt(stack, const Offset(160, 160)), isNot(contains(target)));
+
+      proxy.outsideBounds = true;
+      expect(hitTestsChildrenOutsideBoundsFor(proxy), isTrue);
+      expect(regionsAfterFrame(), _oneGroup(1, [_ltrb(125, 125, 175, 175)]));
+      expect(_hitTargetsAt(stack, const Offset(160, 160)), contains(target));
+
+      proxy.outsideBounds = false;
+      expect(regionsAfterFrame(), _oneGroup(1, [_ltrb(125, 125, 150, 150)]));
+
+      // Platform view overflowing an outsideBounds: false gate stays unclipped.
+      final Rect overOverflowPv = _ltwh(210, 110, 40, 30);
+      expect(
+        regionsFor(
+          _stack([
+            _at(
+              _ltwh(100, 100, 50, 50),
+              _RenderHitTestOutsideBoundsGate(
+                outsideBounds: false,
+                child: _overflowBox(160, 50, _platformView(2)),
+              ),
+            ),
+            _targetAt(overOverflowPv),
+          ]),
+        ),
+        _oneGroup(2, [overOverflowPv]),
+      );
+
+      // Registered callback takes precedence over built-in RenderTransform.
+      final overriddenTransform = RenderTransform(
+        transform: Matrix4.translationValues(25, 25, 0),
+        child: _hitTarget(),
+      );
+      registerHitTestRegionOutsideBoundsFilter(overriddenTransform, () => false);
+      expect(hitTestsChildrenOutsideBoundsFor(overriddenTransform), isFalse);
+      expect(
+        regionsFor(_pvStack(1, [_at(_ltwh(100, 100, 50, 50), overriddenTransform)])),
+        _oneGroup(1, [_ltrb(125, 125, 150, 150)]),
+      );
+    });
+
+    test('registered region rects claim only when finite and non-empty after clipping', () {
+      final cases = <(String, Rect, List<Rect>)>[
+        ('zero', Rect.zero, const []),
+        ('zero width', _ltrb(10, 10, 10, 40), const []),
+        ('inverted', _ltrb(40, 40, 10, 10), const []),
+        ('inverted horizontally', _ltrb(40, 10, 10, 40), const []),
+        ('NaN left', _ltrb(double.nan, 10, 40, 40), const []),
+        ('NaN right', _ltrb(10, 10, double.nan, 40), const []),
+        ('NaN bottom', _ltrb(10, 10, 40, double.nan), const []),
+        ('pos infinity right', _ltrb(0, 0, double.infinity, 40), const []),
+        ('neg infinity left', _ltrb(double.negativeInfinity, 0, 40, 40), const []),
+        ('Rect.largest', Rect.largest, [_ltwh(50, 50, 100, 100)]),
+      ];
+      final transforms = [
+        ('scale', Matrix4.diagonal3Values(2, 2, 1)),
+        ('rotate', Matrix4.rotationZ(0.5)),
+      ];
+      for (final (desc, region, expectedRects) in cases) {
+        for (final (tLabel, transform) in transforms) {
+          for (final (order, box) in [
+            ('pre-order', _RegionHitTestBox([region])),
+            ('post-order', _PostOrderRegionBox([region])),
+          ]) {
+            expect(
+              regionsFor(
+                _pvStack(1, [
+                  _at(
+                    _ltwh(50, 50, 100, 100),
+                    RenderClipRect(
+                      child: RenderTransform(transform: transform, child: box),
+                    ),
+                  ),
+                ]),
+              ),
+              _oneGroup(1, expectedRects),
+              reason: '$desc ($tLabel, $order)',
+            );
+          }
+        }
+      }
+    });
+
+    test('transformed ancestors clip descendants, slivers never self-claim, and boxes/painters '
+        'probe center', () {
+      // Grandparent 50x50 stack scaled 2x -> hit bounds (0, 0, 100, 100) clip
+      // grandchild overflowing from child stack at (25, 25, 75, 75).
+      expect(
+        regionsFor(
+          _pvStack(1, [
+            _at(
+              _ltwh(0, 0, 50, 50),
+              RenderTransform(
+                transform: Matrix4.diagonal3Values(2, 2, 1),
+                child: _stack([
+                  _at(_ltwh(25, 25, 50, 50), _stack([_targetAt(_ltwh(0, 0, 50, 50))])),
+                ], clipBehavior: Clip.none),
+              ),
+            ),
+          ]),
+        ),
+        _oneGroup(1, [_ltwh(50, 50, 50, 50)]),
+      );
+
+      // Slivers never claim themselves even when hitTestSelf is true; their
+      // child boxes do.
+      final viewport = RenderViewport(
+        crossAxisDirection: AxisDirection.right,
+        offset: ViewportOffset.fixed(30),
+        children: [
+          _SelfHitTestSliver(
+            child: RenderConstrainedBox(
+              additionalConstraints: const BoxConstraints.tightFor(height: 100),
+            ),
+          ),
+          _SelfHitTestSliver(
+            child: RenderConstrainedBox(
+              additionalConstraints: const BoxConstraints.tightFor(height: 50),
+              child: _hitTarget(),
+            ),
+          ),
+        ],
+      );
+      expect(
+        regionsFor(_pvStack(1, [_at(_ltwh(0, 0, 400, 400), viewport)])),
+        _oneGroup(1, [_ltwh(0, 70, 400, 50)]),
+      );
+
+      // Boxes and CustomPaint painters are probed at local center (50, 25).
+      const center = Offset(50, 25);
+      expect(
+        regionsFor(
+          _pvStack(1, [
+            _at(_ltwh(10, 20, 100, 50), _PointHitTestBox(center)),
+            _at(_ltwh(200, 20, 100, 50), _PointHitTestBox(Offset.zero)),
+            _at(
+              _ltwh(10, 100, 100, 50),
+              RenderCustomPaint(painter: const _PointHitTestPainter(center)),
+            ),
+            _at(
+              _ltwh(200, 100, 100, 50),
+              RenderCustomPaint(foregroundPainter: const _PointHitTestPainter(center)),
+            ),
+            _at(
+              _ltwh(10, 200, 100, 50),
+              RenderCustomPaint(foregroundPainter: const _PointHitTestPainter(Offset.zero)),
+            ),
+          ]),
+        ),
+        _oneGroup(1, [_ltwh(10, 20, 100, 50), _ltwh(10, 100, 100, 50), _ltwh(200, 100, 100, 50)]),
+      );
+    });
+
+    test('instance-keyed Expando registration applies to concrete subclasses and combines all '
+        'five hooks on one render object', () {
+      final subChildGate = _SubclassChildHitTestGate(
+        childrenHitTestable: false,
+        child: _hitTarget(),
+      );
+      final subOutsideGate = _SubclassOutsideBoundsGate(
+        outsideBounds: true,
+        child: RenderFractionalTranslation(translation: const Offset(1, 0), child: _hitTarget()),
+      );
+      final RenderStack stack = _pvStack(1, [
+        _at(_ltwh(0, 100, 50, 50), _SubclassRegionHitTestBox([_ltwh(2, 2, 8, 8)])),
+        _at(
+          _ltwh(100, 100, 50, 50),
+          _SubclassPostOrderRegionBox([
+            _ltwh(3, 3, 9, 9),
+          ], child: _stack([_pvAt(_ltwh(0, 0, 50, 50), 2)])),
+        ),
+        _at(_ltwh(200, 0, 50, 50), subChildGate),
+        _at(_ltwh(200, 100, 50, 50), subOutsideGate),
+      ]);
+      expect(
+        regionsFor(stack),
+        _payload({
+          1: [_ltwh(2, 102, 8, 8)],
+          2: [_ltwh(103, 103, 9, 9), _ltwh(250, 100, 50, 50)],
+        }),
+      );
+      subChildGate.childrenHitTestable = true;
+      subOutsideGate.outsideBounds = false;
+      expect(
+        regionsAfterFrame(),
+        _payload({
+          1: [_ltwh(2, 102, 8, 8)],
+          2: [_ltwh(103, 103, 9, 9), _ltwh(200, 0, 50, 50)],
+        }),
+      );
+
+      // Registering all five hooks on one node and overwriting one preserves
+      // the remaining four callbacks.
+      final RenderBox childA = _targetAt(_ltwh(60, 0, 20, 20));
+      final RenderBox childB = _pvAt(_ltwh(0, 0, 50, 50), 3);
+      final RenderStack allFive = _stack([childA, childB], clipBehavior: Clip.none);
+      var childrenHit = true;
+      var outsideBounds = true;
+      var paintOrderCalls = 0;
+      registerHitTestRegionChildrenFilter(allFive, () => childrenHit);
+      registerHitTestRegionOutsideBoundsFilter(allFive, () => outsideBounds);
+      registerHitTestRegionPaintOrderVisitor(allFive, (v) {
+        paintOrderCalls += 1;
+        v(childB);
+        v(childA);
+      });
+      registerHitTestRegionVisitor(allFive, (v) => v(_ltwh(1, 1, 5, 5)));
+      registerPostOrderHitTestRegionVisitor(allFive, (v) => v(_ltwh(2, 2, 6, 6)));
+      final Rect updatedPre = _ltwh(4, 4, 7, 7);
+      registerHitTestRegionVisitor(allFive, (v) => v(updatedPre));
+
+      final visitedOrder = <RenderObject>[];
+      visitChildrenInPaintOrder(allFive, visitedOrder.add);
+      expect(visitedOrder, [childB, childA]);
+      expect(hitTestsChildrenOutsideBoundsFor(allFive), isTrue);
+      expect(
+        regionsFor(_pvStack(1, [_at(_ltwh(0, 0, 50, 50), allFive)])),
+        _payload({
+          1: [updatedPre],
+          3: [_ltwh(60, 0, 20, 20), _ltwh(2, 2, 6, 6)],
+        }),
+      );
+      expect(paintOrderCalls, 2);
+      childrenHit = false;
+      outsideBounds = false;
+      expect(hitTestsChildrenOutsideBoundsFor(allFive), isFalse);
+      expect(
+        regionsAfterFrame(),
+        _payload({
+          1: [updatedPre],
+          3: [_ltwh(2, 2, 6, 6)],
+        }),
+      );
     });
   });
 }
