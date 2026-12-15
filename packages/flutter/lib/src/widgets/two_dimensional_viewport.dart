@@ -9,6 +9,7 @@
 library;
 
 import 'package:flutter/animation.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/rendering.dart';
 
 import '../rendering/_hit_test_regions.dart';
@@ -580,7 +581,11 @@ abstract class RenderTwoDimensionalViewport extends RenderBox implements RenderA
       _debugDanglingKeepAlives = <RenderBox>[];
       return true;
     }());
-    registerHitTestRegionPaintOrderVisitor(this, _visitChildrenInPaintOrder);
+    // Gate on (kIsWeb || kDebugMode) so non-web release/profile builds
+    // tree-shake the hit-test region hook machinery completely.
+    if (kIsWeb || kDebugMode) {
+      registerHitTestRegionPaintOrderVisitor(this, _visitChildrenInPaintOrder);
+    }
   }
 
   bool _hasSetCacheExtentStyle;

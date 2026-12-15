@@ -94,17 +94,84 @@ void _openDismissibleDialog(BuildContext context, Widget child) {
   );
 }
 
-void configureTestView(WidgetTester tester) {
+// Must reset through addTearDown: the binding verifies that debug variables
+// are unset before tearDown callbacks run.
+void _enableHitTestRegionsPass(WidgetTester tester, {double devicePixelRatio = _devicePixelRatio}) {
   final bool initialAutomaticPointerInterceptorsEnabled = isAutomaticPointerInterceptorsEnabled;
   debugEnableHitTestRegionsOnAllPlatforms = true;
   isAutomaticPointerInterceptorsEnabled = true;
-  tester.view.physicalSize = const Size(800, 600);
-  tester.view.devicePixelRatio = 1.0;
+  tester.view.devicePixelRatio = devicePixelRatio;
+  tester.view.physicalSize = const Size(800, 600) * devicePixelRatio;
   addTearDown(() {
     isAutomaticPointerInterceptorsEnabled = initialAutomaticPointerInterceptorsEnabled;
     debugEnableHitTestRegionsOnAllPlatforms = false;
     tester.view.reset();
   });
+}
+
+void configureTestView(WidgetTester tester) =>
+    _enableHitTestRegionsPass(tester, devicePixelRatio: 1.0);
+
+Future<void> _expectMaintainSizeVisibilityLifecycle(
+  WidgetTester tester, {
+  required Finder finder,
+  required Rect above,
+  required Rect below,
+  required Rect overlay,
+  required Widget Function() buildHidden,
+  required Widget Function() buildVisible,
+  required Widget Function() buildMaintainHidden,
+  required Widget Function() buildMaintainVisible,
+}) async {
+  bool paintsDirectChild() {
+    final RenderObject renderObject = tester.renderObject(finder);
+    late RenderObject child;
+    renderObject.visitChildren((RenderObject c) => child = c);
+    return renderObject.paintsChild(child);
+  }
+
+  // Hidden with maintainInteractivity: false — no platform-view group and no
+  // claims from the hidden subtree.
+  await tester.pumpWidget(buildHidden());
+  expect(find.byType(PlatformViewSurface, skipOffstage: false), findsNWidgets(2));
+  expect(_lastRegions(), <int, Set<Rect>>{
+    1: <Rect>{overlay},
+  });
+  expect(paintsDirectChild(), isFalse);
+
+  // Toggling visible: false -> true paints PV 2 and restores claims.
+  await tester.pumpWidget(buildVisible());
+  expect(_lastRegions().keys, <int>[1, 2]);
+  expect(_lastRegions(), <int, Set<Rect>>{
+    1: <Rect>{above},
+    2: <Rect>{below, overlay},
+  });
+  expect(paintsDirectChild(), isTrue);
+
+  // Hidden with maintainInteractivity: true — PV 2 starts no group, while hit
+  // targets inside still claim on PV 1.
+  await tester.pumpWidget(buildMaintainHidden());
+  expect(find.byType(PlatformViewSurface, skipOffstage: false), findsNWidgets(2));
+  expect(_lastRegions(), <int, Set<Rect>>{
+    1: <Rect>{above, below, overlay},
+  });
+  expect(paintsDirectChild(), isFalse);
+
+  // Toggling visible: false -> true starts PV 2 again.
+  await tester.pumpWidget(buildMaintainVisible());
+  expect(_lastRegions().keys, <int>[1, 2]);
+  expect(_lastRegions(), <int, Set<Rect>>{
+    1: <Rect>{above},
+    2: <Rect>{below, overlay},
+  });
+  expect(paintsDirectChild(), isTrue);
+
+  // Toggling back to false drops PV 2's group while keeping claims on PV 1.
+  await tester.pumpWidget(buildMaintainHidden());
+  expect(_lastRegions(), <int, Set<Rect>>{
+    1: <Rect>{above, below, overlay},
+  });
+  expect(paintsDirectChild(), isFalse);
 }
 
 class _PaintCounter extends CustomPainter {
@@ -139,20 +206,7 @@ class _KeepAliveState extends State<_KeepAlive> with AutomaticKeepAliveClientMix
 }
 
 void main() {
-  // Must reset through addTearDown: the binding verifies that debug variables
-  // are unset before tearDown callbacks run.
-  void enablePass(WidgetTester tester) {
-    final bool wasEnabled = isAutomaticPointerInterceptorsEnabled;
-    debugEnableHitTestRegionsOnAllPlatforms = true;
-    isAutomaticPointerInterceptorsEnabled = true;
-    tester.view.devicePixelRatio = _devicePixelRatio;
-    tester.view.physicalSize = const Size(800, 600) * _devicePixelRatio;
-    addTearDown(() {
-      isAutomaticPointerInterceptorsEnabled = wasEnabled;
-      debugEnableHitTestRegionsOnAllPlatforms = false;
-      tester.view.reset();
-    });
-  }
+  void enablePass(WidgetTester tester) => _enableHitTestRegionsPass(tester);
 
   List<(ui.Scene, Float64List?)> captureAttachedRegions() {
     final attached = <(ui.Scene, Float64List?)>[];
@@ -811,6 +865,34 @@ void main() {
     const portalChild = Rect.fromLTWH(10, 20, 100, 50);
 
     final controller = OverlayPortalController()..show();
+    final firstEntry = OverlayEntry(
+      builder: (BuildContext context) => Stack(
+        children: <Widget>[
+          Positioned.fill(child: _platformView(1)),
+          OverlayPortal(
+            controller: controller,
+            overlayChildBuilder: (BuildContext context) => Positioned.fromRect(
+              rect: portalChild,
+              child: const Listener(behavior: HitTestBehavior.opaque),
+            ),
+          ),
+          Positioned.fromRect(rect: const Rect.fromLTWH(0, 0, 400, 300), child: _platformView(2)),
+        ],
+      ),
+    );
+    final secondEntry = OverlayEntry(
+      builder: (BuildContext context) =>
+          Positioned.fromRect(rect: const Rect.fromLTWH(0, 0, 50, 300), child: _platformView(3)),
+    );
+    addTearDown(() {
+      firstEntry
+        ..remove()
+        ..dispose();
+      secondEntry
+        ..remove()
+        ..dispose();
+    });
+
     await tester.pumpWidget(
       Directionality(
         textDirection: TextDirection.ltr,
@@ -818,32 +900,10 @@ void main() {
           initialEntries: <OverlayEntry>[
             // The OverlayPortal comes before platform view 2 in this entry, but
             // its overlay child is painted after the whole entry.
-            OverlayEntry(
-              builder: (BuildContext context) => Stack(
-                children: <Widget>[
-                  Positioned.fill(child: _platformView(1)),
-                  OverlayPortal(
-                    controller: controller,
-                    overlayChildBuilder: (BuildContext context) => Positioned.fromRect(
-                      rect: portalChild,
-                      child: const Listener(behavior: HitTestBehavior.opaque),
-                    ),
-                  ),
-                  Positioned.fromRect(
-                    rect: const Rect.fromLTWH(0, 0, 400, 300),
-                    child: _platformView(2),
-                  ),
-                ],
-              ),
-            ),
+            firstEntry,
             // Platform view 3, in the next entry, is painted over the overlay
             // child, so the overlay child claims nothing in its group.
-            OverlayEntry(
-              builder: (BuildContext context) => Positioned.fromRect(
-                rect: const Rect.fromLTWH(0, 0, 50, 300),
-                child: _platformView(3),
-              ),
-            ),
+            secondEntry,
           ],
         ),
       ),
@@ -1143,18 +1203,13 @@ void main() {
       'until visible',
       (WidgetTester tester) async {
         enablePass(tester);
-
-        bool sliverVisibilityPaintsChild() {
-          final RenderObject renderObject = tester.renderObject(find.byType(SliverVisibility));
-          late RenderObject child;
-          renderObject.visitChildren((RenderObject c) => child = c);
-          return renderObject.paintsChild(child);
-        }
-
-        // Hidden with maintainInteractivity: false — no platform-view group and
-        // no claims from the hidden sliver.
-        await tester.pumpWidget(
-          build(
+        await _expectMaintainSizeVisibilityLifecycle(
+          tester,
+          finder: find.byType(SliverVisibility),
+          above: above,
+          below: below,
+          overlay: overlay,
+          buildHidden: () => build(
             (Widget sliver) => SliverVisibility(
               visible: false,
               maintainSize: true,
@@ -1163,16 +1218,7 @@ void main() {
               sliver: sliver,
             ),
           ),
-        );
-        expect(find.byType(PlatformViewSurface, skipOffstage: false), findsNWidgets(2));
-        expect(_lastRegions(), <int, Set<Rect>>{
-          1: <Rect>{overlay},
-        });
-        expect(sliverVisibilityPaintsChild(), isFalse);
-
-        // Toggling visible: false -> true paints PV 2 and restores claims.
-        await tester.pumpWidget(
-          build(
+          buildVisible: () => build(
             (Widget sliver) => SliverVisibility(
               maintainSize: true,
               maintainAnimation: true,
@@ -1180,44 +1226,11 @@ void main() {
               sliver: sliver,
             ),
           ),
+          buildMaintainHidden: () =>
+              build((Widget sliver) => SliverVisibility.maintain(visible: false, sliver: sliver)),
+          buildMaintainVisible: () =>
+              build((Widget sliver) => SliverVisibility.maintain(sliver: sliver)),
         );
-        expect(_lastRegions().keys, <int>[1, 2]);
-        expect(_lastRegions(), <int, Set<Rect>>{
-          1: <Rect>{above},
-          2: <Rect>{below, overlay},
-        });
-        expect(sliverVisibilityPaintsChild(), isTrue);
-
-        // Hidden with maintainInteractivity: true via SliverVisibility.maintain
-        // — PV 2 starts no group, while hit targets inside still claim on PV 1.
-        await tester.pumpWidget(
-          build((Widget sliver) => SliverVisibility.maintain(visible: false, sliver: sliver)),
-        );
-        expect(find.byType(PlatformViewSurface, skipOffstage: false), findsNWidgets(2));
-        expect(_lastRegions(), <int, Set<Rect>>{
-          1: <Rect>{above, below, overlay},
-        });
-        expect(sliverVisibilityPaintsChild(), isFalse);
-
-        // Toggling SliverVisibility.maintain visible: false -> true starts PV 2.
-        await tester.pumpWidget(
-          build((Widget sliver) => SliverVisibility.maintain(sliver: sliver)),
-        );
-        expect(_lastRegions().keys, <int>[1, 2]);
-        expect(_lastRegions(), <int, Set<Rect>>{
-          1: <Rect>{above},
-          2: <Rect>{below, overlay},
-        });
-        expect(sliverVisibilityPaintsChild(), isTrue);
-
-        // Toggling back to false drops PV 2's group while keeping claims on PV 1.
-        await tester.pumpWidget(
-          build((Widget sliver) => SliverVisibility.maintain(visible: false, sliver: sliver)),
-        );
-        expect(_lastRegions(), <int, Set<Rect>>{
-          1: <Rect>{above, below, overlay},
-        });
-        expect(sliverVisibilityPaintsChild(), isFalse);
       },
     );
   });
@@ -1563,17 +1576,13 @@ void main() {
         );
       }
 
-      bool visibilityPaintsChild() {
-        final RenderObject renderObject = tester.renderObject(find.byType(Visibility));
-        late RenderObject child;
-        renderObject.visitChildren((RenderObject c) => child = c);
-        return renderObject.paintsChild(child);
-      }
-
-      // Hidden with maintainInteractivity: false — no platform-view group and
-      // no claims from the hidden subtree.
-      await tester.pumpWidget(
-        build(
+      await _expectMaintainSizeVisibilityLifecycle(
+        tester,
+        finder: find.byType(Visibility),
+        above: above,
+        below: below,
+        overlay: overlay,
+        buildHidden: () => build(
           (Widget child) => Visibility(
             visible: false,
             maintainSize: true,
@@ -1582,16 +1591,7 @@ void main() {
             child: child,
           ),
         ),
-      );
-      expect(find.byType(PlatformViewSurface, skipOffstage: false), findsNWidgets(2));
-      expect(_lastRegions(), <int, Set<Rect>>{
-        1: <Rect>{overlay},
-      });
-      expect(visibilityPaintsChild(), isFalse);
-
-      // Toggling visible: false -> true paints PV 2 and restores claims.
-      await tester.pumpWidget(
-        build(
+        buildVisible: () => build(
           (Widget child) => Visibility(
             maintainSize: true,
             maintainAnimation: true,
@@ -1599,42 +1599,10 @@ void main() {
             child: child,
           ),
         ),
+        buildMaintainHidden: () =>
+            build((Widget child) => Visibility.maintain(visible: false, child: child)),
+        buildMaintainVisible: () => build((Widget child) => Visibility.maintain(child: child)),
       );
-      expect(_lastRegions().keys, <int>[1, 2]);
-      expect(_lastRegions(), <int, Set<Rect>>{
-        1: <Rect>{above},
-        2: <Rect>{below, overlay},
-      });
-      expect(visibilityPaintsChild(), isTrue);
-
-      // Hidden with maintainInteractivity: true via Visibility.maintain — PV 2
-      // starts no group, while hit targets inside still claim on PV 1.
-      await tester.pumpWidget(
-        build((Widget child) => Visibility.maintain(visible: false, child: child)),
-      );
-      expect(find.byType(PlatformViewSurface, skipOffstage: false), findsNWidgets(2));
-      expect(_lastRegions(), <int, Set<Rect>>{
-        1: <Rect>{above, below, overlay},
-      });
-      expect(visibilityPaintsChild(), isFalse);
-
-      // Toggling Visibility.maintain visible: false -> true starts PV 2.
-      await tester.pumpWidget(build((Widget child) => Visibility.maintain(child: child)));
-      expect(_lastRegions().keys, <int>[1, 2]);
-      expect(_lastRegions(), <int, Set<Rect>>{
-        1: <Rect>{above},
-        2: <Rect>{below, overlay},
-      });
-      expect(visibilityPaintsChild(), isTrue);
-
-      // Toggling back to false drops PV 2's group while keeping claims on PV 1.
-      await tester.pumpWidget(
-        build((Widget child) => Visibility.maintain(visible: false, child: child)),
-      );
-      expect(_lastRegions(), <int, Set<Rect>>{
-        1: <Rect>{above, below, overlay},
-      });
-      expect(visibilityPaintsChild(), isFalse);
     },
   );
 

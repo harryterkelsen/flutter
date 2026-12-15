@@ -127,6 +127,71 @@ class _PaintOrderFlowDelegate extends FlowDelegate {
   bool shouldRepaint(_PaintOrderFlowDelegate oldDelegate) => true;
 }
 
+typedef _AnimatedOpacityPair = ({
+  RenderAnimatedOpacity box,
+  RenderBox boxChild,
+  RenderSliverAnimatedOpacity sliver,
+  RenderSliver sliverChild,
+  PipelineOwner owner,
+});
+
+class _StaticSliverChildManager extends RenderSliverBoxChildManager {
+  _StaticSliverChildManager([this.children = const <RenderBox>[]]);
+
+  final List<RenderBox> children;
+  late RenderSliverList _renderObject;
+  int? _currentlyUpdatingChildIndex;
+
+  RenderSliverList createRenderObject() {
+    return _renderObject = RenderSliverList(childManager: this);
+  }
+
+  @override
+  void createChild(int index, {required RenderBox? after}) {
+    if (index < 0 || index >= children.length) {
+      return;
+    }
+    try {
+      _currentlyUpdatingChildIndex = index;
+      _renderObject.insert(children[index], after: after);
+    } finally {
+      _currentlyUpdatingChildIndex = null;
+    }
+  }
+
+  @override
+  void removeChild(RenderBox child) {
+    _renderObject.remove(child);
+  }
+
+  @override
+  double estimateMaxScrollOffset(
+    SliverConstraints constraints, {
+    int? firstIndex,
+    int? lastIndex,
+    double? leadingScrollOffset,
+    double? trailingScrollOffset,
+  }) {
+    assert(lastIndex! >= firstIndex!);
+    return children.length *
+        (trailingScrollOffset! - leadingScrollOffset!) /
+        (lastIndex! - firstIndex! + 1);
+  }
+
+  @override
+  int get childCount => children.length;
+
+  @override
+  void didAdoptChild(RenderBox child) {
+    assert(_currentlyUpdatingChildIndex != null);
+    final childParentData = child.parentData! as SliverMultiBoxAdaptorParentData;
+    childParentData.index = _currentlyUpdatingChildIndex;
+  }
+
+  @override
+  void setDidUnderflow(bool value) {}
+}
+
 /// Encodes [groups] in paint order as `[viewId, rectCount, l, t, r, b, ...]`,
 /// scaled by [scale] (the device pixel ratio).
 Float64List _payload(Map<int, List<Rect>> groups, {double scale = 1.0}) => Float64List.fromList([
@@ -1768,39 +1833,41 @@ void main() {
       );
     });
 
+    _AnimatedOpacityPair createAnimatedOpacityPair(Animation<double> opacity) {
+      final RenderBox boxChild = _hitTarget();
+      final RenderSliver sliverChild = _sliver(100, _hitTarget());
+      final box = RenderAnimatedOpacity(opacity: opacity, child: boxChild);
+      final sliver = RenderSliverAnimatedOpacity(opacity: opacity, sliver: sliverChild);
+      final owner = PipelineOwner();
+      addTearDown(() {
+        if (box.attached) {
+          box.detach();
+        }
+        if (sliver.attached) {
+          sliver.detach();
+        }
+        box.dispose();
+        sliver.dispose();
+        owner.dispose();
+      });
+      return (box: box, boxChild: boxChild, sliver: sliver, sliverChild: sliverChild, owner: owner);
+    }
+
     test('RenderAnimatedOpacity and RenderSliverAnimatedOpacity paintsChild matches the alpha '
         'rounding threshold', () {
       final opacityNotifier = ValueNotifier<double>(0.4 / 255);
       addTearDown(opacityNotifier.dispose);
-      final opacity = Animation<double>.fromValueListenable(opacityNotifier);
-
-      final RenderBox boxChild = _hitTarget();
-      final RenderSliver sliverChild = _sliver(100, _hitTarget());
-      final animatedOpacity = RenderAnimatedOpacity(opacity: opacity, child: boxChild);
-      final sliverAnimatedOpacity = RenderSliverAnimatedOpacity(
-        opacity: opacity,
-        sliver: sliverChild,
+      final _AnimatedOpacityPair pair = createAnimatedOpacityPair(
+        Animation<double>.fromValueListenable(opacityNotifier),
       );
-      final owner = PipelineOwner();
-      addTearDown(() {
-        if (animatedOpacity.attached) {
-          animatedOpacity.detach();
-        }
-        if (sliverAnimatedOpacity.attached) {
-          sliverAnimatedOpacity.detach();
-        }
-        animatedOpacity.dispose();
-        sliverAnimatedOpacity.dispose();
-        owner.dispose();
-      });
 
       // Before attach, construction initialized _alpha from the sub-alpha
       // opacity, which rounds to alpha 0 and is not painted.
-      expect(animatedOpacity.paintsChild(boxChild), isFalse);
-      expect(sliverAnimatedOpacity.paintsChild(sliverChild), isFalse);
+      expect(pair.box.paintsChild(pair.boxChild), isFalse);
+      expect(pair.sliver.paintsChild(pair.sliverChild), isFalse);
 
-      animatedOpacity.attach(owner);
-      sliverAnimatedOpacity.attach(owner);
+      pair.box.attach(pair.owner);
+      pair.sliver.attach(pair.owner);
 
       const cases = <(double, bool)>[
         (0.0, false),
@@ -1821,12 +1888,8 @@ void main() {
       ];
       for (final (double value, bool expectedPaints) in cases) {
         opacityNotifier.value = value;
-        expect(animatedOpacity.paintsChild(boxChild), expectedPaints, reason: 'box $value');
-        expect(
-          sliverAnimatedOpacity.paintsChild(sliverChild),
-          expectedPaints,
-          reason: 'sliver $value',
-        );
+        expect(pair.box.paintsChild(pair.boxChild), expectedPaints, reason: 'box $value');
+        expect(pair.sliver.paintsChild(pair.sliverChild), expectedPaints, reason: 'sliver $value');
       }
     });
 
@@ -1871,19 +1934,18 @@ void main() {
         ),
       ]);
 
-      final Float64List unpaintedExpected = _payload(<(int, List<Rect>)>[
-        (1, <Rect>[boxClaim, sliverClaim]),
-      ]);
-      final Float64List paintedExpected = _payload(<(int, List<Rect>)>[
-        (1, <Rect>[]),
-        (2, <Rect>[boxClaim]),
-        (3, <Rect>[sliverClaim]),
-      ]);
+      final Float64List unpaintedExpected = _payload(<int, List<Rect>>{
+        1: <Rect>[boxClaim, sliverClaim],
+      });
+      final Float64List paintedExpected = _payload(<int, List<Rect>>{
+        1: <Rect>[],
+        2: <Rect>[boxClaim],
+        3: <Rect>[sliverClaim],
+      });
 
       // Opacities below 0.5 / 255 round to alpha 0, so neither platform view
       // paints or starts a group, while their hit targets still claim on PV 1.
       expect(regionsFor(root), unpaintedExpected);
-      expect(computeHitTestRegions(root), unpaintedExpected);
 
       // Once opacity reaches alpha >= 1, both platform views paint and start
       // groups that capture their respective hit targets. Also verify clamped
@@ -1924,25 +1986,12 @@ void main() {
       final animationB = Animation<double>.fromValueListenable(opacityB);
       final animationC = Animation<double>.fromValueListenable(opacityC);
 
-      final RenderBox boxChild = _hitTarget();
-      final RenderSliver sliverChild = _sliver(100, _hitTarget());
-      final animatedOpacity = RenderAnimatedOpacity(opacity: animationA, child: boxChild);
-      final sliverAnimatedOpacity = RenderSliverAnimatedOpacity(
-        opacity: animationA,
-        sliver: sliverChild,
-      );
-      final owner = PipelineOwner();
-      addTearDown(() {
-        if (animatedOpacity.attached) {
-          animatedOpacity.detach();
-        }
-        if (sliverAnimatedOpacity.attached) {
-          sliverAnimatedOpacity.detach();
-        }
-        animatedOpacity.dispose();
-        sliverAnimatedOpacity.dispose();
-        owner.dispose();
-      });
+      final _AnimatedOpacityPair pair = createAnimatedOpacityPair(animationA);
+      final RenderAnimatedOpacity animatedOpacity = pair.box;
+      final RenderSliverAnimatedOpacity sliverAnimatedOpacity = pair.sliver;
+      final RenderBox boxChild = pair.boxChild;
+      final RenderSliver sliverChild = pair.sliverChild;
+      final PipelineOwner owner = pair.owner;
 
       void expectBoth(bool expected, String reason) {
         expect(animatedOpacity.paintsChild(boxChild), expected, reason: 'box: $reason');
@@ -2016,9 +2065,9 @@ void main() {
       opacityNotifier.value = 0.5 / 255;
       expect(
         regionsAfterFrame(),
-        _payload(<(int, List<Rect>)>[
-          (1, <Rect>[absorberRect]),
-        ]),
+        _payload(<int, List<Rect>>{
+          1: <Rect>[absorberRect],
+        }),
       );
 
       // Rapid toggles across the alpha rounding / repaint-boundary threshold
@@ -2033,9 +2082,9 @@ void main() {
       opacityNotifier.value = 0.5 / 255;
       expect(
         regionsAfterFrame(),
-        _payload(<(int, List<Rect>)>[
-          (1, <Rect>[absorberRect]),
-        ]),
+        _payload(<int, List<Rect>>{
+          1: <Rect>[absorberRect],
+        }),
       );
 
       // With an earlier painted PV 0, an absorbing AbsorbPointer inside a
@@ -2054,152 +2103,258 @@ void main() {
       ]);
       expect(
         regionsFor(layeredRoot),
-        _payload(<(int, List<Rect>)>[
-          (0, <Rect>[absorberRect]),
-        ]),
+        _payload(<int, List<Rect>>{
+          0: <Rect>[absorberRect],
+        }),
       );
 
       opacityNotifier.value = 0.5 / 255;
       expect(
         regionsAfterFrame(),
-        _payload(<(int, List<Rect>)>[
-          (0, <Rect>[]),
-          (1, <Rect>[absorberRect]),
-        ]),
+        _payload(<int, List<Rect>>{
+          0: <Rect>[],
+          1: <Rect>[absorberRect],
+        }),
       );
     });
-  });
 
-  test('RenderIndexedStack contributes only its displayed child', () {
-    final indexedStack = RenderIndexedStack(
-      textDirection: TextDirection.ltr,
-      children: <RenderBox>[
-        // Index 0: a hit target over platform view 1.
-        _at(const Rect.fromLTWH(10, 20, 100, 50), _hitTarget()),
-        // Index 1: platform view 2 with a hit target on top of it.
-        _at(
-          const Rect.fromLTWH(0, 0, 300, 300),
+    test(
+      'RenderSliverPadding skips its scrolled-off child sliver when only padding is visible',
+      () {
+        // Child sliver is 200px tall with 100px of bottom padding. Scrolled to
+        // offset 250, the padding sliver itself is still visible (paintExtent 50),
+        // while its child sliver (containing PV 1 and a hit target) has
+        // geometry.visible == false and is neither painted nor hit-tested.
+        final sliverPadding = RenderSliverPadding(
+          padding: const EdgeInsets.only(bottom: 100),
+          textDirection: TextDirection.ltr,
+          child: _sliver(
+            200,
+            _stack(<RenderBox>[
+              _at(const Rect.fromLTWH(0, 0, 400, 200), _platformView(1)),
+              _at(const Rect.fromLTWH(0, 0, 400, 200), _hitTarget()),
+            ]),
+          ),
+        );
+        final viewport = RenderViewport(
+          crossAxisDirection: AxisDirection.right,
+          offset: ViewportOffset.fixed(250),
+          clipBehavior: Clip.none,
+          children: <RenderSliver>[sliverPadding],
+        );
+        const overlay = Rect.fromLTWH(10, 10, 80, 40);
+        final RenderStack root = _stack(<RenderBox>[
+          _at(const Rect.fromLTWH(0, 0, 800, 600), _platformView(0)),
+          _at(const Rect.fromLTWH(0, 0, 800, 600), viewport),
+          _at(overlay, _hitTarget()),
+        ]);
+
+        // Neither PV 1 nor its scrolled-off hit target contributes; overlay stays
+        // on PV 0.
+        expect(
+          regionsFor(root),
+          _payload(<int, List<Rect>>{
+            0: <Rect>[overlay],
+          }),
+        );
+        expect(sliverPadding.geometry!.visible, isTrue);
+        expect(sliverPadding.child!.geometry!.visible, isFalse);
+
+        // visitChildrenInPaintOrder also skips the invisible padded child sliver.
+        final visited = <RenderObject>[];
+        visitChildrenInPaintOrder(sliverPadding, visited.add);
+        expect(visited, isEmpty);
+
+        // Scrolling back into view paints PV 1 and moves overlay onto PV 1's group.
+        viewport.offset = ViewportOffset.zero();
+        expect(
+          regionsAfterFrame(),
+          _payload(<int, List<Rect>>{
+            0: <Rect>[],
+            1: <Rect>[const Rect.fromLTWH(0, 0, 400, 200), overlay],
+          }),
+        );
+        visitChildrenInPaintOrder(sliverPadding, visited.add);
+        expect(visited, <RenderObject>[sliverPadding.child!]);
+      },
+    );
+
+    test(
+      'visitChildrenInPaintOrder skips unlaid-out and zero-extent RenderSliverMultiBoxAdaptor',
+      () {
+        final RenderSliverList unlaidOut = _StaticSliverChildManager().createRenderObject();
+        addTearDown(unlaidOut.dispose);
+        final unlaidOutVisited = <RenderObject>[];
+        visitChildrenInPaintOrder(unlaidOut, unlaidOutVisited.add);
+        expect(unlaidOutVisited, isEmpty);
+
+        // A zero-height viewport with non-zero scrollOffset and cacheExtent lays
+        // out a child straddling scrollOffset (mainAxisDelta < 0 and
+        // mainAxisDelta + paintExtent > 0) while remainingPaintExtent == 0 and
+        // geometry.visible == false; it must still visit nothing.
+        final child = RenderConstrainedBox(
+          additionalConstraints: const BoxConstraints.tightFor(width: 200, height: 200),
+          child: _hitTarget(),
+        );
+        final RenderSliverList list = _StaticSliverChildManager(<RenderBox>[child])
+            .createRenderObject();
+        final viewport = RenderViewport(
+          crossAxisDirection: AxisDirection.right,
+          offset: ViewportOffset.fixed(50),
+          cacheExtent: 250,
+          children: <RenderSliver>[list],
+        );
+        layout(
           _stack(<RenderBox>[
-            _at(const Rect.fromLTWH(0, 0, 300, 300), _platformView(2)),
-            _at(const Rect.fromLTWH(50, 60, 40, 30), _hitTarget()),
+            _at(const Rect.fromLTWH(0, 0, 800, 600), _platformView(0)),
+            _at(const Rect.fromLTWH(0, 0, 800, 0), viewport),
           ]),
+          phase: EnginePhase.composite,
+        );
+        expect(list.firstChild, child);
+        expect(list.constraints.scrollOffset, 50);
+        expect(list.constraints.remainingPaintExtent, 0);
+        expect(list.geometry!.visible, isFalse);
+        final invisibleVisited = <RenderObject>[];
+        visitChildrenInPaintOrder(list, invisibleVisited.add);
+        expect(invisibleVisited, isEmpty);
+      },
+    );
+
+    test('RenderIndexedStack contributes only its displayed child', () {
+      final indexedStack = RenderIndexedStack(
+        textDirection: TextDirection.ltr,
+        children: <RenderBox>[
+          // Index 0: a hit target over platform view 1.
+          _at(const Rect.fromLTWH(10, 20, 100, 50), _hitTarget()),
+          // Index 1: platform view 2 with a hit target on top of it.
+          _at(
+            const Rect.fromLTWH(0, 0, 300, 300),
+            _stack(<RenderBox>[
+              _at(const Rect.fromLTWH(0, 0, 300, 300), _platformView(2)),
+              _at(const Rect.fromLTWH(50, 60, 40, 30), _hitTarget()),
+            ]),
+          ),
+        ],
+      );
+
+      final RenderStack stack = _stack(<RenderBox>[
+        _at(const Rect.fromLTWH(0, 0, 400, 400), _platformView(1)),
+        _at(const Rect.fromLTWH(0, 0, 400, 400), indexedStack),
+      ]);
+
+      // Index 0 is displayed: the hidden platform view 2 and the hit target over
+      // it are laid out but not painted, so they contribute neither a group nor
+      // a rect.
+      expect(
+        regionsFor(stack),
+        _payload(<int, List<Rect>>{
+          1: <Rect>[const Rect.fromLTWH(10, 20, 100, 50)],
+        }),
+      );
+
+      // Index 1 is displayed: the hidden hit target over platform view 1 does not
+      // claim, and platform view 2 starts a group holding the hit target over it.
+      indexedStack.index = 1;
+      expect(
+        regionsAfterFrame(),
+        _payload(<int, List<Rect>>{
+          1: const <Rect>[],
+          2: <Rect>[const Rect.fromLTWH(50, 60, 40, 30)],
+        }),
+      );
+
+      // No index: nothing is displayed, so neither child contributes.
+      indexedStack.index = null;
+      expect(regionsAfterFrame(), _payload(<int, List<Rect>>{1: const <Rect>[]}));
+
+      // Back to index 0: its hit target claims again (nothing is left over from
+      // the null index).
+      indexedStack.index = 0;
+      expect(
+        regionsAfterFrame(),
+        _payload(<int, List<Rect>>{
+          1: <Rect>[const Rect.fromLTWH(10, 20, 100, 50)],
+        }),
+      );
+    });
+
+    test('RenderFlow children are walked in the order the delegate paints them', () {
+      final child0 = RenderConstrainedBox(
+        additionalConstraints: const BoxConstraints.tightFor(width: 100.0, height: 50.0),
+        child: _hitTarget(),
+      );
+      final child1 = RenderConstrainedBox(
+        additionalConstraints: const BoxConstraints.tightFor(width: 400.0, height: 400.0),
+        child: _platformView(1),
+      );
+      final child2 = RenderConstrainedBox(
+        additionalConstraints: const BoxConstraints.tightFor(width: 80.0, height: 40.0),
+        child: _hitTarget(),
+      );
+      final child3 = RenderConstrainedBox(
+        additionalConstraints: const BoxConstraints.tightFor(width: 60.0, height: 30.0),
+        child: _hitTarget(),
+      );
+      final flow = RenderFlow(
+        delegate: const _PaintOrderFlowDelegate(
+          // Child 2 is painted first (under the platform view), then the
+          // platform view, then child 0 (over the platform view). Child 3 is
+          // never painted.
+          paintOrder: <int>[2, 1, 0],
+          offsets: <Offset>[Offset(10, 20), Offset.zero, Offset(200, 300), Offset(50, 50)],
         ),
-      ],
-    );
+        children: <RenderBox>[child0, child1, child2, child3],
+      );
 
-    final RenderStack stack = _stack(<RenderBox>[
-      _at(const Rect.fromLTWH(0, 0, 400, 400), _platformView(1)),
-      _at(const Rect.fromLTWH(0, 0, 400, 400), indexedStack),
-    ]);
+      final RenderStack stack = _stack(<RenderBox>[_at(const Rect.fromLTWH(0, 0, 400, 400), flow)]);
 
-    layout(stack, phase: EnginePhase.composite);
+      // Only child 0, painted after the platform view, claims its rect.
+      expect(
+        regionsFor(stack),
+        _payload(<int, List<Rect>>{
+          1: <Rect>[const Rect.fromLTWH(10, 20, 100, 50)],
+        }),
+      );
+      expect(flow.paintsChild(child0), isTrue);
+      expect(flow.paintsChild(child1), isTrue);
+      expect(flow.paintsChild(child2), isTrue);
+      expect(flow.paintsChild(child3), isFalse);
+    });
 
-    // Index 0 is displayed: the hidden platform view 2 and the hit target over
-    // it are laid out but not painted, so they contribute neither a group nor
-    // a rect.
-    expect(
-      regionsAfterFrame(),
-      _payload(<int, List<Rect>>{
-        1: <Rect>[const Rect.fromLTWH(10, 20, 100, 50)],
-      }),
-    );
-
-    // Index 1 is displayed: the hidden hit target over platform view 1 does not
-    // claim, and platform view 2 starts a group holding the hit target over it.
-    indexedStack.index = 1;
-    expect(
-      regionsAfterFrame(),
-      _payload(<int, List<Rect>>{
-        1: const <Rect>[],
-        2: <Rect>[const Rect.fromLTWH(50, 60, 40, 30)],
-      }),
-    );
-
-    // No index: nothing is displayed, so neither child contributes.
-    indexedStack.index = null;
-    expect(regionsAfterFrame(), _payload(<int, List<Rect>>{1: const <Rect>[]}));
-
-    // Back to index 0: its hit target claims again (nothing is left over from
-    // the null index).
-    indexedStack.index = 0;
-    expect(
-      regionsAfterFrame(),
-      _payload(<int, List<Rect>>{
-        1: <Rect>[const Rect.fromLTWH(10, 20, 100, 50)],
-      }),
-    );
-  });
-
-  test('RenderFlow children are walked in the order the delegate paints them', () {
-    final flow = RenderFlow(
-      delegate: const _PaintOrderFlowDelegate(
-        // Child 2 is painted first (under the platform view), then the
-        // platform view, then child 0 (over the platform view). Child 3 is
-        // never painted.
-        paintOrder: <int>[2, 1, 0],
-        offsets: <Offset>[Offset(10, 20), Offset.zero, Offset(200, 300), Offset(50, 50)],
-      ),
-      children: <RenderBox>[
-        RenderConstrainedBox(
-          additionalConstraints: const BoxConstraints.tightFor(width: 100.0, height: 50.0),
-          child: _hitTarget(),
+    test('RenderFlow children painted with an opacity of zero still claim without starting '
+        'platform-view groups', () {
+      // RenderFlow hit tests children it paints fully transparent, so hit
+      // targets inside them claim over earlier platform views while platform
+      // views inside them are never painted and start no group.
+      final transparentChild = RenderConstrainedBox(
+        additionalConstraints: const BoxConstraints.tightFor(width: 100.0, height: 50.0),
+        child: _stack(<RenderBox>[
+          _at(const Rect.fromLTWH(0, 0, 100, 50), _platformView(2)),
+          _at(const Rect.fromLTWH(0, 0, 100, 50), _hitTarget()),
+        ]),
+      );
+      final paintedPlatformView = RenderConstrainedBox(
+        additionalConstraints: const BoxConstraints.tightFor(width: 400.0, height: 400.0),
+        child: _platformView(1),
+      );
+      final flow = RenderFlow(
+        delegate: const _PaintOrderFlowDelegate(
+          paintOrder: <int>[1, 0],
+          offsets: <Offset>[Offset(30, 40), Offset.zero],
+          transparent: <int>{0},
         ),
-        RenderConstrainedBox(
-          additionalConstraints: const BoxConstraints.tightFor(width: 400.0, height: 400.0),
-          child: _platformView(1),
-        ),
-        RenderConstrainedBox(
-          additionalConstraints: const BoxConstraints.tightFor(width: 80.0, height: 40.0),
-          child: _hitTarget(),
-        ),
-        RenderConstrainedBox(
-          additionalConstraints: const BoxConstraints.tightFor(width: 60.0, height: 30.0),
-          child: _hitTarget(),
-        ),
-      ],
-    );
+        children: <RenderBox>[transparentChild, paintedPlatformView],
+      );
 
-    final RenderStack stack = _stack(<RenderBox>[_at(const Rect.fromLTWH(0, 0, 400, 400), flow)]);
-
-    layout(stack, phase: EnginePhase.composite);
-
-    // Only child 0, painted after the platform view, claims its rect.
-    expect(
-      regionsAfterFrame(),
-      _payload(<int, List<Rect>>{
-        1: <Rect>[const Rect.fromLTWH(10, 20, 100, 50)],
-      }),
-    );
-  });
-
-  test('RenderFlow children painted with an opacity of zero still claim where they are hit', () {
-    // RenderFlow hit tests children it paints fully transparent, so they must
-    // claim their (transformed) rects too. The transparent child comes first in
-    // child order but is painted after the platform view, so it only claims if
-    // the walk follows the delegate's paint order.
-    final flow = RenderFlow(
-      delegate: const _PaintOrderFlowDelegate(
-        paintOrder: <int>[1, 0],
-        offsets: <Offset>[Offset(30, 40), Offset.zero],
-        transparent: <int>{0},
-      ),
-      children: <RenderBox>[
-        RenderConstrainedBox(
-          additionalConstraints: const BoxConstraints.tightFor(width: 100.0, height: 50.0),
-          child: _hitTarget(),
-        ),
-        RenderConstrainedBox(
-          additionalConstraints: const BoxConstraints.tightFor(width: 400.0, height: 400.0),
-          child: _platformView(1),
-        ),
-      ],
-    );
-
-    expect(
-      regionsFor(_stack(<RenderBox>[_at(const Rect.fromLTWH(0, 0, 400, 400), flow)])),
-      _payload(<int, List<Rect>>{
-        1: <Rect>[const Rect.fromLTWH(30, 40, 100, 50)],
-      }),
-    );
+      expect(
+        regionsFor(_stack(<RenderBox>[_at(const Rect.fromLTWH(0, 0, 400, 400), flow)])),
+        _payload(<int, List<Rect>>{
+          1: <Rect>[const Rect.fromLTWH(30, 40, 100, 50)],
+        }),
+      );
+      expect(flow.paintsChild(paintedPlatformView), isTrue);
+      expect(flow.paintsChild(transparentChild), isFalse);
+    });
   });
 }

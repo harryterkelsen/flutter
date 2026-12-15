@@ -151,6 +151,7 @@ abstract class FlowDelegate {
 /// of the [FlowDelegate.paintChildren] function.
 class FlowParentData extends ContainerBoxParentData<RenderBox> {
   Matrix4? _transform;
+  bool _isTransparent = false;
 }
 
 /// Implements the flow layout algorithm.
@@ -192,7 +193,11 @@ class RenderFlow extends RenderBox
     this._clipBehavior = Clip.hardEdge,
   }) {
     addAll(children);
-    registerHitTestRegionPaintOrderVisitor(this, _visitChildrenInPaintOrder);
+    // Gate on (kIsWeb || kDebugMode) so non-web release/profile builds
+    // tree-shake the hit-test region hook machinery completely.
+    if (kIsWeb || kDebugMode) {
+      registerHitTestRegionPaintOrderVisitor(this, _visitChildrenInPaintOrder);
+    }
   }
 
   @override
@@ -200,6 +205,7 @@ class RenderFlow extends RenderBox
     final ParentData? childParentData = child.parentData;
     if (childParentData is FlowParentData) {
       childParentData._transform = null;
+      childParentData._isTransparent = false;
     } else {
       child.parentData = FlowParentData();
     }
@@ -373,6 +379,7 @@ class RenderFlow extends RenderBox
     }());
     _lastPaintOrder.add(i);
     childParentData._transform = transform;
+    childParentData._isTransparent = opacity == 0.0;
 
     // We return after assigning _transform so that the transparent child can
     // still be hit tested at the correct location.
@@ -403,6 +410,7 @@ class RenderFlow extends RenderBox
     for (final RenderBox child in _randomAccessChildren) {
       final childParentData = child.parentData! as FlowParentData;
       childParentData._transform = null;
+      childParentData._isTransparent = false;
     }
     try {
       _delegate.paintChildren(this);
@@ -432,11 +440,21 @@ class RenderFlow extends RenderBox
     super.dispose();
   }
 
+  @override
+  bool paintsChild(RenderBox child) {
+    assert(child.parent == this);
+    final childParentData = child.parentData! as FlowParentData;
+    return childParentData._transform != null && !childParentData._isTransparent;
+  }
+
   void _visitChildrenInPaintOrder(RenderObjectVisitor visitor) {
     // Visit the children in the order the delegate painted them during the
     // last paint, skipping the ones it did not paint. Like [hitTestChildren],
     // this includes children painted with an opacity of zero, since they can
-    // still be hit.
+    // still be hit; [paintsChild] reports them as unpainted.
+    if (_lastPaintOrder.isEmpty) {
+      return;
+    }
     final List<RenderBox> children = getChildrenAsList();
     for (final int childIndex in _lastPaintOrder) {
       if (childIndex >= children.length) {

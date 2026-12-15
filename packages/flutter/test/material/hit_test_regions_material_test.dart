@@ -403,10 +403,6 @@ final List<_MaterialScenario> _scenarios = <_MaterialScenario>[
 ];
 
 void main() {
-  tearDown(() {
-    debugEnableHitTestRegionsOnAllPlatforms = false;
-  });
-
   for (final _MaterialScenario scenario in _scenarios) {
     testWidgets(scenario.description, (WidgetTester tester) async {
       _enableHitTestRegions(tester);

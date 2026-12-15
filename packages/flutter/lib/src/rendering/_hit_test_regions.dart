@@ -22,8 +22,6 @@
 /// @docImport 'package:flutter/widgets.dart';
 ///
 /// @docImport 'flow.dart';
-/// @docImport 'proxy_sliver.dart';
-/// @docImport 'stack.dart';
 library;
 
 import 'dart:collection';
@@ -45,6 +43,7 @@ import 'proxy_sliver.dart';
 import 'sliver.dart';
 import 'sliver_group.dart';
 import 'sliver_multi_box_adaptor.dart';
+import 'sliver_padding.dart';
 import 'stack.dart';
 import 'view.dart';
 import 'viewport.dart';
@@ -329,10 +328,10 @@ final Expando<_HitTestRegionHooks> _hitTestRegionHooks = Expando<_HitTestRegionH
 
 // Fast-path flags so [computeHitTestRegions] and [visitChildrenInPaintOrder]
 // skip Expando (JS WeakMap) lookups until at least one hook is registered.
-// Once one is, [computeHitTestRegions] still looks up each visited render
-// object at most once and passes the result to [_visitChildrenInPaintOrderFor].
-// The flags are separate so that hooks of other kinds can be added without
-// making every paint-order dispatch look up the Expando.
+// Once one is, [computeHitTestRegions] looks up each visited render object at
+// most once (gated on [_hasHitTestRegionHooks]) and passes the result to
+// [_visitChildrenInPaintOrderFor], while [visitChildrenInPaintOrder] gates on
+// [_hasPaintOrderHooks].
 bool _hasHitTestRegionHooks = false;
 bool _hasPaintOrderHooks = false;
 
@@ -343,11 +342,17 @@ bool _hasPaintOrderHooks = false;
 /// [RenderTwoDimensionalViewport]) and render objects whose paint order relies
 /// on library-private state (such as [RenderFlow]) call this in their
 /// constructor instead of adding override points to [RenderObject].
+///
+/// This is a no-op outside the web in profile and release builds so non-web
+/// AOT builds can tree-shake hit-test region tracking.
 @internal
 void registerHitTestRegionPaintOrderVisitor(
   RenderObject node,
   void Function(RenderObjectVisitor visitor) visitor,
 ) {
+  if (!kIsWeb && !kDebugMode) {
+    return;
+  }
   _hasHitTestRegionHooks = true;
   _hasPaintOrderHooks = true;
   (_hitTestRegionHooks[node] ??= _HitTestRegionHooks()).visitChildrenInPaintOrder = visitor;
@@ -372,6 +377,21 @@ bool _hitTestsChildrenOutsideBoundsFor(RenderBox node) {
   };
 }
 
+// Visits the visible sliver children of [parent] in forward or reverse order.
+void _visitVisibleSlivers(
+  ContainerRenderObjectMixin<RenderSliver, ContainerParentDataMixin<RenderSliver>> parent,
+  RenderObjectVisitor visitor, {
+  required bool reverse,
+}) {
+  RenderSliver? child = reverse ? parent.lastChild : parent.firstChild;
+  while (child != null) {
+    if (child.geometry?.visible ?? false) {
+      visitor(child);
+    }
+    child = reverse ? parent.childBefore(child) : parent.childAfter(child);
+  }
+}
+
 // Visits [node]'s immediate children that are painted, in paint order.
 //
 // [hooks] must be the result of looking up [node] in [_hitTestRegionHooks]
@@ -390,39 +410,25 @@ void _visitChildrenInPaintOrderFor(
     case RenderViewportBase():
       switch (node.paintOrder) {
         case SliverPaintOrder.firstIsTop:
-          RenderSliver? child = node.lastChild;
-          while (child != null) {
-            if (child.geometry?.visible ?? false) {
-              visitor(child);
-            }
-            child = node.childBefore(child);
-          }
+          _visitVisibleSlivers(node, visitor, reverse: true);
         case SliverPaintOrder.lastIsTop:
-          RenderSliver? child = node.firstChild;
-          while (child != null) {
-            if (child.geometry?.visible ?? false) {
-              visitor(child);
-            }
-            child = node.childAfter(child);
-          }
+          _visitVisibleSlivers(node, visitor, reverse: false);
       }
     case RenderSliverMainAxisGroup():
-      RenderSliver? child = node.lastChild;
-      while (child != null) {
-        if (child.geometry?.visible ?? false) {
-          visitor(child);
-        }
-        child = node.childBefore(child);
-      }
+      _visitVisibleSlivers(node, visitor, reverse: true);
     case RenderSliverCrossAxisGroup():
-      RenderSliver? child = node.firstChild;
-      while (child != null) {
-        if (child.geometry?.visible ?? false) {
-          visitor(child);
-        }
-        child = node.childAfter(child);
+      _visitVisibleSlivers(node, visitor, reverse: false);
+    case RenderSliverEdgeInsetsPadding():
+      final RenderSliver? child = node.child;
+      if (child != null && (child.geometry?.visible ?? false)) {
+        visitor(child);
       }
     case RenderSliverMultiBoxAdaptor():
+      // Mirrors RenderSliverMultiBoxAdaptor.paint: skips unlaid-out or
+      // invisible slivers, kept-alive children, and cache-extent children.
+      if (!(node.geometry?.visible ?? false)) {
+        return;
+      }
       RenderBox? child = node.firstChild;
       while (child != null) {
         if (node.paintsChild(child) && child.hasSize) {
@@ -699,9 +705,13 @@ Float64List? computeHitTestRegions(RenderObject root) {
     required bool canClaim,
     required bool isPainted,
   }) {
-    // Boxes that have never been laid out are neither painted nor hit tested,
-    // and computing clips or transforms may read size.
+    // Boxes that have never been laid out and slivers that are not visible are
+    // neither painted nor hit tested, and computing clips or transforms may
+    // read their size or geometry.
     if (node is RenderBox && !node.hasSize) {
+      return;
+    }
+    if (node is RenderSliver && !(node.geometry?.visible ?? false)) {
       return;
     }
 
