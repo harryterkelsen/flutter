@@ -1887,6 +1887,273 @@ void main() {
       opacityNotifier.value = 0.49 / 255;
       expect(regionsAfterFrame(), unpaintedExpected);
     });
+
+    test('RenderAnimatedOpacity and RenderSliverAnimatedOpacity clamp out-of-range opacity '
+        'values in paintsChild and hit-test regions', () {
+      const boxClaim = Rect.fromLTWH(10, 10, 50, 40);
+      const sliverClaim = Rect.fromLTWH(10, 300, 150, 40);
+      final opacityNotifier = ValueNotifier<double>(-0.5);
+      addTearDown(opacityNotifier.dispose);
+      final opacity = Animation<double>.fromValueListenable(opacityNotifier);
+
+      final RenderBox boxChild = _stack(<RenderBox>[
+        _at(const Rect.fromLTWH(0, 0, 100, 100), _platformView(2)),
+        _at(boxClaim, _hitTarget()),
+      ]);
+      final RenderSliver sliverChild = _sliver(
+        200,
+        _stack(<RenderBox>[
+          _at(const Rect.fromLTWH(0, 0, 200, 200), _platformView(3)),
+          _at(const Rect.fromLTWH(10, 100, 150, 40), _hitTarget()),
+        ]),
+      );
+      final animatedOpacity = RenderAnimatedOpacity(opacity: opacity, child: boxChild);
+      final sliverAnimatedOpacity = RenderSliverAnimatedOpacity(
+        opacity: opacity,
+        sliver: sliverChild,
+      );
+      final RenderStack root = _stack(<RenderBox>[
+        _at(const Rect.fromLTWH(0, 0, 800, 600), _platformView(1)),
+        _at(const Rect.fromLTWH(0, 0, 200, 200), animatedOpacity),
+        _at(
+          const Rect.fromLTWH(0, 200, 800, 400),
+          RenderViewport(
+            crossAxisDirection: AxisDirection.right,
+            offset: ViewportOffset.zero(),
+            children: <RenderSliver>[sliverAnimatedOpacity],
+          ),
+        ),
+      ]);
+
+      final Float64List unpaintedExpected = _payload(<(int, List<Rect>)>[
+        (1, <Rect>[boxClaim, sliverClaim]),
+      ]);
+      final Float64List paintedExpected = _payload(<(int, List<Rect>)>[
+        (1, <Rect>[]),
+        (2, <Rect>[boxClaim]),
+        (3, <Rect>[sliverClaim]),
+      ]);
+
+      expect(regionsFor(root), unpaintedExpected);
+
+      // ui.Color.getAlphaFromOpacity clamps out-of-range values to [0.0, 1.0]
+      // (with NaN clamping to 1.0), so paintsChild and hit-test regions match
+      // paint() for overshooting animations. Alternate false/true so every case
+      // crosses the alpha 0 <-> 255 boundary.
+      const cases = <(double, bool)>[
+        (-double.infinity, false),
+        (1.5, true),
+        (-1.0, false),
+        (double.infinity, true),
+        (-0.0, false),
+        (double.nan, true),
+      ];
+      for (final (double value, bool expectedPaints) in cases) {
+        opacityNotifier.value = value;
+        expect(animatedOpacity.paintsChild(boxChild), expectedPaints, reason: 'box $value');
+        expect(
+          sliverAnimatedOpacity.paintsChild(sliverChild),
+          expectedPaints,
+          reason: 'sliver $value',
+        );
+        expect(
+          regionsAfterFrame(),
+          expectedPaints ? paintedExpected : unpaintedExpected,
+          reason: 'regions $value',
+        );
+      }
+    });
+
+    test('RenderAnimatedOpacity and RenderSliverAnimatedOpacity refresh paintsChild on '
+        're-attach and animation swap', () {
+      final opacityA = ValueNotifier<double>(0.0);
+      final opacityB = ValueNotifier<double>(0.4 / 255);
+      final opacityC = ValueNotifier<double>(0.0);
+      addTearDown(opacityA.dispose);
+      addTearDown(opacityB.dispose);
+      addTearDown(opacityC.dispose);
+
+      final animationA = Animation<double>.fromValueListenable(opacityA);
+      final animationB = Animation<double>.fromValueListenable(opacityB);
+      final animationC = Animation<double>.fromValueListenable(opacityC);
+
+      final RenderBox boxChild = _hitTarget();
+      final RenderSliver sliverChild = _sliver(100, _hitTarget());
+      final animatedOpacity = RenderAnimatedOpacity(opacity: animationA, child: boxChild);
+      final sliverAnimatedOpacity = RenderSliverAnimatedOpacity(
+        opacity: animationA,
+        sliver: sliverChild,
+      );
+      final owner = PipelineOwner();
+      addTearDown(() {
+        if (animatedOpacity.attached) {
+          animatedOpacity.detach();
+        }
+        if (sliverAnimatedOpacity.attached) {
+          sliverAnimatedOpacity.detach();
+        }
+        animatedOpacity.dispose();
+        sliverAnimatedOpacity.dispose();
+        owner.dispose();
+      });
+
+      void expectBoth(bool expected, String reason) {
+        expect(animatedOpacity.paintsChild(boxChild), expected, reason: 'box: $reason');
+        expect(sliverAnimatedOpacity.paintsChild(sliverChild), expected, reason: 'sliver: $reason');
+      }
+
+      expectBoth(false, 'initial detached 0.0');
+
+      animatedOpacity.attach(owner);
+      sliverAnimatedOpacity.attach(owner);
+      opacityA.value = 1.0;
+      expectBoth(true, 'attached 1.0');
+
+      // Mutating while detached does not notify, but re-attaching refreshes
+      // cached alpha from the animation's current value.
+      animatedOpacity.detach();
+      sliverAnimatedOpacity.detach();
+      opacityA.value = 0.4 / 255;
+      expectBoth(true, 'detached before re-attach matches cached alpha');
+      animatedOpacity.attach(owner);
+      sliverAnimatedOpacity.attach(owner);
+      expectBoth(false, 're-attached at sub-alpha');
+
+      animatedOpacity.detach();
+      sliverAnimatedOpacity.detach();
+      opacityA.value = 0.5 / 255;
+      animatedOpacity.attach(owner);
+      sliverAnimatedOpacity.attach(owner);
+      expectBoth(true, 're-attached at alpha 1');
+
+      // Swapping the animation while attached updates cached alpha immediately,
+      // stops listening to the old animation, and listens to the new one.
+      animatedOpacity.opacity = animationB;
+      sliverAnimatedOpacity.opacity = animationB;
+      expectBoth(false, 'swapped to sub-alpha animationB');
+
+      opacityA.value = 1.0;
+      expectBoth(false, 'old animationA mutation ignored after swap');
+
+      opacityB.value = 0.5 / 255;
+      expectBoth(true, 'new animationB mutation updates paintsChild');
+
+      // Swapping the animation while detached also refreshes cached alpha.
+      animatedOpacity.detach();
+      sliverAnimatedOpacity.detach();
+      animatedOpacity.opacity = animationC;
+      sliverAnimatedOpacity.opacity = animationC;
+      expectBoth(false, 'swapped while detached to 0.0 animationC');
+
+      // Swapping the animation on an attached tree updates hit-test regions.
+      const claim = Rect.fromLTWH(10, 10, 50, 40);
+      final liveOpacityA = ValueNotifier<double>(1.0);
+      final liveOpacityB = ValueNotifier<double>(0.4 / 255);
+      addTearDown(liveOpacityA.dispose);
+      addTearDown(liveOpacityB.dispose);
+      final liveAnimatedOpacity = RenderAnimatedOpacity(
+        opacity: Animation<double>.fromValueListenable(liveOpacityA),
+        child: _stack(<RenderBox>[
+          _at(const Rect.fromLTWH(0, 0, 100, 100), _platformView(2)),
+          _at(claim, _hitTarget()),
+        ]),
+      );
+      final RenderStack root = _stack(<RenderBox>[
+        _at(const Rect.fromLTWH(0, 0, 400, 400), _platformView(1)),
+        _at(const Rect.fromLTWH(0, 0, 200, 200), liveAnimatedOpacity),
+      ]);
+      expect(
+        regionsFor(root),
+        _payload(<(int, List<Rect>)>[
+          (1, <Rect>[]),
+          (2, <Rect>[claim]),
+        ]),
+      );
+
+      liveAnimatedOpacity.opacity = Animation<double>.fromValueListenable(liveOpacityB);
+      expect(
+        regionsAfterFrame(),
+        _payload(<(int, List<Rect>)>[
+          (1, <Rect>[claim]),
+        ]),
+      );
+    });
+
+    test('sub-alpha animated opacity over a sole platform view or absorbing AbsorbPointer '
+        'clears and toggles cleanly', () {
+      const absorberRect = Rect.fromLTWH(20, 20, 120, 120);
+      final opacityNotifier = ValueNotifier<double>(0.4 / 255);
+      addTearDown(opacityNotifier.dispose);
+      final opacity = Animation<double>.fromValueListenable(opacityNotifier);
+
+      // Sole platform view inside a sub-alpha animated opacity and absorbing
+      // AbsorbPointer: attached PV is unpainted, so regions clear to null.
+      final RenderStack soleRoot = _stack(<RenderBox>[
+        _at(
+          absorberRect,
+          RenderAnimatedOpacity(
+            opacity: opacity,
+            child: RenderAbsorbPointer(child: _platformView(1)),
+          ),
+        ),
+      ]);
+      expect(regionsFor(soleRoot), isNull);
+
+      opacityNotifier.value = 0.5 / 255;
+      expect(
+        regionsAfterFrame(),
+        _payload(<(int, List<Rect>)>[
+          (1, <Rect>[absorberRect]),
+        ]),
+      );
+
+      // Rapid toggles across the alpha rounding / repaint-boundary threshold
+      // within a single frame resolve to the final state without stale regions.
+      opacityNotifier.value = 0.49 / 255;
+      opacityNotifier.value = 1.0;
+      opacityNotifier.value = 0.49 / 255;
+      expect(regionsAfterFrame(), isNull);
+
+      opacityNotifier.value = 0.5 / 255;
+      opacityNotifier.value = 0.49 / 255;
+      opacityNotifier.value = 0.5 / 255;
+      expect(
+        regionsAfterFrame(),
+        _payload(<(int, List<Rect>)>[
+          (1, <Rect>[absorberRect]),
+        ]),
+      );
+
+      // With an earlier painted PV 0, an absorbing AbsorbPointer inside a
+      // sub-alpha animated opacity claims on PV 0 without starting PV 1's group
+      // until alpha >= 1.
+      opacityNotifier.value = 0.4 / 255;
+      final RenderStack layeredRoot = _stack(<RenderBox>[
+        _at(const Rect.fromLTWH(0, 0, 400, 400), _platformView(0)),
+        _at(
+          absorberRect,
+          RenderAnimatedOpacity(
+            opacity: opacity,
+            child: RenderAbsorbPointer(child: _platformView(1)),
+          ),
+        ),
+      ]);
+      expect(
+        regionsFor(layeredRoot),
+        _payload(<(int, List<Rect>)>[
+          (0, <Rect>[absorberRect]),
+        ]),
+      );
+
+      opacityNotifier.value = 0.5 / 255;
+      expect(
+        regionsAfterFrame(),
+        _payload(<(int, List<Rect>)>[
+          (0, <Rect>[]),
+          (1, <Rect>[absorberRect]),
+        ]),
+      );
+    });
   });
 
   test('RenderIndexedStack contributes only its displayed child', () {

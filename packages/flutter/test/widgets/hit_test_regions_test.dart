@@ -1639,6 +1639,254 @@ void main() {
   );
 
   testWidgets(
+    'nested painted Visibility and SliverVisibility inside unpainted ancestors stay unpainted',
+    (WidgetTester tester) async {
+      enablePass(tester);
+      const visibilityClaim = Rect.fromLTWH(10, 10, 60, 30);
+      const fadeClaim = Rect.fromLTWH(80, 10, 60, 30);
+      const sliverVisibilityClaim = Rect.fromLTWH(0, 100, 800, 40);
+      const sliverFadeClaim = Rect.fromLTWH(0, 240, 800, 40);
+      final subAlphaNotifier = ValueNotifier<double>(0.4 / 255);
+      addTearDown(subAlphaNotifier.dispose);
+      final subAlphaOpacity = Animation<double>.fromValueListenable(subAlphaNotifier);
+
+      Widget build({
+        required bool outerVisible,
+        required bool innerVisible,
+        bool outerMaintainInteractivity = true,
+      }) {
+        return Directionality(
+          textDirection: TextDirection.ltr,
+          child: Stack(
+            children: <Widget>[
+              Positioned.fill(child: _platformView(1)),
+              Positioned.fill(
+                child: Visibility(
+                  visible: outerVisible,
+                  maintainSize: true,
+                  maintainAnimation: true,
+                  maintainState: true,
+                  maintainInteractivity: outerMaintainInteractivity,
+                  child: Visibility.maintain(
+                    visible: innerVisible,
+                    child: Stack(
+                      children: <Widget>[
+                        Positioned.fromRect(
+                          rect: const Rect.fromLTWH(10, 50, 80, 80),
+                          child: _platformView(2),
+                        ),
+                        Positioned.fromRect(
+                          rect: visibilityClaim,
+                          child: const Listener(behavior: HitTestBehavior.opaque),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+              Positioned.fill(
+                child: FadeTransition(
+                  opacity: subAlphaOpacity,
+                  child: Visibility.maintain(
+                    visible: innerVisible,
+                    child: Stack(
+                      children: <Widget>[
+                        Positioned.fromRect(
+                          rect: const Rect.fromLTWH(120, 50, 80, 80),
+                          child: _platformView(3),
+                        ),
+                        Positioned.fromRect(
+                          rect: fadeClaim,
+                          child: const Listener(behavior: HitTestBehavior.opaque),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+              Positioned.fill(
+                child: CustomScrollView(
+                  hitTestBehavior: HitTestBehavior.deferToChild,
+                  slivers: <Widget>[
+                    SliverVisibility.maintain(
+                      visible: outerVisible,
+                      sliver: SliverVisibility.maintain(
+                        visible: innerVisible,
+                        sliver: SliverToBoxAdapter(
+                          child: Column(
+                            children: <Widget>[
+                              SizedBox(height: 100, child: _platformView(4)),
+                              const SizedBox(
+                                height: 40,
+                                child: Listener(behavior: HitTestBehavior.opaque),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                    SliverFadeTransition(
+                      opacity: subAlphaOpacity,
+                      sliver: SliverVisibility.maintain(
+                        visible: innerVisible,
+                        sliver: SliverToBoxAdapter(
+                          child: Column(
+                            children: <Widget>[
+                              SizedBox(height: 100, child: _platformView(5)),
+                              const SizedBox(
+                                height: 40,
+                                child: Listener(behavior: HitTestBehavior.opaque),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        );
+      }
+
+      // Outer unpainted wrappers keep inner visible: true subtrees unpainted:
+      // PVs 2..5 start no groups, while interactive targets still claim on PV 1.
+      await tester.pumpWidget(build(outerVisible: false, innerVisible: true));
+      expect(find.byType(PlatformViewSurface, skipOffstage: false), findsNWidgets(5));
+      expect(_lastRegions(), <int, Set<Rect>>{
+        1: <Rect>{visibilityClaim, fadeClaim, sliverVisibilityClaim, sliverFadeClaim},
+      });
+
+      // Outer Visibility with maintainInteractivity: false suppresses both PV 2
+      // and visibilityClaim even though inner Visibility.maintain is visible.
+      await tester.pumpWidget(
+        build(outerVisible: false, innerVisible: true, outerMaintainInteractivity: false),
+      );
+      expect(_lastRegions(), <int, Set<Rect>>{
+        1: <Rect>{fadeClaim, sliverVisibilityClaim, sliverFadeClaim},
+      });
+
+      // Making outer wrappers painted while inner stays visible brings PVs 2..5
+      // online (under firstIsTop, PV 5 paints before PV 4).
+      subAlphaNotifier.value = 0.5 / 255;
+      await tester.pumpWidget(build(outerVisible: true, innerVisible: true));
+      expect(_lastRegions().keys, <int>[1, 2, 3, 5, 4]);
+      expect(_lastRegions(), <int, Set<Rect>>{
+        1: <Rect>{},
+        2: <Rect>{visibilityClaim},
+        3: <Rect>{fadeClaim},
+        5: <Rect>{sliverFadeClaim},
+        4: <Rect>{sliverVisibilityClaim},
+      });
+
+      // Hiding the inner Visibility.maintain wrappers drops PVs 2..5 again
+      // while outer wrappers stay painted, keeping claims on PV 1.
+      await tester.pumpWidget(build(outerVisible: true, innerVisible: false));
+      expect(_lastRegions(), <int, Set<Rect>>{
+        1: <Rect>{visibilityClaim, fadeClaim, sliverVisibilityClaim, sliverFadeClaim},
+      });
+    },
+  );
+
+  testWidgets('paintsChild asserts its argument is a child, and visibility and sub-alpha opacity '
+      'toggles schedule frames without semantics', (WidgetTester tester) async {
+    enablePass(tester);
+    final subAlphaNotifier = ValueNotifier<double>(0.4 / 255);
+    addTearDown(subAlphaNotifier.dispose);
+    final subAlphaOpacity = Animation<double>.fromValueListenable(subAlphaNotifier);
+
+    final unrelatedBox = RenderConstrainedBox(additionalConstraints: const BoxConstraints());
+    final unrelatedSliver = RenderSliverToBoxAdapter();
+    addTearDown(unrelatedBox.dispose);
+    addTearDown(unrelatedSliver.dispose);
+
+    Widget build({required bool boxVisible, required bool sliverVisible}) {
+      return Directionality(
+        textDirection: TextDirection.ltr,
+        child: Stack(
+          children: <Widget>[
+            Positioned.fromRect(
+              rect: const Rect.fromLTWH(0, 0, 100, 100),
+              child: Visibility.maintain(visible: boxVisible, child: _platformView(1)),
+            ),
+            Positioned.fromRect(
+              rect: const Rect.fromLTWH(120, 0, 100, 100),
+              child: FadeTransition(opacity: subAlphaOpacity, child: _platformView(3)),
+            ),
+            Positioned.fill(
+              child: CustomScrollView(
+                hitTestBehavior: HitTestBehavior.deferToChild,
+                slivers: <Widget>[
+                  SliverVisibility.maintain(
+                    visible: sliverVisible,
+                    sliver: SliverToBoxAdapter(
+                      child: SizedBox(height: 100, child: _platformView(2)),
+                    ),
+                  ),
+                  SliverFadeTransition(
+                    opacity: subAlphaOpacity,
+                    sliver: SliverToBoxAdapter(
+                      child: SizedBox(height: 100, child: _platformView(4)),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      );
+    }
+
+    // All attached platform views are unpainted, so the cached payload is null.
+    await tester.pumpWidget(build(boxVisible: false, sliverVisible: false));
+    expect(tester.binding.semanticsEnabled, isFalse);
+    expect(find.byType(PlatformViewSurface, skipOffstage: false), findsNWidgets(4));
+    expect(_lastPayload(), isNull);
+
+    // paintsChild asserts in debug mode that its argument is a direct child.
+    expect(
+      () => tester.renderObject(find.byType(Visibility)).paintsChild(unrelatedBox),
+      throwsAssertionError,
+    );
+    expect(
+      () => tester.renderObject(find.byType(FadeTransition)).paintsChild(unrelatedBox),
+      throwsAssertionError,
+    );
+    expect(
+      () => tester.renderObject(find.byType(SliverVisibility)).paintsChild(unrelatedSliver),
+      throwsAssertionError,
+    );
+    expect(
+      () => tester.renderObject(find.byType(SliverFadeTransition)).paintsChild(unrelatedSliver),
+      throwsAssertionError,
+    );
+
+    // Toggling Visibility and SliverVisibility without semantics updates and
+    // clears regions back to null.
+    await tester.pumpWidget(build(boxVisible: true, sliverVisible: false));
+    expect(_lastRegions().keys, <int>[1]);
+    await tester.pumpWidget(build(boxVisible: false, sliverVisible: true));
+    expect(_lastRegions().keys, <int>[2]);
+    await tester.pumpWidget(build(boxVisible: false, sliverVisible: false));
+    expect(_lastPayload(), isNull);
+    expect(tester.binding.hasScheduledFrame, isFalse);
+
+    // Driving animated opacity directly across 0.5 / 255 without semantics
+    // schedules a frame and updates / clears regions.
+    subAlphaNotifier.value = 0.5 / 255;
+    expect(tester.binding.hasScheduledFrame, isTrue);
+    await tester.pump();
+    expect(_lastRegions().keys, <int>[3, 4]);
+
+    expect(tester.binding.hasScheduledFrame, isFalse);
+    subAlphaNotifier.value = 0.49 / 255;
+    expect(tester.binding.hasScheduledFrame, isTrue);
+    await tester.pump();
+    expect(_lastPayload(), isNull);
+  }, semanticsEnabled: false);
+
+  testWidgets(
     'directly toggling a RenderSliverIgnorePointer schedules a frame that updates the regions',
     (WidgetTester tester) async {
       enablePass(tester);
