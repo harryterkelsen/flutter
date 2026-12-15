@@ -7,25 +7,14 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:integration_test/integration_test.dart';
 import 'package:web_e2e_tests/hit_test_proxy_main.dart' as app;
 
-/// How long to wait for a click to reach (or not reach) a platform view.
-const Duration _clickSettleTime = Duration(milliseconds: 500);
-
 void main() {
   final IntegrationTestWidgetsFlutterBinding binding =
       IntegrationTestWidgetsFlutterBinding.ensureInitialized();
 
-  /// Asks the host driver to perform a real WebDriver click at [position],
-  /// in viewport (CSS pixel) coordinates.
-  ///
-  /// The request travels over the integration_test WebDriver command channel;
-  /// the host's `onScreenshot` callback performs the click and completes the
-  /// request once the browser has dispatched the pointer events.
-  Future<void> realClick(WidgetTester tester, String name, Offset position) async {
-    await binding.takeScreenshot(name, <String, Object?>{
-      'x': position.dx.round(),
-      'y': position.dy.round(),
-    });
-    await Future<void>.delayed(_clickSettleTime);
+  // Performs a real WebDriver click at [position] in view-logical coordinates
+  // and settles any resulting Flutter animations (such as dialog dismissal).
+  Future<void> realClick(WidgetTester tester, Offset position) async {
+    await binding.webDriverClick(position);
     await tester.pumpAndSettle();
   }
 
@@ -46,7 +35,7 @@ void main() {
 
       // Control: with nothing painted over it, PV1 receives a real click.
       final Offset pv1Point = tester.getCenter(find.byType(HtmlElementView));
-      await realClick(tester, 'click_pv1_uncovered', pv1Point);
+      await realClick(tester, pv1Point);
       expect(app.pv1Clicks, 1, reason: 'A real click on uncovered PV1 must reach its document.');
 
       app.openDialog();
@@ -65,17 +54,17 @@ void main() {
       expect(tester.getRect(dialogSurface).contains(barrierPoint), isFalse);
 
       // 1. A real click at PV2's center increments PV2's counter.
-      await realClick(tester, 'click_pv2_center', pv2Center);
+      await realClick(tester, pv2Center);
       final int pv2ClicksAfterPv2Click = app.pv2Clicks;
 
       // 2. A click on the dialog body over PV1 doesn't increment PV1's counter.
-      await realClick(tester, 'click_dialog_body', dialogBodyPoint);
+      await realClick(tester, dialogBodyPoint);
       final int pv1ClicksAfterDialogBodyClick = app.pv1Clicks;
       final bool dialogOpenAfterDialogBodyClick = find.byType(Dialog).evaluate().isNotEmpty;
 
       // 3. A real click on the barrier over PV1 closes the dialog, and PV1's
       // counter is unchanged.
-      await realClick(tester, 'click_barrier', barrierPoint);
+      await realClick(tester, barrierPoint);
       final int pv1ClicksAfterBarrierClick = app.pv1Clicks;
       final bool dialogOpenAfterBarrierClick = find.byType(Dialog).evaluate().isNotEmpty;
 
