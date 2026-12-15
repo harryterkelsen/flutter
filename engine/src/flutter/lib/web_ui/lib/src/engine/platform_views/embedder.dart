@@ -757,7 +757,6 @@ class PlatformViewEmbedder {
             ? null
             : 'These views have not been created, or they have been deleted.',
       );
-
     }
     _updateHitTestProxyElements(composition, devicePixelRatio);
     if (indexMap == null) {
