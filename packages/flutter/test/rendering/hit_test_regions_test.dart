@@ -71,6 +71,40 @@ void _setInvisiblePlatformViews(Set<int> invisibleIds) {
   addTearDown(() => debugIsInvisiblePlatformViewOverride = null);
 }
 
+void _expectByteIdentical(Float64List actual, Float64List expected, {String? reason}) {
+  expect(
+    actual.buffer.asUint8List(actual.offsetInBytes, actual.lengthInBytes),
+    equals(expected.buffer.asUint8List(expected.offsetInBytes, expected.lengthInBytes)),
+    reason: reason,
+  );
+}
+
+void _expectPrunedRegions(
+  RenderObject root,
+  Float64List? expected, {
+  required List<_CountingVisitChildrenBox> pruned,
+  bool byteIdentical = false,
+  String? reason,
+}) {
+  for (final box in pruned) {
+    box.visitChildrenCount = 0;
+  }
+  final Float64List? withEarlyStop = computeHitTestRegions(root);
+  expect(withEarlyStop, equals(expected), reason: reason);
+  for (final box in pruned) {
+    expect(box.visitChildrenCount, 0, reason: reason);
+  }
+
+  final Float64List? withoutEarlyStop = computeHitTestRegions(root, enableEarlyStop: false);
+  expect(withEarlyStop, equals(withoutEarlyStop), reason: reason);
+  if (byteIdentical && withEarlyStop != null && withoutEarlyStop != null) {
+    _expectByteIdentical(withEarlyStop, withoutEarlyStop, reason: reason);
+  }
+  for (final box in pruned) {
+    expect(box.visitChildrenCount, 1, reason: reason);
+  }
+}
+
 RenderBox _hitTarget({HitTestBehavior behavior = HitTestBehavior.opaque}) =>
     RenderPointerListener(behavior: behavior);
 
@@ -4893,29 +4927,22 @@ void main() {
 
       layout(root, phase: EnginePhase.composite);
 
-      beforePvSubtree.visitChildrenCount = 0;
-      final Float64List? withEarlyStop = computeHitTestRegions(root);
-      expect(
-        withEarlyStop,
+      _expectPrunedRegions(
+        root,
         _payload(<(int, List<Rect>)>[
           (1, <Rect>[overlayClaim]),
         ]),
+        pruned: <_CountingVisitChildrenBox>[beforePvSubtree],
       );
-      expect(beforePvSubtree.visitChildrenCount, 0);
-
-      final Float64List? withoutEarlyStop = computeHitTestRegions(root, enableEarlyStop: false);
-      expect(withEarlyStop, equals(withoutEarlyStop));
-      expect(beforePvSubtree.visitChildrenCount, 1);
 
       // Calling computeHitTestRegions directly on a non-root subtree that
       // contains no platform views returns null immediately without walking,
       // even though the pipeline owner has a platform view attached elsewhere.
-      beforePvSubtree.visitChildrenCount = 0;
-      expect(computeHitTestRegions(beforePvSubtree), isNull);
-      expect(beforePvSubtree.visitChildrenCount, 0);
-
-      expect(computeHitTestRegions(beforePvSubtree, enableEarlyStop: false), isNull);
-      expect(beforePvSubtree.visitChildrenCount, 1);
+      _expectPrunedRegions(
+        beforePvSubtree,
+        null,
+        pruned: <_CountingVisitChildrenBox>[beforePvSubtree],
+      );
     });
 
     test('excludes transparent, non-hit-testable, invisible, and unlaid-out platform views from ancestor traversal and skips subtrees after zero-size or unpainted views', () {
@@ -4958,35 +4985,20 @@ void main() {
       expect(unlaidOutPv.attached, isTrue);
       expect(unlaidOutPv.hasSize, isFalse);
 
-      transparentSubtree.visitChildrenCount = 0;
-      invisibleSubtree.visitChildrenCount = 0;
-      nonHitTestableSubtree.visitChildrenCount = 0;
-      unlaidOutSubtree.visitChildrenCount = 0;
-      afterZeroSizeSubtree.visitChildrenCount = 0;
-      afterUnpaintedSubtree.visitChildrenCount = 0;
-
-      final Float64List? withEarlyStop = computeHitTestRegions(root);
-      expect(
-        withEarlyStop,
+      _expectPrunedRegions(
+        root,
         _payload(<(int, List<Rect>)>[
           (5, <Rect>[claimOverPv5]),
         ]),
+        pruned: <_CountingVisitChildrenBox>[
+          transparentSubtree,
+          invisibleSubtree,
+          nonHitTestableSubtree,
+          unlaidOutSubtree,
+          afterZeroSizeSubtree,
+          afterUnpaintedSubtree,
+        ],
       );
-      expect(transparentSubtree.visitChildrenCount, 0);
-      expect(invisibleSubtree.visitChildrenCount, 0);
-      expect(nonHitTestableSubtree.visitChildrenCount, 0);
-      expect(unlaidOutSubtree.visitChildrenCount, 0);
-      expect(afterZeroSizeSubtree.visitChildrenCount, 0);
-      expect(afterUnpaintedSubtree.visitChildrenCount, 0);
-
-      final Float64List? withoutEarlyStop = computeHitTestRegions(root, enableEarlyStop: false);
-      expect(withEarlyStop, equals(withoutEarlyStop));
-      expect(transparentSubtree.visitChildrenCount, 1);
-      expect(invisibleSubtree.visitChildrenCount, 1);
-      expect(nonHitTestableSubtree.visitChildrenCount, 1);
-      expect(unlaidOutSubtree.visitChildrenCount, 1);
-      expect(afterZeroSizeSubtree.visitChildrenCount, 1);
-      expect(afterUnpaintedSubtree.visitChildrenCount, 1);
     });
 
     test('prunes platform-view-free subtrees between two platform views', () {
@@ -5062,21 +5074,15 @@ void main() {
 
         layout(root, phase: EnginePhase.composite);
 
-        pruned.visitChildrenCount = 0;
-        final Float64List? withEarlyStop = computeHitTestRegions(root);
-        expect(
-          withEarlyStop,
+        _expectPrunedRegions(
+          root,
           _payload(<(int, List<Rect>)>[
             (1, testCase.expectedPv1Rects),
             (2, <Rect>[claimOverPv2]),
           ]),
+          pruned: <_CountingVisitChildrenBox>[pruned],
           reason: testCase.description,
         );
-        expect(pruned.visitChildrenCount, 0, reason: testCase.description);
-
-        final Float64List? withoutEarlyStop = computeHitTestRegions(root, enableEarlyStop: false);
-        expect(withEarlyStop, equals(withoutEarlyStop), reason: testCase.description);
-        expect(pruned.visitChildrenCount, 1, reason: testCase.description);
       }
     });
 
@@ -5296,19 +5302,7 @@ void main() {
           final Float64List? withoutEarlyStop = computeHitTestRegions(root, enableEarlyStop: false);
           expect(withEarlyStop, isNotNull, reason: topology.description);
           expect(withEarlyStop, equals(withoutEarlyStop), reason: topology.description);
-          expect(
-            withEarlyStop!.buffer.asUint8List(
-              withEarlyStop.offsetInBytes,
-              withEarlyStop.lengthInBytes,
-            ),
-            equals(
-              withoutEarlyStop!.buffer.asUint8List(
-                withoutEarlyStop.offsetInBytes,
-                withoutEarlyStop.lengthInBytes,
-              ),
-            ),
-            reason: topology.description,
-          );
+          _expectByteIdentical(withEarlyStop!, withoutEarlyStop!, reason: topology.description);
         }
       },
     );
@@ -5460,21 +5454,13 @@ void main() {
       ]);
       layout(root);
 
-      afterSingular.visitChildrenCount = 0;
-      afterNonFinite.visitChildrenCount = 0;
-      final Float64List? withEarlyStop = computeHitTestRegions(root);
-      expect(
-        withEarlyStop,
+      _expectPrunedRegions(
+        root,
         _payload(<(int, List<Rect>)>[
           (3, <Rect>[claimOverPv3]),
         ]),
+        pruned: <_CountingVisitChildrenBox>[afterSingular, afterNonFinite],
       );
-      expect(afterSingular.visitChildrenCount, 0);
-      expect(afterNonFinite.visitChildrenCount, 0);
-
-      expect(computeHitTestRegions(root, enableEarlyStop: false), equals(withEarlyStop));
-      expect(afterSingular.visitChildrenCount, 1);
-      expect(afterNonFinite.visitChildrenCount, 1);
     });
 
     test('prunes inter-platform-view subtrees and preserves foregroundPainter and post-order claims in shared-ancestor non-root subtrees', () {
@@ -5513,29 +5499,14 @@ void main() {
       ]);
       layout(root, phase: EnginePhase.composite);
 
-      beforePv1.visitChildrenCount = 0;
-      prunedUnderFg.visitChildrenCount = 0;
-      prunedUnderPostOrder.visitChildrenCount = 0;
-      final Float64List? withEarlyStop = computeHitTestRegions(nonRootSubtree);
-      expect(
-        withEarlyStop,
+      _expectPrunedRegions(
+        nonRootSubtree,
         _payload(<(int, List<Rect>)>[
           (1, <Rect>[fgRect, postOrderGlobalRect]),
           (2, <Rect>[claimOverPv2]),
         ]),
+        pruned: <_CountingVisitChildrenBox>[beforePv1, prunedUnderFg, prunedUnderPostOrder],
       );
-      expect(beforePv1.visitChildrenCount, 0);
-      expect(prunedUnderFg.visitChildrenCount, 0);
-      expect(prunedUnderPostOrder.visitChildrenCount, 0);
-
-      final Float64List? withoutEarlyStop = computeHitTestRegions(
-        nonRootSubtree,
-        enableEarlyStop: false,
-      );
-      expect(withEarlyStop, equals(withoutEarlyStop));
-      expect(beforePv1.visitChildrenCount, 1);
-      expect(prunedUnderFg.visitChildrenCount, 1);
-      expect(prunedUnderPostOrder.visitChildrenCount, 1);
     });
 
     test('descends into nested platform views under claiming, foregroundPainter, and '
@@ -5545,6 +5516,24 @@ void main() {
       const outerOverOverflowPv2 = Rect.fromLTWH(390, 210, 40, 40);
       const pv3Rect = Rect.fromLTWH(600, 0, 100, 100);
       const claimOverPv3 = Rect.fromLTWH(610, 10, 40, 40);
+
+      List<RenderBox> buildClaimingBox(List<_CountingVisitChildrenBox> pruned) {
+        final prePv2 = _CountingVisitChildrenBox(child: _hitTarget());
+        pruned.add(prePv2);
+        return <RenderBox>[
+          _at(
+            containerRect,
+            RenderPointerListener(
+              behavior: HitTestBehavior.opaque,
+              child: _stack(<RenderBox>[
+                _at(const Rect.fromLTWH(10, 10, 40, 40), prePv2),
+                _at(const Rect.fromLTWH(20, 60, 150, 120), _platformView(2)),
+                _at(const Rect.fromLTWH(30, 120, 50, 40), _hitTarget()),
+              ]),
+            ),
+          ),
+        ];
+      }
 
       final cases =
           <
@@ -5559,46 +5548,14 @@ void main() {
             (
               description: 'claiming box fully covering PV1 (dialog Material case)',
               pv1Rect: const Rect.fromLTWH(60, 60, 100, 100),
-              buildMiddle: (List<_CountingVisitChildrenBox> pruned) {
-                final prePv2 = _CountingVisitChildrenBox(child: _hitTarget());
-                pruned.add(prePv2);
-                return <RenderBox>[
-                  _at(
-                    containerRect,
-                    RenderPointerListener(
-                      behavior: HitTestBehavior.opaque,
-                      child: _stack(<RenderBox>[
-                        _at(const Rect.fromLTWH(10, 10, 40, 40), prePv2),
-                        _at(const Rect.fromLTWH(20, 60, 150, 120), _platformView(2)),
-                        _at(const Rect.fromLTWH(30, 120, 50, 40), _hitTarget()),
-                      ]),
-                    ),
-                  ),
-                ];
-              },
+              buildMiddle: buildClaimingBox,
               expectedPv1Rects: const <Rect>[containerRect],
               expectedPv2Rects: const <Rect>[controlOverPv2],
             ),
             (
               description: 'claiming box partially covering PV1 (dialog Material case)',
               pv1Rect: const Rect.fromLTWH(0, 0, 400, 400),
-              buildMiddle: (List<_CountingVisitChildrenBox> pruned) {
-                final prePv2 = _CountingVisitChildrenBox(child: _hitTarget());
-                pruned.add(prePv2);
-                return <RenderBox>[
-                  _at(
-                    containerRect,
-                    RenderPointerListener(
-                      behavior: HitTestBehavior.opaque,
-                      child: _stack(<RenderBox>[
-                        _at(const Rect.fromLTWH(10, 10, 40, 40), prePv2),
-                        _at(const Rect.fromLTWH(20, 60, 150, 120), _platformView(2)),
-                        _at(const Rect.fromLTWH(30, 120, 50, 40), _hitTarget()),
-                      ]),
-                    ),
-                  ),
-                ];
-              },
+              buildMiddle: buildClaimingBox,
               expectedPv1Rects: const <Rect>[containerRect],
               expectedPv2Rects: const <Rect>[controlOverPv2],
             ),
@@ -5667,42 +5624,17 @@ void main() {
         ]);
 
         layout(root, phase: EnginePhase.composite);
-        for (final box in pruned) {
-          box.visitChildrenCount = 0;
-        }
-
-        final Float64List? withEarlyStop = computeHitTestRegions(root);
-        expect(
-          withEarlyStop,
+        _expectPrunedRegions(
+          root,
           _payload(<(int, List<Rect>)>[
             (1, testCase.expectedPv1Rects),
             (2, testCase.expectedPv2Rects),
             (3, const <Rect>[claimOverPv3]),
           ]),
+          pruned: pruned,
+          byteIdentical: true,
           reason: testCase.description,
         );
-        for (final box in pruned) {
-          expect(box.visitChildrenCount, 0, reason: testCase.description);
-        }
-
-        final Float64List? withoutEarlyStop = computeHitTestRegions(root, enableEarlyStop: false);
-        expect(withEarlyStop, equals(withoutEarlyStop), reason: testCase.description);
-        expect(
-          withEarlyStop!.buffer.asUint8List(
-            withEarlyStop.offsetInBytes,
-            withEarlyStop.lengthInBytes,
-          ),
-          equals(
-            withoutEarlyStop!.buffer.asUint8List(
-              withoutEarlyStop.offsetInBytes,
-              withoutEarlyStop.lengthInBytes,
-            ),
-          ),
-          reason: testCase.description,
-        );
-        for (final box in pruned) {
-          expect(box.visitChildrenCount, 1, reason: testCase.description);
-        }
       }
     });
 
@@ -5996,28 +5928,17 @@ void main() {
       ]);
       layout(offstageRoot, phase: EnginePhase.composite);
 
-      preOffstage.visitChildrenCount = 0;
-      betweenOffstageAndPv2.visitChildrenCount = 0;
-      afterOffstageFullCover.visitChildrenCount = 0;
-      final Float64List? offstageWithEarlyStop = computeHitTestRegions(offstageRoot);
-      expect(
-        offstageWithEarlyStop,
+      _expectPrunedRegions(
+        offstageRoot,
         _payload(<(int, List<Rect>)>[
           (2, const <Rect>[fullCoverPv2]),
         ]),
+        pruned: <_CountingVisitChildrenBox>[
+          preOffstage,
+          betweenOffstageAndPv2,
+          afterOffstageFullCover,
+        ],
       );
-      expect(preOffstage.visitChildrenCount, 0);
-      expect(betweenOffstageAndPv2.visitChildrenCount, 0);
-      expect(afterOffstageFullCover.visitChildrenCount, 0);
-
-      final Float64List? offstageWithoutEarlyStop = computeHitTestRegions(
-        offstageRoot,
-        enableEarlyStop: false,
-      );
-      expect(offstageWithEarlyStop, equals(offstageWithoutEarlyStop));
-      expect(preOffstage.visitChildrenCount, 1);
-      expect(betweenOffstageAndPv2.visitChildrenCount, 1);
-      expect(afterOffstageFullCover.visitChildrenCount, 1);
 
       // Zero-opacity subtrees containing unpainted platform views still claim
       // sibling hit targets over earlier painted platform views, and prune
@@ -6057,26 +5978,14 @@ void main() {
       ]);
       layout(opacityRoot, phase: EnginePhase.composite);
 
-      prunedBeforeUnpainted.visitChildrenCount = 0;
-      prunedAfterUnpainted.visitChildrenCount = 0;
-      final Float64List? opacityWithEarlyStop = computeHitTestRegions(opacityRoot);
-      expect(
-        opacityWithEarlyStop,
+      _expectPrunedRegions(
+        opacityRoot,
         _payload(<(int, List<Rect>)>[
           (1, const <Rect>[claimBeforeUnpainted, claimAfterUnpainted]),
           (3, const <Rect>[fullCoverAll]),
         ]),
+        pruned: <_CountingVisitChildrenBox>[prunedBeforeUnpainted, prunedAfterUnpainted],
       );
-      expect(prunedBeforeUnpainted.visitChildrenCount, 0);
-      expect(prunedAfterUnpainted.visitChildrenCount, 0);
-
-      final Float64List? opacityWithoutEarlyStop = computeHitTestRegions(
-        opacityRoot,
-        enableEarlyStop: false,
-      );
-      expect(opacityWithEarlyStop, equals(opacityWithoutEarlyStop));
-      expect(prunedBeforeUnpainted.visitChildrenCount, 1);
-      expect(prunedAfterUnpainted.visitChildrenCount, 1);
     });
   });
 }

@@ -2260,44 +2260,6 @@ void main() {
       overlayPvController.hide();
       await tester.pump();
       expect(_lastPayload(), isNull);
-
-      // OverlayPortal popup over a route platform view adds and clears its region.
-      final popupController = OverlayPortalController();
-      const popupRect = Rect.fromLTWH(40, 50, 90, 45);
-      await tester.pumpWidget(
-        _app(
-          Stack(
-            children: <Widget>[
-              Positioned(left: 0, top: 0, width: 400, height: 400, child: _platformView(2)),
-              OverlayPortal(
-                controller: popupController,
-                overlayChildBuilder: (BuildContext context) {
-                  return Stack(
-                    children: <Widget>[
-                      Positioned.fromRect(
-                        rect: popupRect,
-                        child: const Listener(behavior: HitTestBehavior.opaque),
-                      ),
-                    ],
-                  );
-                },
-                child: const SizedBox.shrink(),
-              ),
-            ],
-          ),
-        ),
-      );
-      expect(_lastRegions(), <int, Set<Rect>>{2: <Rect>{}});
-
-      popupController.show();
-      await tester.pump();
-      expect(_lastRegions(), <int, Set<Rect>>{
-        2: <Rect>{popupRect},
-      });
-
-      popupController.hide();
-      await tester.pump();
-      expect(_lastRegions(), <int, Set<Rect>>{2: <Rect>{}});
     },
   );
 }

@@ -915,11 +915,11 @@ Rect _toGlobalOrZero(Rect localRect, Matrix4 transform, {required bool isSimple}
   return localRect.isEmpty ? Rect.zero : _toGlobal(localRect, transform, isSimple: isSimple);
 }
 
-bool _isExcludedPlatformView(PlatformViewRenderBox view) {
+bool _isInterceptablePlatformView(PlatformViewRenderBox view) {
   // Transparent platform views return false from hitTestSelf and invisible
   // (`isVisible: false`) views do not swallow Flutter pointer events on web.
   // ignore: invalid_use_of_protected_member
-  return !view.hitTestSelf(Offset.zero) || isInvisiblePlatformView(view.controller.viewId);
+  return view.hitTestSelf(Offset.zero) && !isInvisiblePlatformView(view.controller.viewId);
 }
 
 // Collects every laid-out, visible, interceptable platform view in [attached]
@@ -928,7 +928,7 @@ bool _isExcludedPlatformView(PlatformViewRenderBox view) {
 ({HashSet<RenderObject> ancestors, int visibleCount})? _collectPlatformViewAncestors(
   RenderObject root,
   Set<PlatformViewRenderBox>? attached, {
-  required bool isRootNode,
+  required bool isOwnerRootNode,
 }) {
   if (attached == null || attached.isEmpty) {
     return null;
@@ -938,10 +938,10 @@ bool _isExcludedPlatformView(PlatformViewRenderBox view) {
   for (final PlatformViewRenderBox view in attached) {
     // Skip unlaid-out views before calling hitTestSelf, matching visit()/
     // visitChild(), so subclasses inspecting [size] do not throw.
-    if (!view.hasSize || _isExcludedPlatformView(view)) {
+    if (!view.hasSize || !_isInterceptablePlatformView(view)) {
       continue;
     }
-    if (!isRootNode) {
+    if (!isOwnerRootNode) {
       // Non-root subtree path (tests): confirm reachability to [root] or an
       // already-confirmed ancestor before inserting so sibling platform views
       // outside [root] are neither added nor counted without allocating a list.
@@ -968,7 +968,7 @@ bool _isExcludedPlatformView(PlatformViewRenderBox view) {
       node = node.parent;
     }
   }
-  if (ancestors == null) {
+  if (ancestors == null || !ancestors.contains(root)) {
     return null;
   }
   return (ancestors: ancestors, visibleCount: visibleCount);
@@ -1076,23 +1076,24 @@ bool _isExcludedPlatformView(PlatformViewRenderBox view) {
 ///   overlaps an earlier one), because that is the platform view directly
 ///   beneath it in paint order. Within each group, rectangles contained inside
 ///   another rectangle in the same group are deduplicated.
-/// * When [enableEarlyStop] is true (the default), if [root] is attached to a
-///   [PipelineOwner], the pass builds an identity set of the visible,
-///   non-transparent platform views attached to that owner under [root] and
-///   their ancestors up to [root] before walking. Subtrees outside that set
-///   cannot contain a platform view, so they are skipped before the first
-///   platform view is painted, and pruned without descending whenever they
-///   cannot add an uncovered region (because the current group already covers
-///   all earlier platform views, pointer events cannot reach the subtree, the
-///   node already claimed its own bounds, or the subtree's hit-test clip misses
-///   all earlier platform views). Once a claimed rectangle in the current group
-///   covers all earlier platform views, subsequent render boxes skip pre- and
-///   post-order region visitors until another platform view starts a new group;
-///   descendants whose accumulated paint or hit clip misses all earlier
-///   platform views, or descendants of a box that only hit-tests within its own
-///   bounds and has already claimed those bounds, likewise skip region visitors
-///   in the current group; and once all attached visible platform views have
-///   been visited, the same pruning applies to all remaining subtrees.
+/// * When [enableEarlyStop] is true (the default), once a claimed rectangle in
+///   the current group covers all earlier platform views, subsequent render
+///   boxes skip pre- and post-order region visitors until another platform view
+///   starts a new group; descendants whose accumulated paint or hit clip misses
+///   all earlier platform views, or descendants of a box that only hit-tests
+///   within its own bounds and has already claimed those bounds, likewise skip
+///   region visitors in the current group. If [root] is attached to a
+///   [PipelineOwner], the pass also builds an identity set of the laid-out,
+///   visible, non-transparent platform views attached to that owner under
+///   [root] and their ancestors up to [root] before walking. Subtrees with no
+///   remaining platform views (those outside that ancestor set, or all subtrees
+///   once every attached visible platform view has been visited) are skipped
+///   before the first platform view group starts and pruned without descending
+///   whenever they cannot claim in the current group (because the current group
+///   already covers all earlier platform views, pointer events cannot reach the
+///   subtree, the node only hit-tests within its own bounds and already claimed
+///   those bounds, or the subtree's paint or hit-test clip misses all earlier
+///   platform views).
 ///   Callers that have already counted the visible, interceptable platform
 ///   views attached to `root.owner` may pass [totalVisiblePlatformViews] when
 ///   [root] is `root.owner!.rootNode`; passing `0` returns `null` immediately
@@ -1135,27 +1136,37 @@ Float64List? computeHitTestRegions(
   bool enableEarlyStop = true,
   int? totalVisiblePlatformViews,
 }) {
+  assert(totalVisiblePlatformViews == null || totalVisiblePlatformViews >= 0);
   final PipelineOwner? owner = root.owner;
   // Matches PlatformViewRenderBox._tracksHitTestRegions (unlike
   // hitTestRegionsSupportedOnPlatform, which also checks the debug flag).
   const bool tracksAttachedPlatformViews = kIsWeb || kDebugMode;
-  final bool hasTrackedOwner = owner != null && tracksAttachedPlatformViews;
-  final bool isRootNode = owner != null && identical(root, owner.rootNode);
-  if (enableEarlyStop && hasTrackedOwner && isRootNode && totalVisiblePlatformViews == 0) {
+  final bool ownerTracksPlatformViews = owner != null && tracksAttachedPlatformViews;
+  final bool isOwnerRootNode = owner != null && identical(root, owner.rootNode);
+  if (enableEarlyStop &&
+      ownerTracksPlatformViews &&
+      isOwnerRootNode &&
+      totalVisiblePlatformViews == 0) {
     return null;
   }
   final Set<PlatformViewRenderBox>? attachedPlatformViews =
-      hasTrackedOwner && _attachedPlatformViewOwnerCount > 0 ? _attachedPlatformViews[owner] : null;
+      ownerTracksPlatformViews && _attachedPlatformViewOwnerCount > 0
+      ? _attachedPlatformViews[owner]
+      : null;
   final HashSet<RenderObject>? ancestorsWithPlatformViews;
-  if (enableEarlyStop && hasTrackedOwner) {
+  if (enableEarlyStop && ownerTracksPlatformViews) {
     final ({HashSet<RenderObject> ancestors, int visibleCount})? collected =
-        _collectPlatformViewAncestors(root, attachedPlatformViews, isRootNode: isRootNode);
-    if (collected == null || !collected.ancestors.contains(root)) {
+        _collectPlatformViewAncestors(
+          root,
+          attachedPlatformViews,
+          isOwnerRootNode: isOwnerRootNode,
+        );
+    if (collected == null) {
       return null;
     }
     // For non-root subtrees in tests, override any owner-wide count passed by
     // the caller with the count of visible views actually rooted under [root].
-    if (isRootNode) {
+    if (isOwnerRootNode) {
       totalVisiblePlatformViews ??= collected.visibleCount;
     } else {
       totalVisiblePlatformViews = collected.visibleCount;
@@ -1179,14 +1190,6 @@ Float64List? computeHitTestRegions(
   bool noMorePlatformViewsIn(RenderObject node) {
     return allPlatformViewsVisited() ||
         (ancestorsWithPlatformViews != null && !ancestorsWithPlatformViews.contains(node));
-  }
-
-  // Checks [groups.isEmpty] rather than `visitedVisiblePlatformViews == 0` so
-  // platform-view-free subtrees following a zero-size, unpainted
-  // (`Opacity(0.0)`), or singular/non-finite-transform platform view are still
-  // skipped before the first painted group starts.
-  bool skipBeforeFirstPlatformView(RenderObject node) {
-    return groups.isEmpty && noMorePlatformViewsIn(node);
   }
 
   bool overlapsAnyPlatformView(Rect rect) {
@@ -1215,6 +1218,19 @@ Float64List? computeHitTestRegions(
         canClaim &&
         !currentGroupFullyCovered &&
         skippedAtGroupCount != groups.length;
+  }
+
+  // True when [node] cannot add a claimed region in the current group
+  // (including while [groups.isEmpty], so platform-view-free subtrees before
+  // the first painted group — or after zero-size, unpainted (`Opacity(0.0)`),
+  // or singular/non-finite-transform platform views — are skipped) and no
+  // platform view remains in [node]'s subtree.
+  bool canPruneSubtree(
+    RenderObject node, {
+    required bool canClaim,
+    required int? skippedAtGroupCount,
+  }) {
+    return !canClaimInCurrentGroup(canClaim, skippedAtGroupCount) && noMorePlatformViewsIn(node);
   }
 
   // Per-depth Matrix4 stack reused across the walk so only one Matrix4 per tree
@@ -1388,7 +1404,7 @@ Float64List? computeHitTestRegions(
     required bool isPainted,
     required int? claimsSkippedAtGroupCount,
   }) {
-    assert(!skipBeforeFirstPlatformView(node));
+    assert(!(groups.isEmpty && noMorePlatformViewsIn(node)));
     // Boxes that have never been laid out and slivers that are not visible are
     // neither painted nor hit tested, and computing clips or transforms may
     // read their size or geometry.
@@ -1424,8 +1440,8 @@ Float64List? computeHitTestRegions(
       // Skip attached views not registered with [owner] (e.g. a
       // PlatformViewHitTestBehavior.transparent subclass overriding
       // hitTestSelf) so unpruned walks match the pass-start ancestor set.
-      if ((hasTrackedOwner && !(attachedPlatformViews?.contains(box) ?? false)) ||
-          _isExcludedPlatformView(box)) {
+      if ((ownerTracksPlatformViews && !(attachedPlatformViews?.contains(box) ?? false)) ||
+          !_isInterceptablePlatformView(box)) {
         return;
       }
       // Count before the [isPainted] check because unpainted views (e.g. under
@@ -1460,8 +1476,7 @@ Float64List? computeHitTestRegions(
       return;
     }
 
-    if ((currentGroupFullyCovered || !canClaim || claimsSkippedAtGroupCount == groups.length) &&
-        noMorePlatformViewsIn(node)) {
+    if (canPruneSubtree(node, canClaim: canClaim, skippedAtGroupCount: claimsSkippedAtGroupCount)) {
       return;
     }
 
@@ -1521,11 +1536,11 @@ Float64List? computeHitTestRegions(
     // Descend into the painted children in paint order, accumulating each
     // child's paint transform and clips, unless no platform view remains in
     // this subtree and no descendant can add an uncovered region.
-    final bool skipChildren =
-        (currentGroupFullyCovered ||
-            !childrenCanClaim ||
-            descendantsClaimsSkippedAtGroupCount == groups.length) &&
-        noMorePlatformViewsIn(node);
+    final bool skipChildren = canPruneSubtree(
+      node,
+      canClaim: childrenCanClaim,
+      skippedAtGroupCount: descendantsClaimsSkippedAtGroupCount,
+    );
     if (!skipChildren) {
       currentParent = node;
       currentDepth = depth;
@@ -1559,13 +1574,11 @@ Float64List? computeHitTestRegions(
   }
 
   visitChild = (RenderObject child) {
-    if (skipBeforeFirstPlatformView(child)) {
-      return;
-    }
-    if ((currentGroupFullyCovered ||
-            !currentChildrenCanClaim ||
-            currentClaimsSkippedAtGroupCount == groups.length) &&
-        noMorePlatformViewsIn(child)) {
+    if (canPruneSubtree(
+      child,
+      canClaim: currentChildrenCanClaim,
+      skippedAtGroupCount: currentClaimsSkippedAtGroupCount,
+    )) {
       return;
     }
     // A box that has never been laid out (for example, an overlay entry
