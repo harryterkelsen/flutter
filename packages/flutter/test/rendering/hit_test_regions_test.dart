@@ -297,6 +297,40 @@ class _CountingHitTestPainter extends CustomPainter {
   bool shouldRepaint(_CountingHitTestPainter oldDelegate) => false;
 }
 
+/// A hit-target box that counts how many times its registered hit-test region
+/// visitor is called.
+class _CountingHitTestBox extends RenderBox {
+  _CountingHitTestBox() {
+    registerHitTestRegionVisitor(this, (HitTestRegionVisitor visitor) {
+      visitCount += 1;
+      if (hasSize && !size.isEmpty) {
+        visitor(Offset.zero & size);
+      }
+    });
+  }
+
+  int visitCount = 0;
+
+  @override
+  bool get sizedByParent => true;
+
+  @override
+  Size computeDryLayout(BoxConstraints constraints) => constraints.biggest;
+
+  @override
+  bool hitTestSelf(Offset position) => true;
+}
+
+/// A proxy box that reports [clipRect] as its approximate paint clip for [child].
+class _TestClipRectBox extends RenderProxyBox {
+  _TestClipRectBox({required this.clipRect, RenderBox? child}) : super(child);
+
+  final Rect clipRect;
+
+  @override
+  Rect? describeApproximatePaintClip(RenderObject child) => clipRect;
+}
+
 /// Encodes [groups] in paint order as `[viewId, rectCount, l, t, r, b, ...]`,
 /// scaled by [scale] (the device pixel ratio).
 Float64List _payload(Map<int, List<Rect>> groups, {double scale = 1.0}) => Float64List.fromList([
@@ -311,6 +345,16 @@ Float64List _payload(Map<int, List<Rect>> groups, {double scale = 1.0}) => Float
     ],
   ],
 ]);
+
+/// Matches the [_payload] for [groups] and [scale], allowing each value to
+/// differ by floating-point rounding.
+Matcher _payloadCloseTo(Map<int, List<Rect>> groups, {double scale = 1.0}) {
+  return pairwiseCompare<double, double>(
+    _payload(groups, scale: scale),
+    (double expected, double actual) => (expected - actual).abs() < 1e-9,
+    'within 1e-9 of',
+  );
+}
 
 Float64List _oneGroup(int viewId, List<Rect> rects, {double scale = 1.0}) =>
     _payload({viewId: rects}, scale: scale);
@@ -330,6 +374,23 @@ class _NonHitTestablePlatformViewRenderBox extends PlatformViewRenderBox {
   bool hitTestSelf(Offset position) => false;
 }
 
+/// A [PlatformViewRenderBox] constructed with
+/// [PlatformViewHitTestBehavior.transparent] (so it is not registered with its
+/// [PipelineOwner]) whose [hitTestSelf] returns true.
+class _HitTestableTransparentPlatformViewRenderBox extends PlatformViewRenderBox {
+  _HitTestableTransparentPlatformViewRenderBox({required super.controller})
+    : super(
+        hitTestBehavior: PlatformViewHitTestBehavior.transparent,
+        gestureRecognizers: const <Factory<OneSequenceGestureRecognizer>>{},
+      );
+
+  @override
+  bool hitTestSelf(Offset position) => true;
+}
+
+/// A [RenderAbsorbPointer] subclass whose [hitTestSelf] returns true, so tests
+/// can verify pre-order self claims are skipped while [absorbing] is true and
+/// kept while [absorbing] is false.
 class _SelfHitTestAbsorbPointer extends RenderAbsorbPointer {
   _SelfHitTestAbsorbPointer({super.absorbing, super.child});
 
@@ -1256,7 +1317,7 @@ void main() {
         'most recent platform view in physical pixels', () {
       binding.renderView.configuration = _viewConfiguration(devicePixelRatio: 2.0);
       final Rect buttonOverPv1 = _ltwh(20, 30, 80, 40);
-      final Rect overhangingClaim = _ltwh(0, 0, 800, 600);
+      final Rect overhangingClaim = _ltwh(320, 200, 120, 100);
       final Rect dialogHeader = _ltwh(100, 100, 200, 40);
       final Rect buttonOverPv2 = _ltwh(120, 160, 50, 30);
       // Painted after PV2 but only overlaps PV1: still attributed to PV2.
@@ -1611,6 +1672,159 @@ void main() {
         }),
       );
     });
+
+    test('claims and platform views map to their exact physical bounds under scaled, mirrored, '
+        'rotated and perspective transforms, and singular or non-finite subtrees are skipped', () {
+      binding.renderView.configuration = _viewConfiguration(devicePixelRatio: 2.0);
+      // Every rect below is in logical pixels; the root view scales it by DPR 2.
+      final Rect translatedClaim = _ltwh(45, 65, 100, 50); // (30,40)+(10,20)+(5,5)
+      final Rect mirroredClaim = _ltwh(200, 20, 100, 40);
+      // 100x40 at (100,100) rotated 90 degrees about its center (150,120) -> 40x100.
+      final Rect rotatedClaim = _ltrb(130, 70, 170, 170);
+      // 100x40 at origin with w = 1 + 0.01*x maps x=100 to 50 -> 50x40.
+      final Rect perspectiveClaim = _ltwh(0, 0, 50, 40);
+      final perspective = Matrix4.identity()..setEntry(3, 0, 0.01);
+      final rotation = Matrix4(0, 1, 0, 0, -1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1);
+
+      expect(
+        regionsFor(
+          _pvStack(1, [
+            _at(_ltwh(30, 40, 100, 50), _translated(10, 20, _translated(5, 5, _hitTarget()))),
+            _at(
+              mirroredClaim,
+              RenderTransform(
+                transform: Matrix4.diagonal3Values(-1, 1, 1),
+                alignment: Alignment.center,
+                child: _hitTarget(),
+              ),
+            ),
+            _at(
+              _ltwh(100, 100, 100, 40),
+              RenderTransform(
+                transform: rotation,
+                alignment: Alignment.center,
+                child: _hitTarget(),
+              ),
+            ),
+            _at(_ltwh(0, 0, 100, 40), RenderTransform(transform: perspective, child: _hitTarget())),
+            // Singular and non-finite subtrees over the platform view claim nothing.
+            _at(
+              _ltwh(50, 300, 100, 40),
+              RenderTransform(transform: Matrix4.diagonal3Values(0, 1, 1), child: _hitTarget()),
+            ),
+            _at(_ltwh(150, 300, 50, 50), _translated(double.infinity, 0, _hitTarget())),
+            _at(_ltwh(250, 300, 50, 50), _translated(0, double.nan, _hitTarget())),
+          ]),
+        ),
+        _payloadCloseTo({
+          1: [translatedClaim, mirroredClaim, rotatedClaim, perspectiveClaim],
+        }, scale: 2.0),
+      );
+
+      // A vertically mirrored PV starts a group; a non-finite PV starts none.
+      final Rect claimOverMirroredPv = _ltwh(150, 120, 40, 30);
+      expect(
+        regionsFor(
+          _stack([
+            _at(
+              _ltwh(100, 100, 200, 100),
+              RenderTransform(
+                transform: Matrix4.diagonal3Values(1, -1, 1),
+                alignment: Alignment.center,
+                child: _platformView(2),
+              ),
+            ),
+            _targetAt(claimOverMirroredPv),
+            _at(_ltwh(100, 100, 200, 100), _translated(double.nan, 0, _platformView(3))),
+          ]),
+        ),
+        _payloadCloseTo({
+          2: [claimOverMirroredPv],
+        }, scale: 2.0),
+      );
+    });
+
+    test('claims map to their exact bounds under chains of mirrors and non-uniform scales', () {
+      binding.renderView.configuration = _viewConfiguration(devicePixelRatio: 2.0);
+      final mirrorX = Matrix4.diagonal3Values(-1, 1, 1);
+      final mirrorY = Matrix4.diagonal3Values(1, -1, 1);
+      final mirrorXY = Matrix4.diagonal3Values(-1, -1, 1);
+      Matrix4 scale(double x, double y) => Matrix4.diagonal3Values(x, y, 1);
+      // Wraps a 40x20 hit target at (100, 100) in transforms (outermost first).
+      final cases = <(String, List<(Matrix4, Alignment?)>, Rect)>[
+        ('non-uniform positive scale', [(scale(3, 0.5), null)], _ltrb(100, 100, 220, 110)),
+        (
+          'mirror then non-uniform scale',
+          [(mirrorX, Alignment.center), (scale(0.5, 2), null)],
+          _ltrb(120, 100, 140, 140),
+        ),
+        (
+          'non-uniform scale then mirror',
+          [(scale(2, 0.5), null), (mirrorY, Alignment.center)],
+          _ltrb(100, 100, 180, 110),
+        ),
+        (
+          'mirror about the center then about the origin',
+          [(mirrorX, Alignment.center), (mirrorX, null)],
+          _ltrb(140, 100, 180, 120),
+        ),
+        (
+          'mirror on one axis then the other',
+          [(mirrorX, Alignment.center), (mirrorY, null)],
+          _ltrb(100, 80, 140, 100),
+        ),
+        (
+          'mirror on both axes twice',
+          [(mirrorXY, Alignment.center), (mirrorXY, null)],
+          _ltrb(140, 120, 180, 140),
+        ),
+      ];
+
+      for (final (String description, List<(Matrix4, Alignment?)> chain, Rect expected) in cases) {
+        RenderBox claim = _hitTarget();
+        for (final (Matrix4 transform, Alignment? alignment) in chain.reversed) {
+          claim = RenderTransform(transform: transform, alignment: alignment, child: claim);
+        }
+        expect(
+          regionsFor(_pvStack(1, [_at(_ltwh(100, 100, 40, 20), claim)])),
+          _oneGroup(1, [expected], scale: 2.0),
+          reason: description,
+        );
+      }
+    });
+
+    test('subtrees whose x and y scales multiply to zero or infinity claim nothing, while '
+        'extreme scales with a finite non-zero product still claim', () {
+      binding.renderView.configuration = _viewConfiguration(devicePixelRatio: 2.0);
+      Matrix4 scale(double x, double y) => Matrix4.diagonal3Values(x, y, 1);
+      // Wraps a 20x20 hit target at the origin in scales (outermost first).
+      // With DPR 2, x*y can underflow to zero or overflow to infinity.
+      final cases = <(String, List<Matrix4>, List<Rect>)>[
+        ('product underflows', [scale(1e-200, 1e-200)], []),
+        (
+          'product underflows across nested scales',
+          [scale(1e-160, 1e-160), scale(1e-160, 1e-160)],
+          [],
+        ),
+        ('product overflows', [scale(1e300, 1e10)], []),
+        ('product overflows across nested scales', [scale(1e200, 1), scale(1, 1e200)], []),
+        ('tiny product', [scale(1e-150, 1e-150)], [_ltrb(0, 0, 20 * 1e-150, 20 * 1e-150)]),
+        // Clipped on the right to the 800x600 stack, which hit tests within bounds.
+        ('huge and tiny scales', [scale(1e300, 1e-300)], [_ltrb(0, 0, 800, 20 * 1e-300)]),
+      ];
+
+      for (final (String description, List<Matrix4> scales, List<Rect> expectedRects) in cases) {
+        RenderBox claim = _hitTarget();
+        for (final Matrix4 transform in scales.reversed) {
+          claim = RenderTransform(transform: transform, child: claim);
+        }
+        expect(
+          regionsFor(_pvStack(1, [_at(_ltwh(0, 0, 20, 20), claim)])),
+          _oneGroup(1, expectedRects, scale: 2.0),
+          reason: description,
+        );
+      }
+    });
   });
 
   group('claim rules', () {
@@ -1806,11 +2020,12 @@ void main() {
       );
 
       // Absorbing AbsorbPointer over PV2/sole PV claims post-order; clipped/translated claims own bounds.
+      // The barrier subsumes [absorber] via containment deduplication.
       expect(
         regionsFor(_pvStack(1, [_at(absorber, absorbingOver(2)), _targetAt(barrier)])),
         _payload({
           1: [],
-          2: [absorber, barrier],
+          2: [barrier],
         }),
       );
       expect(regionsFor(_stack([_at(absorber, absorbingOver(3))])), _oneGroup(3, [absorber]));
@@ -2307,13 +2522,14 @@ void main() {
         visitChildrenInPaintOrder(sliverPadding, visited.add);
         expect(visited, isEmpty);
 
-        // Scrolling back into view paints PV 1 and moves overlay onto PV 1's group.
+        // Scrolling back into view paints PV 1 and moves overlay onto PV 1's
+        // group, where the sliver's (0, 0, 400, 200) target subsumes it.
         viewport.offset = ViewportOffset.zero();
         expect(
           regionsAfterFrame(),
           _payload({
             0: [],
-            1: [_ltwh(0, 0, 400, 200), overlay],
+            1: [_ltwh(0, 0, 400, 200)],
           }),
         );
         visitChildrenInPaintOrder(sliverPadding, visited.add);
@@ -2465,13 +2681,14 @@ void main() {
       final RenderStack root = _pvStack(1, [_at(regionRect, mouseRegion)]);
       final cases = <(bool, HitTestBehavior, List<Rect>)>[
         (false, HitTestBehavior.opaque, [childRect]),
-        (true, HitTestBehavior.opaque, [regionRect, childRect]),
+        // regionRect subsumes childRect via containment deduplication.
+        (true, HitTestBehavior.opaque, [regionRect]),
         (false, HitTestBehavior.opaque, [childRect]),
         (true, HitTestBehavior.translucent, [childRect]),
         (true, HitTestBehavior.deferToChild, [childRect]),
         (false, HitTestBehavior.translucent, [childRect]),
         (false, HitTestBehavior.deferToChild, [childRect]),
-        (true, HitTestBehavior.opaque, [regionRect, childRect]),
+        (true, HitTestBehavior.opaque, [regionRect]),
       ];
       for (var i = 0; i < cases.length; i += 1) {
         final (bool opaque, HitTestBehavior behavior, List<Rect> claimed) = cases[i];
@@ -2615,7 +2832,8 @@ void main() {
             ),
             _payload({
               if (underPv1) 1: [if (before) wrapperRect],
-              2: [if (childClaims) childRect, if (after) wrapperRect],
+              // When [after] is true, [wrapperRect] subsumes [childRect].
+              2: [if (childClaims && !after) childRect, if (after) wrapperRect],
             }),
             reason: '$desc (over PV1: $underPv1)',
           );
@@ -2624,9 +2842,8 @@ void main() {
 
       // Nested post-order claims land in paint order on the last PV painted
       // before each post-order claim (suppressed inner absorber claims nothing).
+      // In group 4, fgRect subsumes the inner absorber and hit-target claims.
       final Rect fgRect = _ltwh(50, 50, 300, 300);
-      final Rect absRect = _ltwh(100, 100, 100, 100);
-      final Rect targetRect = _ltwh(250, 250, 50, 50);
       final Rect siblingRect = _ltwh(360, 0, 40, 40);
       expect(
         regionsFor(
@@ -2657,7 +2874,7 @@ void main() {
           1: [],
           2: [],
           3: [],
-          4: [absRect, targetRect, fgRect],
+          4: [fgRect],
           5: [siblingRect],
         }),
       );
@@ -2831,6 +3048,8 @@ void main() {
 
       // Post-order claims restore their own transform and hit clip (not a
       // descendant's), and a box's own region is clipped only by ancestors.
+      // Group 2 receives [fgRect], which subsumes the child claim at
+      // (120, 120, 140, 140).
       binding.renderView.configuration = _viewConfiguration();
       final Rect fgRect = _ltwh(20, 20, 160, 160);
       expect(
@@ -2869,7 +3088,7 @@ void main() {
         ),
         _payload({
           1: [],
-          2: [_ltrb(120, 120, 140, 140), fgRect],
+          2: [fgRect],
           3: [_ltrb(225, 225, 350, 350)],
         }),
       );
@@ -3150,6 +3369,879 @@ void main() {
           3: [_ltwh(2, 2, 6, 6)],
         }),
       );
+    });
+  });
+
+  group('performance optimizations', () {
+    RenderBox scaled(double sx, double sy, RenderBox child, {Alignment? alignment}) =>
+        RenderTransform(
+          transform: Matrix4.diagonal3Values(sx, sy, 1),
+          alignment: alignment,
+          child: child,
+        );
+
+    List<Float64List?> captureAttachedRegions() {
+      final attached = <Float64List?>[];
+      debugAttachHitTestRegionsToSceneOverride = (ui.Scene scene, Float64List? regions) {
+        attached.add(regions);
+      };
+      addTearDown(() => debugAttachHitTestRegionsToSceneOverride = null);
+      return attached;
+    }
+
+    // Lays out [root], verifies `computeHitTestRegions` produces the exact same
+    // payload with `enableEarlyStop: true` and `false` (and matches [expected]
+    // if given), and checks per-box visit counts for both runs.
+    void expectEarlyStopParity(
+      RenderBox root, {
+      Object? expected,
+      Map<_CountingHitTestBox, int> earlyCounts = const {},
+      Map<_CountingHitTestBox, int> fullCounts = const {},
+      bool useRenderView = false,
+      String? reason,
+    }) {
+      layout(root, phase: EnginePhase.composite);
+      final RenderObject walkRoot = useRenderView ? binding.renderView : root;
+      final counters = <_CountingHitTestBox>{...earlyCounts.keys, ...fullCounts.keys};
+      for (final box in counters) {
+        box.visitCount = 0;
+      }
+      final Float64List? withEarlyStop = computeHitTestRegions(walkRoot);
+      if (expected != null) {
+        expect(withEarlyStop, expected, reason: reason);
+      }
+      for (final MapEntry(:key, :value) in earlyCounts.entries) {
+        expect(key.visitCount, value, reason: reason);
+      }
+      for (final box in counters) {
+        box.visitCount = 0;
+      }
+      final Float64List? withoutEarlyStop = computeHitTestRegions(walkRoot, enableEarlyStop: false);
+      expect(withEarlyStop, equals(withoutEarlyStop), reason: reason);
+      for (final MapEntry(:key, :value) in fullCounts.entries) {
+        expect(key.visitCount, value, reason: reason);
+      }
+    }
+
+    test('debugIsSimple2dScaleTranslate accepts only positive finite 2D scales with finite '
+        'translations', () {
+      Matrix4 withEntry(int index, double value) => Matrix4.identity()..storage[index] = value;
+
+      final cases = <(String, Matrix4, bool)>[
+        ('identity', Matrix4.identity(), true),
+        ('translation', Matrix4.translationValues(12.5, -30, 0), true),
+        (
+          'device pixel ratio scale then translation',
+          Matrix4.translationValues(5, 7, 0)..multiply(Matrix4.diagonal3Values(2, 2, 1)),
+          true,
+        ),
+        ('non-uniform positive scale', Matrix4.diagonal3Values(3, 0.25, 1), true),
+        ('negative zero off-diagonal entry', withEntry(1, -0.0), true),
+        ('mirrored x scale', Matrix4.diagonal3Values(-1, 1, 1), false),
+        ('mirrored y scale', Matrix4.diagonal3Values(1, -1, 1), false),
+        (
+          'mirrored x scale with translation',
+          Matrix4.translationValues(100, 0, 0)..multiply(Matrix4.diagonal3Values(-2, 2, 1)),
+          false,
+        ),
+        ('zero x scale', Matrix4.diagonal3Values(0, 1, 1), false),
+        ('zero y scale', Matrix4.diagonal3Values(1, 0, 1), false),
+        ('NaN x scale', withEntry(0, double.nan), false),
+        ('infinite x scale', withEntry(0, double.infinity), false),
+        ('NaN y scale', withEntry(5, double.nan), false),
+        ('infinite y scale', withEntry(5, double.infinity), false),
+        ('NaN x translation', withEntry(12, double.nan), false),
+        ('infinite x translation', Matrix4.translationValues(double.infinity, 0, 0), false),
+        ('NaN y translation', withEntry(13, double.nan), false),
+        (
+          'negative infinite y translation',
+          Matrix4.translationValues(0, double.negativeInfinity, 0),
+          false,
+        ),
+        ('z scale', Matrix4.diagonal3Values(1, 1, 2), false),
+        ('zero z scale', Matrix4.diagonal3Values(1, 1, 0), false),
+        ('z translation', Matrix4.translationValues(0, 0, 3), false),
+        ('rotation', Matrix4.rotationZ(0.5), false),
+        ('w scale', withEntry(15, 2), false),
+        ('NaN off-diagonal entry', withEntry(1, double.nan), false),
+        // Every other entry (shear, rotation, z mixing and perspective) must be zero.
+        for (final int index in [1, 2, 3, 4, 6, 7, 8, 9, 11, 14])
+          ('storage[$index] non-zero', withEntry(index, 0.001), false),
+      ];
+
+      for (final (String description, Matrix4 transform, bool expected) in cases) {
+        expect(debugIsSimple2dScaleTranslate(transform), expected, reason: description);
+      }
+    });
+
+    test('deduplicates contained rects within a group in both forward and reverse order', () {
+      final Rect outer = _ltwh(10, 10, 130, 130);
+      final Rect inner = _ltwh(20, 20, 80, 80);
+      final Float64List expected = _oneGroup(1, [outer]);
+
+      // Forward containment (outer, inner, duplicate) and reverse containment (inner, outer)
+      // without covering the 500x500 platform view.
+      expect(
+        regionsFor(_pvStack(1, [_targetAt(outer), _targetAt(inner), _targetAt(outer)], size: 500)),
+        expected,
+      );
+      expect(regionsFor(_pvStack(1, [_targetAt(inner), _targetAt(outer)], size: 500)), expected);
+    });
+
+    test('reuses cached Float64List when unchanged and allocates fresh ones on change or '
+        'platform-view re-attachment', () {
+      final List<Float64List?> attached = captureAttachedRegions();
+      final Rect initialRect = _ltwh(10, 20, 100, 50);
+      final Rect movedRect = _ltwh(30, 20, 100, 50);
+      final RenderBox pvPositioned = _pvAt(_ltwh(0, 0, 300, 300), 1);
+      final RenderBox overlay = _targetAt(initialRect);
+      final RenderStack stack = _stack([pvPositioned, overlay]);
+      final PipelineOwner owner = createViewOwner(stack, onRender: (_) {});
+
+      // Frame 1: initial payload is computed, cached, and attached.
+      compositeOwner(owner);
+      final Float64List? frame1 = attached.single;
+      expect(frame1, _oneGroup(1, [initialRect]));
+      expect(debugLastHitTestRegionsFor(owner), same(frame1));
+
+      // Frame 2: unchanged payload reuses the exact same Float64List reference.
+      compositeOwner(owner);
+      expect(attached, hasLength(2));
+      expect(attached.last, same(frame1));
+      expect(debugLastHitTestRegionsFor(owner), same(frame1));
+
+      // Frame 3: moving the overlay produces a fresh Float64List.
+      moveInStack(overlay, stack, 30, 20);
+      compositeOwner(owner);
+      final Float64List? frame3 = attached.last;
+      expect(frame3, isNot(same(frame1)));
+      expect(frame3, _oneGroup(1, [movedRect]));
+      expect(debugLastHitTestRegionsFor(owner), same(frame3));
+
+      // Frame 4: removing the platform view clears the cache and attaches null.
+      stack.remove(pvPositioned);
+      compositeOwner(owner);
+      expect(attached.last, isNull);
+      expect(debugLastHitTestRegionsFor(owner), isNull);
+
+      // Frame 5: re-attaching the platform view computes a fresh Float64List
+      // rather than reusing the cleared cache.
+      stack.insert(pvPositioned);
+      compositeOwner(owner);
+      expect(attached.last, isNot(same(frame3)));
+      expect(attached.last, _oneGroup(1, [movedRect]));
+      expect(debugLastHitTestRegionsFor(owner), same(attached.last));
+    });
+
+    test(
+      'skips visiting hit-test regions in clipped subtrees that miss all earlier platform views',
+      () {
+        final nestedTarget1 = _CountingHitTestBox();
+        final nestedTarget2 = _CountingHitTestBox();
+        final hitClipMissedTarget = _CountingHitTestBox();
+        expectEarlyStopParity(
+          _stack([
+            _pvAt(_ltwh(0, 0, 100, 100), 1),
+            _at(
+              _ltwh(0, 0, 400, 400),
+              _TestClipRectBox(
+                clipRect: _ltwh(200, 200, 100, 100),
+                child: _stack([
+                  _at(_ltwh(210, 210, 50, 50), nestedTarget1),
+                  _at(_ltwh(220, 220, 40, 40), nestedTarget2),
+                ]),
+              ),
+            ),
+            _at(_ltwh(200, 0, 100, 100), RenderProxyBox(hitClipMissedTarget)),
+          ]),
+          expected: _oneGroup(1, []),
+          earlyCounts: {nestedTarget1: 0, nestedTarget2: 0, hitClipMissedTarget: 0},
+          fullCounts: {nestedTarget1: 1, nestedTarget2: 1, hitClipMissedTarget: 1},
+        );
+
+        // A second platform view inside the clipped subtree still starts a group:
+        // pre-PV2 claims stay skipped, while post-PV2 claims are visited.
+        final beforePv2 = _CountingHitTestBox();
+        final afterPv2 = _CountingHitTestBox();
+        expectEarlyStopParity(
+          _stack([
+            _pvAt(_ltwh(0, 0, 100, 100), 1),
+            _at(
+              _ltwh(0, 0, 400, 400),
+              _TestClipRectBox(
+                clipRect: _ltwh(200, 200, 100, 100),
+                child: _stack([
+                  _at(_ltwh(210, 210, 50, 50), beforePv2),
+                  _pvAt(_ltwh(210, 210, 50, 50), 2),
+                  _at(_ltwh(220, 220, 30, 30), afterPv2),
+                ]),
+              ),
+            ),
+          ]),
+          expected: _payload({
+            1: [],
+            2: [_ltwh(220, 220, 30, 30)],
+          }),
+          earlyCounts: {beforePv2: 0, afterPv2: 1},
+          fullCounts: {beforePv2: 1, afterPv2: 1},
+        );
+      },
+    );
+
+    test('stops visiting hit-test regions after full cover of all earlier platform views until '
+        'the next platform view, matching enableEarlyStop: false', () {
+      // Single PV full cover skips later targets.
+      final afterSingleCover = _CountingHitTestBox();
+      expectEarlyStopParity(
+        _stack([
+          _pvAt(_ltwh(50, 50, 100, 100), 1),
+          _targetAt(_ltwh(60, 60, 30, 30)),
+          _targetAt(_ltwh(0, 0, 200, 200)),
+          _at(_ltwh(60, 60, 20, 20), afterSingleCover),
+        ]),
+        earlyCounts: {afterSingleCover: 0},
+        fullCounts: {afterSingleCover: 1},
+      );
+
+      // A later PV resets early-stop: targets before PV2 stay skipped, targets after PV2 run.
+      final skippedInGroup1 = _CountingHitTestBox();
+      final visitedInGroup2 = _CountingHitTestBox();
+      expectEarlyStopParity(
+        _stack([
+          _pvAt(_ltwh(50, 50, 100, 100), 1),
+          _targetAt(_ltwh(55, 55, 25, 25)),
+          _targetAt(_ltwh(0, 0, 200, 200)),
+          _at(_ltwh(60, 60, 20, 20), skippedInGroup1),
+          _pvAt(_ltwh(50, 50, 100, 100), 2),
+          _at(_ltwh(70, 70, 30, 30), visitedInGroup2),
+        ]),
+        earlyCounts: {skippedInGroup1: 0, visitedInGroup2: 1},
+        fullCounts: {skippedInGroup1: 1, visitedInGroup2: 1},
+      );
+
+      // Covering only PV1 does not trigger early-stop while PV2 remains uncovered;
+      // covering both PV1 and PV2 skips subsequent targets.
+      final overPv2 = _CountingHitTestBox();
+      final afterBothCovered = _CountingHitTestBox();
+      expectEarlyStopParity(
+        _stack([
+          _pvAt(_ltwh(0, 0, 100, 100), 1),
+          _pvAt(_ltwh(0, 200, 100, 100), 2),
+          _targetAt(_ltwh(0, 0, 120, 120)),
+          _at(_ltwh(10, 210, 40, 40), overPv2),
+          _targetAt(_ltwh(0, 0, 200, 350)),
+          _at(_ltwh(20, 20, 30, 30), afterBothCovered),
+        ]),
+        earlyCounts: {overPv2: 1, afterBothCovered: 0},
+        fullCounts: {overPv2: 1, afterBothCovered: 1},
+      );
+
+      // Clipped and translated+scaled parity cases.
+      expectEarlyStopParity(
+        _stack([
+          _pvAt(_ltwh(50, 50, 100, 100), 1),
+          _at(_ltwh(25, 25, 200, 200), RenderClipRect(child: _hitTarget())),
+          _at(_ltwh(60, 60, 40, 40), RenderClipRect(child: _hitTarget())),
+        ]),
+      );
+      expectEarlyStopParity(
+        _stack([
+          _pvAt(_ltwh(40, 40, 100, 100), 1),
+          _at(_ltwh(0, 0, 200, 200), _translated(20, 20, scaled(2, 2, _hitTarget()))),
+          _targetAt(_ltwh(50, 50, 30, 30)),
+        ]),
+      );
+    });
+
+    test('under a fractional device pixel ratio, a scaled claim covering a mirrored platform view '
+        'stops the walk early and matches enableEarlyStop: false', () {
+      binding.renderView.configuration = _viewConfiguration(devicePixelRatio: 1.1);
+      final coveredInGroup1 = _CountingHitTestBox();
+      final visitedInGroup2 = _CountingHitTestBox();
+
+      expectEarlyStopParity(
+        _stack([
+          _at(
+            _ltwh(100, 100, 200, 100),
+            scaled(-1, 1, _platformView(1), alignment: Alignment.center),
+          ),
+          // Scaled by 2 from (50, 50) to (50, 50, 350, 250), covering PV1.
+          _at(_ltwh(50, 50, 150, 100), scaled(2, 2, _hitTarget())),
+          _at(_ltwh(120, 120, 20, 20), scaled(1, -1, coveredInGroup1, alignment: Alignment.center)),
+          // Scaled by 0.5 about its center to (425, 125, 475, 175).
+          _at(
+            _ltwh(400, 100, 100, 100),
+            scaled(0.5, 0.5, _platformView(2), alignment: Alignment.center),
+          ),
+          // Mirrored about center then origin -> moves right to (420, 90, 460, 130).
+          _at(
+            _ltwh(380, 90, 40, 40),
+            scaled(-1, 1, scaled(-1, 1, _hitTarget()), alignment: Alignment.center),
+          ),
+          _at(_ltwh(430, 130, 10, 10), visitedInGroup2),
+        ]),
+        useRenderView: true,
+        expected: _payloadCloseTo({
+          1: [_ltrb(50, 50, 350, 250)],
+          2: [_ltrb(420, 90, 460, 130), _ltrb(430, 130, 440, 140)],
+        }, scale: 1.1),
+        earlyCounts: {coveredInGroup1: 0, visitedInGroup2: 1},
+        fullCounts: {coveredInGroup1: 1, visitedInGroup2: 1},
+      );
+    });
+
+    test('clip-miss pruning and containment deduplication compare transformed bounds, not local '
+        'bounds', () {
+      binding.renderView.configuration = _viewConfiguration(devicePixelRatio: 2.0);
+      final insideShrunkClip = _CountingHitTestBox();
+      final insideGrownClip = _CountingHitTestBox();
+      expectEarlyStopParity(
+        _stack([
+          _pvAt(_ltwh(150, 150, 100, 100), 1),
+          // 200x200 scaled by 0.5 -> (0, 0, 100, 100), misses PV1.
+          _at(_ltwh(0, 0, 200, 200), scaled(0.5, 0.5, RenderClipRect(child: insideShrunkClip))),
+          // 100x100 scaled by 2 -> (0, 0, 200, 200), overlaps PV1.
+          _at(_ltwh(0, 0, 100, 100), scaled(2, 2, RenderClipRect(child: insideGrownClip))),
+        ]),
+        useRenderView: true,
+        expected: _oneGroup(1, [_ltrb(0, 0, 200, 200)], scale: 2.0),
+        earlyCounts: {insideShrunkClip: 0, insideGrownClip: 1},
+        fullCounts: {insideShrunkClip: 1, insideGrownClip: 1},
+      );
+
+      // Local sizes reverse transformed containment order: 180*0.5 < 100 < 60*2 > 200*0.5.
+      expect(
+        regionsFor(
+          _pvStack(1, [
+            _at(_ltwh(20, 20, 180, 180), scaled(0.5, 0.5, _hitTarget())),
+            _targetAt(_ltwh(10, 10, 100, 100)),
+            _at(_ltwh(0, 0, 60, 60), scaled(2, 2, _hitTarget())),
+            _at(_ltwh(5, 5, 200, 200), scaled(0.5, 0.5, _hitTarget())),
+            _at(_ltwh(200, 200, 20, 40), scaled(2, 0.5, _hitTarget())),
+          ]),
+        ),
+        _oneGroup(1, [_ltrb(0, 0, 120, 120), _ltrb(200, 200, 240, 220)], scale: 2.0),
+      );
+    });
+
+    test('absorbing RenderAbsorbPointer still skips its subtree during early-stop and clip-miss, '
+        'and still claims post-order over child platform views', () {
+      final insideEarlyStopped = _CountingHitTestBox();
+      final insideClipMissed = _CountingHitTestBox();
+      expectEarlyStopParity(
+        _stack([
+          _pvAt(_ltwh(50, 50, 100, 100), 1),
+          _targetAt(_ltwh(0, 0, 200, 200)), // full cover of PV1
+          _at(
+            _ltwh(50, 50, 100, 100),
+            RenderAbsorbPointer(
+              child: _stack([
+                _pvAt(_ltwh(0, 0, 100, 100), 2),
+                _at(_ltwh(10, 10, 20, 20), insideEarlyStopped),
+              ]),
+            ),
+          ),
+          _at(
+            _ltwh(0, 0, 400, 400),
+            _TestClipRectBox(
+              clipRect: _ltwh(250, 250, 100, 100),
+              child: RenderAbsorbPointer(
+                child: _stack([
+                  _pvAt(_ltwh(260, 260, 50, 50), 3),
+                  _at(_ltwh(270, 270, 20, 20), insideClipMissed),
+                ]),
+              ),
+            ),
+          ),
+        ]),
+        expected: _payload({
+          1: [_ltwh(0, 0, 200, 200)],
+          2: [_ltwh(50, 50, 100, 100)],
+          3: [_ltwh(250, 250, 100, 100)],
+        }),
+        earlyCounts: {insideEarlyStopped: 0, insideClipMissed: 0},
+        fullCounts: {insideEarlyStopped: 0, insideClipMissed: 0},
+      );
+    });
+
+    test('non-finite, perspective-folded, overflowing, and NaN claims or clips preserve parity '
+        'with enableEarlyStop: false', () {
+      binding.renderView.configuration = _viewConfiguration(devicePixelRatio: 2.0);
+
+      // 1. Non-finite transformed claim must not mark own bounds claimed or skip child targets.
+      final Rect childRect = _ltwh(10, 10, 40, 40);
+      final nonFiniteClaimContainer = RenderProxyBox(_stack([_targetAt(childRect)]));
+      registerHitTestRegionVisitor(nonFiniteClaimContainer, (HitTestRegionVisitor visitor) {
+        visitor(_ltrb(0, 0, 1e308, 100));
+      });
+      final RenderStack nonFiniteClaimRoot = _stack([
+        _pvAt(_ltwh(0, 0, 200, 200), 1),
+        _at(_ltwh(0, 0, 100, 100), nonFiniteClaimContainer),
+      ]);
+      registerHitTestRegionOutsideBoundsFilter(nonFiniteClaimRoot, () => true);
+      expectEarlyStopParity(
+        nonFiniteClaimRoot,
+        useRenderView: true,
+        expected: _oneGroup(1, [childRect], scale: 2.0),
+        reason: 'non-finite transformed claim',
+      );
+
+      // 2. Non-finite paint clips (infinite edge or DPR overflow) must not prune finite children.
+      for (final (String desc, Rect clipRect) in [
+        ('single-axis infinite local clip', _ltrb(0, 0, double.infinity, 40)),
+        ('finite local clip overflowing under DPR', _ltrb(0, 0, 1e308, 40)),
+      ]) {
+        final clipBox = _TestClipRectBox(
+          clipRect: clipRect,
+          child: _stack([_targetAt(_ltwh(10, 10, 40, 50))]),
+        );
+        registerHitTestRegionOutsideBoundsFilter(clipBox, () => true);
+        final RenderStack root = _stack([
+          _pvAt(_ltwh(0, 0, 200, 200), 1),
+          _at(_ltwh(0, 0, 100, 100), clipBox),
+        ]);
+        registerHitTestRegionOutsideBoundsFilter(root, () => true);
+        expectEarlyStopParity(
+          root,
+          useRenderView: true,
+          expected: _oneGroup(1, [_ltrb(10, 10, 50, 40)], scale: 2.0),
+          reason: desc,
+        );
+      }
+
+      // 3. Overflowing descendant clip or self-bounds claim must not skip finite rescaled children.
+      final double huge = math.pow(2.0, 1020).toDouble();
+      final double tiny = math.pow(2.0, -1020).toDouble();
+      for (final (String label, RenderBox Function(RenderBox) wrap) in [
+        ('non-claiming proxy box', (RenderBox c) => RenderProxyBox(c)),
+        (
+          'opaque self-claiming listener',
+          (RenderBox c) => RenderPointerListener(behavior: HitTestBehavior.opaque, child: c),
+        ),
+      ]) {
+        final RenderStack root = _stack([
+          _pvAt(_ltwh(0, 0, 200, 200), 1),
+          _at(_ltwh(0, 0, 20, 20), scaled(huge, tiny, wrap(scaled(tiny, huge, _hitTarget())))),
+        ]);
+        registerHitTestRegionOutsideBoundsFilter(root, () => true);
+        expectEarlyStopParity(
+          root,
+          useRenderView: true,
+          expected: _oneGroup(1, [_ltrb(0, 0, 20, 20 * tiny)], scale: 2.0),
+          reason: label,
+        );
+      }
+
+      // 4. NaN paint clips drop finite overlapping child targets without hiding unclipped siblings.
+      final Rect siblingRect = _ltwh(120, 10, 40, 40);
+      for (final (String clipLabel, Rect clipRect) in [
+        ('NaN right', _ltrb(0, 0, double.nan, 40)),
+        ('NaN left', _ltrb(double.nan, 0, 40, 40)),
+      ]) {
+        for (final (String tLabel, Matrix4 transform) in [
+          ('identity', Matrix4.identity()),
+          ('rotated', Matrix4.rotationZ(math.pi / 4)),
+          ('perspective', Matrix4.identity()..setEntry(3, 0, 0.01)),
+        ]) {
+          final clipBox = _TestClipRectBox(
+            clipRect: clipRect,
+            child: _stack([_targetAt(_ltwh(10, 10, 40, 40))]),
+          );
+          registerHitTestRegionOutsideBoundsFilter(clipBox, () => true);
+          final RenderStack root = _stack([
+            _pvAt(_ltwh(0, 0, 200, 200), 1),
+            _at(_ltwh(0, 0, 100, 100), RenderTransform(transform: transform, child: clipBox)),
+            _targetAt(siblingRect),
+          ]);
+          registerHitTestRegionOutsideBoundsFilter(root, () => true);
+          expectEarlyStopParity(
+            root,
+            useRenderView: true,
+            expected: _oneGroup(1, [siblingRect], scale: 2.0),
+            reason: '$clipLabel ($tLabel)',
+          );
+        }
+      }
+
+      // 5. Perspective-folded claim crossing w = 0 must not mark own bounds claimed or skip child.
+      binding.renderView.configuration = _viewConfiguration();
+      final perspective = Matrix4.identity()..setEntry(3, 0, -0.01);
+      final perspectiveContainer = RenderProxyBox(_stack([_targetAt(_ltwh(0, 0, 50, 25))]));
+      registerHitTestRegionVisitor(perspectiveContainer, (HitTestRegionVisitor visitor) {
+        visitor(_ltwh(0, 0, 200, 50));
+      });
+      expectEarlyStopParity(
+        _stack([
+          _pvAt(_ltrb(100, 50, 400, 250), 1),
+          _at(
+            _ltwh(250, 100, 50, 50),
+            RenderTransform(transform: perspective, child: perspectiveContainer),
+          ),
+        ]),
+        useRenderView: true,
+        expected: _oneGroup(1, [_ltrb(50, 50, 250, 150), _ltrb(250, 100, 350, 150)]),
+        reason: 'perspective-folded claim',
+      );
+    });
+
+    test('an unregistered hit-testable transparent platform view neither skips later platform '
+        'views nor overflows the visited count', () {
+      final Rect pv2Claim = _ltwh(210, 10, 40, 40);
+      for (final (String label, Rect pv1Claim) in [
+        ('full cover over PV1', _ltwh(0, 0, 100, 100)),
+        ('partial claim over PV1', _ltwh(10, 10, 40, 40)),
+      ]) {
+        final RenderStack root = _stack([
+          _at(
+            _ltwh(0, 0, 100, 100),
+            _HitTestableTransparentPlatformViewRenderBox(controller: FakePlatformViewController(1)),
+          ),
+          _targetAt(pv1Claim),
+          _pvAt(_ltwh(200, 0, 100, 100), 2),
+          _targetAt(pv2Claim),
+        ]);
+        expectEarlyStopParity(
+          root,
+          useRenderView: true,
+          expected: _payload({
+            1: [pv1Claim],
+            2: [pv2Claim],
+          }),
+          reason: label,
+        );
+        expect(attachedPlatformViewsFor(binding.rootPipelineOwner), hasLength(1), reason: label);
+      }
+    });
+
+    test('a rotated or mirrored claim containing transformed own bounds skips child targets', () {
+      final Rect siblingRect = _ltwh(300, 300, 40, 40);
+      for (final (String label, Matrix4 transform, Rect expectedClaim) in [
+        ('mirrored', Matrix4.diagonal3Values(-1, 1, 1), _ltrb(40, 90, 110, 160)),
+        (
+          'rotated',
+          Matrix4.rotationZ(math.pi / 4),
+          _ltrb(
+            100 - 35 * math.sqrt2,
+            100 - 10 * math.sqrt2,
+            100 + 35 * math.sqrt2,
+            100 + 60 * math.sqrt2,
+          ),
+        ),
+      ]) {
+        final childTarget = _CountingHitTestBox();
+        final siblingTarget = _CountingHitTestBox();
+        final container = RenderProxyBox(_stack([_at(_ltwh(10, 10, 20, 20), childTarget)]));
+        registerHitTestRegionVisitor(container, (HitTestRegionVisitor visitor) {
+          visitor(_ltrb(-10, -10, 60, 60));
+        });
+        expectEarlyStopParity(
+          _pvStack(1, [
+            _at(_ltwh(100, 100, 50, 50), RenderTransform(transform: transform, child: container)),
+            _at(siblingRect, siblingTarget),
+          ]),
+          useRenderView: true,
+          expected: _payloadCloseTo({
+            1: [expectedClaim, siblingRect],
+          }),
+          earlyCounts: {childTarget: 0, siblingTarget: 1},
+          fullCounts: {childTarget: 1, siblingTarget: 1},
+          reason: label,
+        );
+      }
+    });
+
+    test('claiming container over a platform view still discovers nested platform views and their '
+        'controls', () {
+      final Rect containerRect = _ltwh(50, 50, 200, 200);
+      final Rect postPv2Rect = _ltwh(80, 170, 50, 40);
+      for (final (String label, Rect pv1Rect) in [
+        ('partial cover of PV1', _ltwh(0, 0, 400, 400)),
+        ('full cover of PV1', _ltwh(60, 60, 100, 100)),
+      ]) {
+        final prePv2Control = _CountingHitTestBox();
+        final postPv2Control = _CountingHitTestBox();
+        expectEarlyStopParity(
+          _stack([
+            _pvAt(pv1Rect, 1),
+            _at(
+              containerRect,
+              RenderPointerListener(
+                behavior: HitTestBehavior.opaque,
+                child: _stack([
+                  _at(_ltwh(10, 10, 40, 40), prePv2Control),
+                  _pvAt(_ltwh(20, 60, 150, 120), 2),
+                  _at(_ltwh(30, 120, 50, 40), postPv2Control),
+                ]),
+              ),
+            ),
+          ]),
+          expected: _payload({
+            1: [containerRect],
+            2: [postPv2Rect],
+          }),
+          earlyCounts: {prePv2Control: 0, postPv2Control: 1},
+          fullCounts: {prePv2Control: 1, postPv2Control: 1},
+          reason: label,
+        );
+      }
+    });
+
+    test('post-order hit-test regions such as RenderCustomPaint.foregroundPainter still run under '
+        'early-stop', () {
+      // 1. Pre-order owns bounds (skipping child targets), yet post-order runs,
+      // including custom post-order regions extending beyond own bounds.
+      final painter1 = _CountingHitTestPainter();
+      final fg1 = _CountingHitTestPainter();
+      final cpChild = _CountingHitTestBox();
+      final extendingChild = _CountingHitTestBox();
+      final extendingBox = RenderPointerListener(
+        behavior: HitTestBehavior.opaque,
+        child: _stack([_at(_ltwh(10, 10, 40, 40), extendingChild)]),
+      );
+      registerPostOrderHitTestRegionVisitor(extendingBox, (HitTestRegionVisitor visitor) {
+        visitor(_ltwh(-10, -10, 120, 120));
+      });
+      final RenderStack stack1 = _pvStack(1, [
+        _at(
+          _ltwh(50, 50, 100, 100),
+          RenderCustomPaint(
+            painter: painter1,
+            foregroundPainter: fg1,
+            child: _stack([_at(_ltwh(10, 10, 40, 40), cpChild)]),
+          ),
+        ),
+        _at(_ltwh(200, 50, 100, 100), extendingBox),
+      ]);
+      layout(stack1, phase: EnginePhase.composite);
+      for (final enableEarlyStop in [true, false]) {
+        painter1.calls = fg1.calls = cpChild.visitCount = extendingChild.visitCount = 0;
+        expect(
+          computeHitTestRegions(stack1, enableEarlyStop: enableEarlyStop),
+          _oneGroup(1, [_ltwh(50, 50, 100, 100), _ltwh(190, 40, 120, 120)]),
+        );
+        expect(painter1.calls, 1);
+        expect(fg1.calls, 1);
+        expect(cpChild.visitCount, enableEarlyStop ? 0 : 1);
+        expect(extendingChild.visitCount, enableEarlyStop ? 0 : 1);
+      }
+
+      // 2. RenderCustomPaint(painter + foregroundPainter) wrapping PV2 over PV1
+      // still discovers PV2 and claims over it via foregroundPainter.
+      final painter2 = _CountingHitTestPainter();
+      final fg2 = _CountingHitTestPainter();
+      final beforePv2Child = _CountingHitTestBox();
+      final RenderStack stack2 = _pvStack(1, [
+        _at(
+          _ltwh(50, 50, 200, 200),
+          RenderCustomPaint(
+            painter: painter2,
+            foregroundPainter: fg2,
+            child: _stack([
+              _at(_ltwh(10, 10, 40, 40), beforePv2Child),
+              _pvAt(_ltwh(20, 60, 120, 100), 2),
+            ]),
+          ),
+        ),
+      ]);
+      layout(stack2, phase: EnginePhase.composite);
+      for (final enableEarlyStop in [true, false]) {
+        painter2.calls = fg2.calls = beforePv2Child.visitCount = 0;
+        expect(
+          computeHitTestRegions(stack2, enableEarlyStop: enableEarlyStop),
+          _payload({
+            1: [_ltwh(50, 50, 200, 200)],
+            2: [_ltwh(50, 50, 200, 200)],
+          }),
+        );
+        expect(painter2.calls, 1);
+        expect(fg2.calls, 1);
+        expect(beforePv2Child.visitCount, enableEarlyStop ? 0 : 1);
+      }
+
+      // 3. RenderCustomPaint(foregroundPainter) wrapping PV2 inside a claiming
+      // container over PV1 still discovers PV2 and claims over PV2.
+      final fg3 = _CountingHitTestPainter();
+      final RenderStack stack3 = _stack([
+        _pvAt(_ltwh(60, 60, 100, 100), 1),
+        _at(
+          _ltwh(50, 50, 200, 200),
+          RenderPointerListener(
+            behavior: HitTestBehavior.opaque,
+            child: _stack([
+              _at(
+                _ltwh(20, 20, 140, 140),
+                RenderCustomPaint(
+                  foregroundPainter: fg3,
+                  child: _stack([_pvAt(_ltwh(10, 10, 100, 100), 2)]),
+                ),
+              ),
+            ]),
+          ),
+        ),
+      ]);
+      layout(stack3, phase: EnginePhase.composite);
+      for (final enableEarlyStop in [true, false]) {
+        fg3.calls = 0;
+        expect(
+          computeHitTestRegions(stack3, enableEarlyStop: enableEarlyStop),
+          _payload({
+            1: [_ltwh(50, 50, 200, 200)],
+            2: [_ltwh(70, 70, 140, 140)],
+          }),
+        );
+        expect(fg3.calls, 1);
+      }
+    });
+
+    test('zero-size and clip-missed containers wrapping nested platform views match '
+        'enableEarlyStop: false', () {
+      // 1. Plain Size.zero container over PV1 wrapping overflowing PV2.
+      final prePv2 = _CountingHitTestBox();
+      final postPv2 = _CountingHitTestBox();
+      final outerOverPv2 = _CountingHitTestBox();
+      final Rect outerOverPv2Rect = _ltwh(60, 60, 40, 40);
+      expectEarlyStopParity(
+        _stack([
+          _pvAt(_ltwh(0, 0, 200, 200), 1),
+          _at(
+            _ltwh(50, 50, 0, 0),
+            _overflowBox(
+              150,
+              150,
+              _stack([
+                _at(_ltwh(0, 0, 80, 80), prePv2),
+                _pvAt(_ltwh(0, 0, 120, 120), 2),
+                _at(_ltwh(10, 10, 40, 40), postPv2),
+              ]),
+            ),
+          ),
+          _at(outerOverPv2Rect, outerOverPv2),
+        ]),
+        expected: _payload({
+          1: [],
+          2: [outerOverPv2Rect],
+        }),
+        earlyCounts: {prePv2: 0, postPv2: 0, outerOverPv2: 1},
+        fullCounts: {prePv2: 1, postPv2: 1, outerOverPv2: 1},
+      );
+
+      // 2. Zero-size container with custom pre-order full cover + post-order over PV2.
+      final claimingPrePv2 = _CountingHitTestBox();
+      final claimingPostPv2 = _CountingHitTestBox();
+      final RenderBox zeroClaimingContainer = _overflowBox(
+        150,
+        150,
+        _stack([
+          _at(_ltwh(0, 0, 80, 80), claimingPrePv2),
+          _pvAt(_ltwh(0, 0, 120, 120), 2),
+          _at(_ltwh(10, 10, 40, 40), claimingPostPv2),
+        ]),
+      );
+      registerHitTestRegionVisitor(zeroClaimingContainer, (HitTestRegionVisitor visitor) {
+        visitor(_ltwh(-50, -50, 200, 200));
+      });
+      registerPostOrderHitTestRegionVisitor(zeroClaimingContainer, (HitTestRegionVisitor visitor) {
+        visitor(_ltwh(0, 0, 60, 60));
+      });
+      expectEarlyStopParity(
+        _stack([_pvAt(_ltwh(0, 0, 200, 200), 1), _at(_ltwh(50, 50, 0, 0), zeroClaimingContainer)]),
+        expected: _payload({
+          1: [_ltwh(0, 0, 200, 200)],
+          2: [_ltwh(50, 50, 60, 60)],
+        }),
+        earlyCounts: {claimingPrePv2: 0, claimingPostPv2: 0},
+        fullCounts: {claimingPrePv2: 1, claimingPostPv2: 1},
+      );
+
+      // 3. Non-empty hit-clipped container missing PV1 re-checks clip-miss across
+      // sibling PVs: overflowing PV2 keeps claims skipped, PV3 inside re-enables them.
+      final beforePv2 = _CountingHitTestBox();
+      final betweenPv2AndPv3 = _CountingHitTestBox();
+      final afterPv3 = _CountingHitTestBox();
+      expectEarlyStopParity(
+        _stack([
+          _pvAt(_ltwh(0, 0, 100, 100), 1),
+          _at(
+            _ltwh(200, 200, 100, 100),
+            _stack([
+              _at(_ltwh(10, 10, 40, 40), beforePv2),
+              _at(_ltwh(0, 0, 100, 100), _translated(200, 0, _platformView(2))),
+              _at(_ltwh(10, 10, 40, 40), betweenPv2AndPv3),
+              _pvAt(_ltwh(10, 10, 50, 50), 3),
+              _at(_ltwh(15, 15, 30, 30), afterPv3),
+            ], clipBehavior: Clip.none),
+          ),
+        ]),
+        expected: _payload({
+          1: [],
+          2: [],
+          3: [_ltwh(215, 215, 30, 30)],
+        }),
+        earlyCounts: {beforePv2: 0, betweenPv2AndPv3: 0, afterPv3: 1},
+        fullCounts: {beforePv2: 1, betweenPv2AndPv3: 1, afterPv3: 1},
+      );
+    });
+
+    test('mutating platform view hitTestBehavior updates early-stop discovery and cached payload', () {
+      final List<Float64List?> attached = captureAttachedRegions();
+      final PlatformViewRenderBox pv1 = _platformView(1);
+      final PlatformViewRenderBox pv2 = _platformView(2);
+      final targetOverPv2 = _CountingHitTestBox();
+      final Rect pv1Cover = _ltwh(0, 0, 120, 120);
+      final Rect pv2TargetRect = _ltwh(210, 10, 40, 40);
+      final RenderStack stack = _stack([
+        _at(_ltwh(0, 0, 100, 100), pv1),
+        _targetAt(pv1Cover),
+        _at(_ltwh(200, 0, 100, 100), pv2),
+        _at(pv2TargetRect, targetOverPv2),
+      ]);
+      final PipelineOwner owner = createViewOwner(stack, onRender: (_) {});
+      final view = owner.rootNode! as RenderView;
+
+      Float64List? runFrame(int expectedVisits, Map<int, List<Rect>> expectedGroups) {
+        targetOverPv2.visitCount = 0;
+        compositeOwner(owner);
+        final Float64List? regions = attached.last;
+        expect(targetOverPv2.visitCount, expectedVisits);
+        expect(regions, _payload(expectedGroups));
+        targetOverPv2.visitCount = 0;
+        expect(computeHitTestRegions(view, enableEarlyStop: false), equals(regions));
+        expect(targetOverPv2.visitCount, 1);
+        return regions;
+      }
+
+      // Frame 1: both views opaque -> full cover of PV1 still discovers PV2.
+      final Float64List? frame1 = runFrame(1, {
+        1: [pv1Cover],
+        2: [pv2TargetRect],
+      });
+
+      // Frame 2: PV2 transparent -> full cover of PV1 prunes targetOverPv2 & allocates fresh list.
+      pv2.hitTestBehavior = PlatformViewHitTestBehavior.transparent;
+      final Float64List? frame2 = runFrame(0, {
+        1: [pv1Cover],
+      });
+      expect(frame2, isNot(same(frame1)));
+
+      // Frame 3: unchanged while PV2 is transparent -> reuses frame2 reference.
+      targetOverPv2.visitCount = 0;
+      compositeOwner(owner);
+      expect(attached.last, same(frame2));
+      expect(targetOverPv2.visitCount, 0);
+
+      // Frame 4: PV2 opaque again -> resumes discovery and allocates fresh list.
+      pv2.hitTestBehavior = PlatformViewHitTestBehavior.opaque;
+      final Float64List? frame4 = runFrame(1, {
+        1: [pv1Cover],
+        2: [pv2TargetRect],
+      });
+      expect(frame4, isNot(same(frame2)));
+
+      // Frame 5: PV1 transparent -> skips PV1 so cover box no longer early-stops before PV2.
+      pv1.hitTestBehavior = PlatformViewHitTestBehavior.transparent;
+      runFrame(1, {
+        2: [pv2TargetRect],
+      });
     });
   });
 }

@@ -3,6 +3,7 @@
 // found in the LICENSE file.
 
 import 'dart:async';
+import 'dart:js_interop';
 import 'dart:typed_data';
 
 import 'package:test/bootstrap/browser.dart';
@@ -369,6 +370,364 @@ Future<void> testMain() async {
         // Disposing the view's rendering state removes every proxy.
         renderer.debugClear();
         expect(_proxies(), isEmpty);
+      });
+
+      test('reuses <flt-hit-test-proxy> and child <div> elements across frames', () async {
+        // Frame 1: render with 2 rects and record the proxy and its 2 child <div> elements.
+        await renderDialogOverPlatformView();
+        final DomElement proxy = _singleProxy();
+        final List<DomElement> frame1Children = proxy.children.toList();
+        expect(frame1Children, hasLength(2));
+        final DomElement child0 = frame1Children[0];
+        final DomElement child1 = frame1Children[1];
+
+        // Frame 2: update with 2 different rect coordinates; proxy and both child <div>
+        // elements are mutated in-place rather than destroyed and recreated.
+        const rectA = ui.Rect.fromLTWH(10, 20, 120, 80);
+        const rectB = ui.Rect.fromLTWH(50, 60, 140, 90);
+        await _renderWithHitTestRegions(
+          _buildDialogScene(dpr),
+          _payload(<(int, List<ui.Rect>)>[
+            (_pv1, <ui.Rect>[rectA, rectB]),
+          ], dpr),
+        );
+        expect(_singleProxy(), proxy);
+        final List<DomElement> frame2Children = proxy.children.toList();
+        expect(frame2Children, hasLength(2));
+        expect(frame2Children[0], child0);
+        expect(frame2Children[1], child1);
+        _expectProxyRect(child0, rectA);
+        _expectProxyRect(child1, rectB);
+
+        // Frame 3: shrink to 1 rect; child0 remains attached.
+        await _renderWithHitTestRegions(
+          _buildDialogScene(dpr),
+          _payload(<(int, List<ui.Rect>)>[
+            (_pv1, <ui.Rect>[_dialogRect]),
+          ], dpr),
+        );
+        expect(_singleProxy(), proxy);
+        final List<DomElement> frame3Children = proxy.children.toList();
+        expect(frame3Children, hasLength(1));
+        expect(frame3Children.first, child0);
+        _expectProxyRect(child0, _dialogRect);
+
+        // Frame 4: grow back to 2 rects; child0 stays and child1 is reused from the pool.
+        await _renderWithHitTestRegions(
+          _buildDialogScene(dpr),
+          _payload(<(int, List<ui.Rect>)>[
+            (_pv1, <ui.Rect>[_barrierRect, _pv2Rect]),
+          ], dpr),
+        );
+        expect(_singleProxy(), proxy);
+        final List<DomElement> frame4Children = proxy.children.toList();
+        expect(frame4Children, hasLength(2));
+        expect(frame4Children[0], child0);
+        expect(frame4Children[1], child1);
+        _expectProxyRect(child0, _barrierRect);
+        _expectProxyRect(child1, _pv2Rect);
+      });
+
+      test('unchanged payload across frames causes zero DOM mutations', () async {
+        final Float64List initialPayload = _payload(<(int, List<ui.Rect>)>[
+          (_pv1, <ui.Rect>[_barrierRect, _dialogRect]),
+          (_pv2, <ui.Rect>[]),
+        ], dpr);
+        await _renderWithHitTestRegions(_buildDialogScene(dpr), initialPayload);
+        final DomElement proxy = _singleProxy();
+
+        final records = <_DomMutationRecord>[];
+        final _DomMutationObserver observer = _createDomMutationObserver(records);
+        addTearDown(() => observer.disconnect());
+        observer.observe(
+          sceneHost,
+          <String, Object>{'childList': true, 'attributes': true, 'subtree': true}.toJSAnyDeep,
+        );
+
+        // Web's Matrix4 lacks value equality, so _buildDialogScene's
+        // pushOffset(0, 0) recomposites platform view slots each frame and
+        // _applyMutators writes an unscaled then 1 / dpr scaled transform on
+        // <flt-platform-view-slot>, emitting style-attribute records at
+        // dpr != 1. Exclude only those unrelated slot attribute records while
+        // still asserting zero childList mutations anywhere under sceneHost and
+        // zero attribute mutations on proxies, their children, canvases, and
+        // host elements.
+        List<_DomMutationRecord> takeRelevantMutations() {
+          records.addAll(observer.takeRecords());
+          final List<_DomMutationRecord> relevant = records
+              .where(
+                (_DomMutationRecord record) =>
+                    record.type != 'attributes' ||
+                    record.target.tagName.toLowerCase() != 'flt-platform-view-slot',
+              )
+              .toList();
+          records.clear();
+          return relevant;
+        }
+
+        // Frame 2: reusing the identical Float64List reference -> zero DOM mutations.
+        await _renderWithHitTestRegions(_buildDialogScene(dpr), initialPayload);
+        expect(takeRelevantMutations(), isEmpty);
+        expect(_singleProxy(), proxy);
+
+        // Frame 3: new Float64List with the exact same double values -> zero DOM mutations.
+        await _renderWithHitTestRegions(
+          _buildDialogScene(dpr),
+          _payload(<(int, List<ui.Rect>)>[
+            (_pv1, <ui.Rect>[_barrierRect, _dialogRect]),
+            (_pv2, <ui.Rect>[]),
+          ], dpr),
+        );
+        expect(takeRelevantMutations(), isEmpty);
+        expect(_singleProxy(), proxy);
+
+        // Frame 4: updating the second rect in-place mutates only style attributes,
+        // without any childList (node removal/addition) mutations on sceneHost.
+        await _renderWithHitTestRegions(
+          _buildDialogScene(dpr),
+          _payload(<(int, List<ui.Rect>)>[
+            (_pv1, <ui.Rect>[_barrierRect, _pv2Rect]),
+            (_pv2, <ui.Rect>[]),
+          ], dpr),
+        );
+        final List<_DomMutationRecord> updateMutations = takeRelevantMutations();
+        expect(
+          updateMutations.where((_DomMutationRecord record) => record.type == 'childList'),
+          isEmpty,
+        );
+        expect(
+          updateMutations.where((_DomMutationRecord record) => record.type == 'attributes'),
+          isNotEmpty,
+        );
+        expect(_singleProxy(), proxy);
+
+        // Merged rects from a missing view stay cached across frames with zero
+        // DOM mutations for both identical and distinct byte-equal payloads.
+        final Float64List mergedPayload = _payload(<(int, List<ui.Rect>)>[
+          (_pv1, <ui.Rect>[_dialogRect]),
+          (_pv2, <ui.Rect>[_cornerRect]),
+        ], dpr);
+        await _renderWithHitTestRegions(_buildDialogScene(dpr, includePv2: false), mergedPayload);
+        final DomElement mergedProxy = _singleProxy();
+        _expectProxyRects(mergedProxy, <ui.Rect>[_dialogRect, _cornerRect]);
+        takeRelevantMutations();
+
+        await _renderWithHitTestRegions(_buildDialogScene(dpr, includePv2: false), mergedPayload);
+        expect(takeRelevantMutations(), isEmpty);
+        expect(_singleProxy(), mergedProxy);
+
+        await _renderWithHitTestRegions(
+          _buildDialogScene(dpr, includePv2: false),
+          _payload(<(int, List<ui.Rect>)>[
+            (_pv1, <ui.Rect>[_dialogRect]),
+            (_pv2, <ui.Rect>[_cornerRect]),
+          ], dpr),
+        );
+        expect(takeRelevantMutations(), isEmpty);
+        expect(_singleProxy(), mergedProxy);
+      });
+
+      test(
+        'updates proxies when a platform view becomes known while reusing the same payload',
+        () async {
+          ui.Scene buildWithUnknownView() => _buildPlatformViewsScene(<(int, ui.Rect)>[
+            (_pv1, _pv1Rect),
+            (_unknownViewId, _pv2Rect),
+          ], dpr);
+
+          final Float64List payload = _payload(<(int, List<ui.Rect>)>[
+            (_pv1, <ui.Rect>[_barrierRect]),
+            (_unknownViewId, <ui.Rect>[_pv2Rect]),
+          ], dpr);
+
+          // Frame 1: _unknownViewId is not known yet, so its rects merge into _pv1's proxy.
+          await _renderWithHitTestRegions(buildWithUnknownView(), payload);
+          expect(_sceneChildren(), <String>['pv-$_pv1', 'proxy']);
+          _expectSingleProxyRects(<ui.Rect>[_barrierRect, _pv2Rect]);
+
+          // Frame 2: _unknownViewId becomes known while the exact same payload
+          // reference is reused; its proxy is now inserted separately.
+          await createPlatformView(_unknownViewId, _platformViewType);
+          await _renderWithHitTestRegions(buildWithUnknownView(), payload);
+          expect(_sceneChildren(), <String>['pv-$_pv1', 'proxy', 'pv-$_unknownViewId', 'proxy']);
+          final List<DomElement> proxies = _proxies();
+          _expectProxyRects(proxies[0], <ui.Rect>[_barrierRect]);
+          _expectProxyRects(proxies[1], <ui.Rect>[_pv2Rect]);
+
+          // Frame 3: _unknownViewId is disposed (knowsViewId: true -> false)
+          // while reusing the exact same payload reference; its rects re-merge
+          // into _pv1's proxy.
+          final DomElement unknownProxy = proxies[1];
+          await disposePlatformView(_unknownViewId);
+          await _renderWithHitTestRegions(buildWithUnknownView(), payload);
+          expect(_sceneChildren(), <String>['pv-$_pv1', 'proxy']);
+          expect(unknownProxy.isConnected, isFalse);
+          final DomElement remergedProxy = _singleProxy();
+          _expectProxyRects(remergedProxy, <ui.Rect>[_barrierRect, _pv2Rect]);
+
+          // Frame 4: devicePixelRatio changes while reusing the exact same
+          // payload reference; the proxy updates its transform without
+          // replacing its child <div> elements.
+          final List<DomElement> childrenBeforeDpr = remergedProxy.children.toList();
+          expect(childrenBeforeDpr, hasLength(2));
+          final double newDpr = 3 - dpr;
+          EngineFlutterDisplay.instance.debugOverrideDevicePixelRatio(newDpr);
+          await _renderWithHitTestRegions(buildWithUnknownView(), payload);
+          expect(_sceneChildren(), <String>['pv-$_pv1', 'proxy']);
+          expect(_singleProxy(), remergedProxy);
+          final List<DomElement> childrenAfterDpr = remergedProxy.children.toList();
+          expect(childrenAfterDpr, hasLength(2));
+          expect(childrenAfterDpr[0], childrenBeforeDpr[0]);
+          expect(childrenAfterDpr[1], childrenBeforeDpr[1]);
+          _expectProxyScale(remergedProxy, newDpr);
+          _expectProxyRects(remergedProxy, <ui.Rect>[
+            _scale(_barrierRect, dpr / newDpr),
+            _scale(_pv2Rect, dpr / newDpr),
+          ]);
+        },
+      );
+
+      test('reuses pooled <flt-hit-test-proxy> and child <div> elements across view removal and new view proxy creation', () async {
+        // Frame 1: render PV1 with 2 rects and capture its proxy and child <div> elements.
+        await renderDialogOverPlatformView();
+        final DomElement pv1Proxy = _singleProxy();
+        final List<DomElement> pv1Children = pv1Proxy.children.toList();
+        expect(pv1Children, hasLength(2));
+
+        // Frame 2: remove PV1 from the scene and clear regions so PV1's proxy and
+        // its 2 child <div> elements are released into the pools.
+        ui.Scene buildPv2OnlyScene() =>
+            _buildPlatformViewsScene(<(int, ui.Rect)>[(_pv2, _pv2Rect)], dpr);
+
+        await _renderWithHitTestRegions(buildPv2OnlyScene(), Float64List(0));
+        expect(_proxies(), isEmpty);
+
+        // Frame 3: render PV2 with 1 rect; the pooled <flt-hit-test-proxy> from PV1
+        // is reused for PV2 with only 1 pooled child <div> attached (no stale rects).
+        await _renderWithHitTestRegions(
+          buildPv2OnlyScene(),
+          _payload(<(int, List<ui.Rect>)>[
+            (_pv2, <ui.Rect>[_pv2Rect]),
+          ], dpr),
+        );
+        expect(_sceneChildren(), <String>['pv-$_pv2', 'proxy']);
+        final DomElement pv2Proxy = _singleProxy();
+        expect(pv2Proxy, pv1Proxy);
+        final List<DomElement> pv2Children = pv2Proxy.children.toList();
+        expect(pv2Children, hasLength(1));
+        expect(pv2Children.single, isIn(pv1Children));
+        _expectProxyRect(pv2Children.single, _pv2Rect);
+      });
+
+      test('rebuilds proxies for an identical payload reference after null, empty, and embedder '
+          'disposal', () async {
+        final Float64List payload = _payload(<(int, List<ui.Rect>)>[
+          (_pv1, <ui.Rect>[_barrierRect, _dialogRect]),
+          (_pv2, <ui.Rect>[]),
+        ], dpr);
+
+        await _renderWithHitTestRegions(_buildDialogScene(dpr), payload);
+        final DomElement initialProxy = _singleProxy();
+        final List<DomElement> initialChildren = initialProxy.children.toList();
+        expect(initialChildren, hasLength(2));
+
+        // Clearing via null resets the retained payload reference and returns
+        // elements to the pool; reusing the identical reference rebuilds them.
+        await renderScene(_buildDialogScene(dpr));
+        expect(_proxies(), isEmpty);
+        expect(_sceneChildren(), <String>['pv-$_pv1', 'pv-$_pv2']);
+
+        await _renderWithHitTestRegions(_buildDialogScene(dpr), payload);
+        expect(_sceneChildren(), <String>['pv-$_pv1', 'proxy', 'pv-$_pv2']);
+        expect(_singleProxy(), initialProxy);
+        final List<DomElement> afterNullChildren = _singleProxy().children.toList();
+        expect(afterNullChildren, hasLength(2));
+        expect(afterNullChildren[0], isIn(initialChildren));
+        expect(afterNullChildren[1], isIn(initialChildren));
+        _expectSingleProxyRects(<ui.Rect>[_barrierRect, _dialogRect]);
+
+        // Clearing via an empty Float64List also resets the retained reference.
+        await _renderWithHitTestRegions(_buildDialogScene(dpr), Float64List(0));
+        expect(_proxies(), isEmpty);
+
+        await _renderWithHitTestRegions(_buildDialogScene(dpr), payload);
+        expect(_singleProxy(), initialProxy);
+        _expectSingleProxyRects(<ui.Rect>[_barrierRect, _dialogRect]);
+
+        // Disposing the same embedder (including redundant dispose calls)
+        // clears cached payload/merged-rect state and the element pools; the
+        // identical payload reference rebuilds with fresh DOM elements.
+        final PlatformViewEmbedder embedder =
+            renderer.rasterizers[implicitView.viewId]!.viewEmbedder;
+        embedder.debugClear();
+        embedder.dispose();
+        expect(_proxies(), isEmpty);
+
+        await _renderWithHitTestRegions(_buildDialogScene(dpr), payload);
+        expect(_sceneChildren(), <String>['pv-$_pv1', 'proxy', 'pv-$_pv2']);
+        final DomElement rebuiltProxy = _singleProxy();
+        expect(rebuiltProxy, isNot(initialProxy));
+        _expectProxyRects(rebuiltProxy, <ui.Rect>[_barrierRect, _dialogRect]);
+        expect(_elementAt(_dialogPoint), rebuiltProxy.children.toList()[1]);
+      });
+
+      test('reordering present platform views with a missing view updates proxies for an identical '
+          'payload reference', () async {
+        const pv3 = 3;
+        final Float64List payload = _payload(<(int, List<ui.Rect>)>[
+          (_pv1, <ui.Rect>[_barrierRect]),
+          (pv3, <ui.Rect>[_cornerRect]),
+          (_pv2, <ui.Rect>[_pv2Rect]),
+        ], dpr);
+
+        // Frame 1: [pv1, pv2] with missing pv3 -> pv3 merges into preceding pv1.
+        await _renderWithHitTestRegions(_buildDialogScene(dpr), payload);
+        expect(_sceneChildren(), <String>['pv-$_pv1', 'proxy', 'pv-$_pv2', 'proxy']);
+        List<DomElement> proxies = _proxies();
+        _expectProxyRects(proxies[0], <ui.Rect>[_barrierRect, _cornerRect]);
+        _expectProxyRects(proxies[1], <ui.Rect>[_pv2Rect]);
+
+        // Frame 2: reorder to [pv2, pv1] reusing the identical payload reference.
+        await _renderWithHitTestRegions(_buildDialogScene(dpr, pv2First: true), payload);
+        expect(_sceneChildren(), <String>['pv-$_pv2', 'proxy', 'pv-$_pv1', 'proxy']);
+        proxies = _proxies();
+        _expectProxyRects(proxies[0], <ui.Rect>[_pv2Rect]);
+        _expectProxyRects(proxies[1], <ui.Rect>[_barrierRect, _cornerRect]);
+        expect(_elementAt(_pv2Point), proxies[1].children.toList()[0]);
+        expect(_elementAt(_cornerPoint), proxies[1].children.toList()[1]);
+
+        // Frame 3: pv3 becomes present and known in [pv2, pv1, pv3] with the
+        // identical payload reference -> pv3 gets its own proxy instead of merging.
+        await createPlatformView(pv3, _platformViewType);
+        await _renderWithHitTestRegions(
+          _buildPlatformViewsScene(<(int, ui.Rect)>[
+            (_pv2, _pv2Rect),
+            (_pv1, _pv1Rect),
+            (pv3, _cornerRect),
+          ], dpr),
+          payload,
+        );
+        expect(_sceneChildren(), <String>[
+          'pv-$_pv2',
+          'proxy',
+          'pv-$_pv1',
+          'proxy',
+          'pv-$pv3',
+          'proxy',
+        ]);
+        proxies = _proxies();
+        _expectProxyRects(proxies[0], <ui.Rect>[_pv2Rect]);
+        _expectProxyRects(proxies[1], <ui.Rect>[_barrierRect]);
+        _expectProxyRects(proxies[2], <ui.Rect>[_cornerRect]);
+
+        // Frame 4: only [pv2] remains with the identical payload reference ->
+        // leading missing groups (pv1 and pv3) have no preceding view and drop.
+        await _renderWithHitTestRegions(
+          _buildPlatformViewsScene(<(int, ui.Rect)>[(_pv2, _pv2Rect)], dpr),
+          payload,
+        );
+        expect(_sceneChildren(), <String>['pv-$_pv2', 'proxy']);
+        _expectSingleProxyRects(<ui.Rect>[_pv2Rect]);
       });
     });
   }
@@ -846,6 +1205,168 @@ Future<void> testMain() async {
     _expectProxyRects(proxies[0], <ui.Rect>[_dialogRect]);
     _expectProxyRects(proxies[1], <ui.Rect>[_pv2Rect]);
   });
+
+  test(
+    'updates transform when reusing a pooled hit-test proxy after a device pixel ratio change',
+    () async {
+      EngineFlutterDisplay.instance.debugOverrideDevicePixelRatio(1);
+      await createPlatformView(_pv1, _platformViewType);
+      await createPlatformView(_pv2, _platformViewType);
+
+      // Frame 1 at dpr 1: create a proxy with 2 rects and capture its DOM node.
+      await _renderWithHitTestRegions(
+        _buildDialogScene(1),
+        _payload(<(int, List<ui.Rect>)>[
+          (_pv1, <ui.Rect>[_barrierRect, _dialogRect]),
+        ], 1),
+      );
+      final DomElement pooledProxy = _singleProxy();
+      final List<DomElement> pooledChildren = pooledProxy.children.toList();
+      expect(pooledChildren, hasLength(2));
+      _expectProxyScale(pooledProxy, 1);
+
+      // Frame 2 at dpr 1: clear regions via null so pooledProxy returns to the
+      // pool retaining its scale(1) inline transform.
+      await renderScene(_buildDialogScene(1));
+      expect(_proxies(), isEmpty);
+
+      // Change devicePixelRatio to 2 while pooledProxy sits in the pool.
+      EngineFlutterDisplay.instance.debugOverrideDevicePixelRatio(2);
+
+      // Frame 3 at dpr 2: re-acquire pooledProxy and verify its transform and
+      // child rect update for dpr 2 rather than retaining stale scale(1).
+      await _renderWithHitTestRegions(
+        _buildDialogScene(2),
+        _payload(<(int, List<ui.Rect>)>[
+          (_pv1, <ui.Rect>[_dialogRect]),
+        ], 2),
+      );
+      expect(_singleProxy(), pooledProxy);
+      _expectProxyScale(pooledProxy, 2);
+      _expectSingleProxyRects(<ui.Rect>[_dialogRect]);
+      expect(pooledProxy.children.single, isIn(pooledChildren));
+      expect(_elementAt(_dialogPoint), pooledProxy.children.single);
+
+      // Frame 4 at dpr 2: release back to pool via empty payload, then switch
+      // back to dpr 1 while pooled.
+      await _renderWithHitTestRegions(_buildDialogScene(2), Float64List(0));
+      expect(_proxies(), isEmpty);
+      EngineFlutterDisplay.instance.debugOverrideDevicePixelRatio(1);
+
+      // Frame 5 at dpr 1: re-acquire pooledProxy and verify transform updates
+      // from scale(0.5) back to scale(1).
+      await _renderWithHitTestRegions(
+        _buildDialogScene(1),
+        _payload(<(int, List<ui.Rect>)>[
+          (_pv1, <ui.Rect>[_cornerRect]),
+        ], 1),
+      );
+      expect(_singleProxy(), pooledProxy);
+      _expectProxyScale(pooledProxy, 1);
+      _expectSingleProxyRects(<ui.Rect>[_cornerRect]);
+      expect(pooledProxy.children.single, isIn(pooledChildren));
+      expect(_elementAt(_cornerPoint), pooledProxy.children.single);
+    },
+  );
+
+  test(
+    'caps pooled hit-test proxies and rect divs on burst release without retaining stale children',
+    () async {
+      EngineFlutterDisplay.instance.debugOverrideDevicePixelRatio(1);
+      const viewCount = 18;
+      const burstRectCount = 135;
+      const baseViewId = 100;
+      final views = <(int, ui.Rect)>[];
+      for (var i = 0; i < viewCount; i++) {
+        final int viewId = baseViewId + i;
+        await createPlatformView(viewId, _platformViewType);
+        views.add((viewId, const ui.Rect.fromLTWH(0, 0, 400, 300)));
+      }
+
+      List<ui.Rect> buildBurstRects(double offsetX) {
+        return <ui.Rect>[
+          for (var i = 0; i < burstRectCount; i++)
+            ui.Rect.fromLTWH(offsetX + (i % 10) * 20, (i ~/ 10) * 15, 16, 12),
+        ];
+      }
+
+      Float64List buildBurstPayload(double offsetX) {
+        return _payload(<(int, List<ui.Rect>)>[
+          (baseViewId, buildBurstRects(offsetX)),
+          for (var i = 1; i < viewCount; i++)
+            (baseViewId + i, <ui.Rect>[ui.Rect.fromLTWH(offsetX + i * 2, 10, 20, 20)]),
+        ], 1);
+      }
+
+      // Frame 1: allocate 18 proxies (>16 cap) and 152 rect divs (>128 cap).
+      await _renderWithHitTestRegions(_buildPlatformViewsScene(views, 1), buildBurstPayload(0));
+      final List<DomElement> frame1Proxies = _proxies();
+      expect(frame1Proxies, hasLength(viewCount));
+      expect(frame1Proxies.first.children.toList(), hasLength(burstRectCount));
+      final frame1Rects = <DomElement>[
+        for (final DomElement proxy in frame1Proxies) ...proxy.children,
+      ];
+      expect(frame1Rects, hasLength(burstRectCount + viewCount - 1));
+
+      // Frame 2: burst release clears every proxy's children, including proxies
+      // dropped past the pool cap.
+      await _renderWithHitTestRegions(_buildPlatformViewsScene(views, 1), Float64List(0));
+      expect(_proxies(), isEmpty);
+      for (final proxy in frame1Proxies) {
+        expect(proxy.isConnected, isFalse);
+        expect(proxy.children, isEmpty);
+      }
+
+      // Frame 3: re-acquiring 18 proxies and 152 rects reuses exactly the
+      // capped pool sizes (16 proxies and 128 rect divs) with updated geometry.
+      await _renderWithHitTestRegions(_buildPlatformViewsScene(views, 1), buildBurstPayload(5));
+      final List<DomElement> frame3Proxies = _proxies();
+      expect(frame3Proxies, hasLength(viewCount));
+      final List<DomElement> frame3Proxy0Children = frame3Proxies.first.children.toList();
+      expect(frame3Proxy0Children, hasLength(burstRectCount));
+      final frame3Rects = <DomElement>[
+        for (final DomElement proxy in frame3Proxies) ...proxy.children,
+      ];
+      expect(frame3Rects, hasLength(burstRectCount + viewCount - 1));
+      expect(frame3Proxies.where(frame1Proxies.contains).length, 16);
+      expect(frame3Rects.where(frame1Rects.contains).length, 128);
+      final List<ui.Rect> frame3ExpectedRects = buildBurstRects(5);
+      _expectProxyRect(frame3Proxy0Children.first, frame3ExpectedRects.first);
+      _expectProxyRect(frame3Proxy0Children.last, frame3ExpectedRects.last);
+      _expectProxyRect(
+        frame3Proxies.last.children.single,
+        const ui.Rect.fromLTWH(5 + 17 * 2, 10, 20, 20),
+      );
+
+      // Frame 4: shrinking proxy 0 in-place from 135 rects to 1 rect releases
+      // 134 children while capping the rect pool at 128.
+      const shrunkRect = ui.Rect.fromLTWH(10, 10, 30, 30);
+      await _renderWithHitTestRegions(
+        _buildPlatformViewsScene(views, 1),
+        _payload(<(int, List<ui.Rect>)>[
+          (baseViewId, <ui.Rect>[shrunkRect]),
+          for (var i = 1; i < viewCount; i++)
+            (baseViewId + i, <ui.Rect>[ui.Rect.fromLTWH(5 + i * 2, 10, 20, 20)]),
+        ], 1),
+      );
+      final DomElement frame4Proxy0 = _proxies().first;
+      expect(frame4Proxy0, frame3Proxies.first);
+      expect(frame4Proxy0.children.toList(), hasLength(1));
+      _expectProxyRect(frame4Proxy0.children.single, shrunkRect);
+
+      // Frame 5: growing proxy 0 back to 135 rects reuses the 1 kept child plus
+      // the 128 pooled children (129 total) and allocates 6 fresh rect divs.
+      await _renderWithHitTestRegions(_buildPlatformViewsScene(views, 1), buildBurstPayload(12));
+      final DomElement frame5Proxy0 = _proxies().first;
+      expect(frame5Proxy0, frame3Proxies.first);
+      final List<DomElement> frame5Proxy0Children = frame5Proxy0.children.toList();
+      expect(frame5Proxy0Children, hasLength(burstRectCount));
+      expect(frame5Proxy0Children.where(frame3Proxy0Children.contains).length, 129);
+      final List<ui.Rect> frame5ExpectedRects = buildBurstRects(12);
+      _expectProxyRect(frame5Proxy0Children.first, frame5ExpectedRects.first);
+      _expectProxyRect(frame5Proxy0Children.last, frame5ExpectedRects.last);
+    },
+  );
 }
 
 _HoldingViewRasterizer _installHoldingRasterizer() {
@@ -952,6 +1473,24 @@ ui.Scene _buildDialogScene(double dpr, {bool includePv2 = true, bool pv2First = 
   pv2First ? addPv2() : addPv1();
   sb.addPicture(ui.Offset.zero, dialog);
   pv2First ? addPv1() : addPv2();
+  sb.pop();
+  return sb.build();
+}
+
+/// Builds a scene containing only the given `(viewId, logicalRect)` platform
+/// views scaled by [dpr].
+ui.Scene _buildPlatformViewsScene(List<(int, ui.Rect)> views, double dpr) {
+  final sb = ui.SceneBuilder();
+  sb.pushOffset(0, 0);
+  for (final (int viewId, ui.Rect logicalRect) in views) {
+    final ui.Rect physical = _scale(logicalRect, dpr);
+    sb.addPlatformView(
+      viewId,
+      offset: physical.topLeft,
+      width: physical.width,
+      height: physical.height,
+    );
+  }
   sb.pop();
   return sb.build();
 }
@@ -1107,4 +1646,28 @@ DomPointerEvent _pointerEvent(String type, ui.Offset client, {required int butto
     'clientX': client.dx,
     'clientY': client.dy,
   });
+}
+
+@JS('MutationObserver')
+extension type _DomMutationObserver._(JSObject _) implements JSObject {
+  external _DomMutationObserver(JSFunction callback);
+  external void observe(DomNode target, JSAny options);
+  external void disconnect();
+  @JS('takeRecords')
+  external JSArray<_DomMutationRecord> _takeRecords();
+  List<_DomMutationRecord> takeRecords() => _takeRecords().toDart;
+}
+
+@JS('MutationRecord')
+extension type _DomMutationRecord._(JSObject _) implements JSObject {
+  external String get type;
+  external DomElement get target;
+}
+
+_DomMutationObserver _createDomMutationObserver(List<_DomMutationRecord> records) {
+  return _DomMutationObserver(
+    (JSArray<_DomMutationRecord> delivered, _DomMutationObserver _) {
+      records.addAll(delivered.toDart);
+    }.toJS,
+  );
 }
