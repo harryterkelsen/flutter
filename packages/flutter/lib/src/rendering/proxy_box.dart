@@ -1082,7 +1082,7 @@ mixin RenderAnimatedOpacityMixin<T extends RenderObject> on RenderObjectWithChil
   @override
   bool paintsChild(RenderObject child) {
     assert(child.parent == this);
-    return opacity.value > 0;
+    return (_alpha ?? ui.Color.getAlphaFromOpacity(opacity.value)) > 0;
   }
 
   @override

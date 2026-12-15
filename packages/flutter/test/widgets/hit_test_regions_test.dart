@@ -20,6 +20,7 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import '../services/fake_platform_views.dart';
+import 'two_dimensional_utils.dart';
 
 // Widgets are positioned in logical pixels but regions are in physical
 // pixels; a ratio other than 1 checks the conversion.
@@ -32,7 +33,8 @@ const double _devicePixelRatio = 2.0;
 /// built from several nested boxes that each claim the same rect.
 Map<int, Set<Rect>> _lastRegions() {
   final Float64List payload = _lastPayload()!;
-  double logicalAt(int i) => payload[i] / _devicePixelRatio;
+  final double ratio = RendererBinding.instance.renderViews.single.configuration.devicePixelRatio;
+  double logicalAt(int i) => payload[i] / ratio;
   final regions = <int, Set<Rect>>{};
   for (var i = 0; i < payload.length;) {
     final Set<Rect> rects = regions[payload[i].toInt()] = <Rect>{};
@@ -65,14 +67,22 @@ Widget _positioned(Rect rect, Widget child) => Positioned.fromRect(rect: rect, c
 Widget _opaqueTarget(Rect rect) =>
     _positioned(rect, const Listener(behavior: HitTestBehavior.opaque));
 
-Widget _stackOverPlatformView(List<Widget> overlays, {Widget? platformView}) => Directionality(
-  textDirection: TextDirection.ltr,
-  child: Stack(
-    children: <Widget>[
-      _positioned(const Rect.fromLTWH(0, 0, 500, 500), platformView ?? _platformView(1)),
-      ...overlays,
-    ],
-  ),
+Widget _stackOverPlatformView(List<Widget> overlays, {Widget? platformView, bool fill = false}) =>
+    Directionality(
+      textDirection: TextDirection.ltr,
+      child: Stack(
+        children: <Widget>[
+          if (fill)
+            Positioned.fill(child: platformView ?? _platformView(1))
+          else
+            _positioned(const Rect.fromLTWH(0, 0, 500, 500), platformView ?? _platformView(1)),
+          ...overlays,
+        ],
+      ),
+    );
+
+Widget _sliverOverlay(List<Widget> slivers) => Positioned.fill(
+  child: CustomScrollView(hitTestBehavior: HitTestBehavior.deferToChild, slivers: slivers),
 );
 
 Widget _app(Widget home) => WidgetsApp(
@@ -93,6 +103,92 @@ void _openDismissibleDialog(BuildContext context, Widget child) {
   );
 }
 
+// Must reset through addTearDown: the binding verifies that debug variables
+// are unset before tearDown callbacks run.
+void _enableHitTestRegionsPass(WidgetTester tester, {double devicePixelRatio = _devicePixelRatio}) {
+  final bool initialAutomaticPointerInterceptorsEnabled = isAutomaticPointerInterceptorsEnabled;
+  debugEnableHitTestRegionsOnAllPlatforms = true;
+  isAutomaticPointerInterceptorsEnabled = true;
+  tester.view.devicePixelRatio = devicePixelRatio;
+  tester.view.physicalSize = const Size(800, 600) * devicePixelRatio;
+  addTearDown(() {
+    isAutomaticPointerInterceptorsEnabled = initialAutomaticPointerInterceptorsEnabled;
+    debugEnableHitTestRegionsOnAllPlatforms = false;
+    tester.view.reset();
+  });
+}
+
+void configureTestView(WidgetTester tester) =>
+    _enableHitTestRegionsPass(tester, devicePixelRatio: 1.0);
+
+Widget _sliverPvAndTarget(int viewId) => SliverToBoxAdapter(
+  child: Column(
+    children: <Widget>[
+      SizedBox(height: 100, child: _platformView(viewId)),
+      const SizedBox(height: 40, child: Listener(behavior: HitTestBehavior.opaque)),
+    ],
+  ),
+);
+
+Future<void> _expectMaintainSizeVisibilityLifecycle(
+  WidgetTester tester, {
+  required Finder finder,
+  required Rect above,
+  required Rect below,
+  required Rect overlay,
+  required Widget Function({required bool visible, required bool maintain}) buildWidget,
+}) async {
+  bool paintsDirectChild() {
+    final RenderObject renderObject = tester.renderObject(finder);
+    late RenderObject child;
+    renderObject.visitChildren((RenderObject c) => child = c);
+    return renderObject.paintsChild(child);
+  }
+
+  // Hidden with maintainInteractivity: false — no platform-view group and no
+  // claims from the hidden subtree.
+  await tester.pumpWidget(buildWidget(visible: false, maintain: false));
+  expect(find.byType(PlatformViewSurface, skipOffstage: false), findsNWidgets(2));
+  expect(_lastRegions(), <int, Set<Rect>>{
+    1: <Rect>{overlay},
+  });
+  expect(paintsDirectChild(), isFalse);
+
+  // Toggling visible: false -> true paints PV 2 and restores claims.
+  await tester.pumpWidget(buildWidget(visible: true, maintain: false));
+  expect(_lastRegions().keys, <int>[1, 2]);
+  expect(_lastRegions(), <int, Set<Rect>>{
+    1: <Rect>{above},
+    2: <Rect>{below, overlay},
+  });
+  expect(paintsDirectChild(), isTrue);
+
+  // Hidden with maintainInteractivity: true — PV 2 starts no group, while hit
+  // targets inside still claim on PV 1.
+  await tester.pumpWidget(buildWidget(visible: false, maintain: true));
+  expect(find.byType(PlatformViewSurface, skipOffstage: false), findsNWidgets(2));
+  expect(_lastRegions(), <int, Set<Rect>>{
+    1: <Rect>{above, below, overlay},
+  });
+  expect(paintsDirectChild(), isFalse);
+
+  // Toggling visible: false -> true starts PV 2 again.
+  await tester.pumpWidget(buildWidget(visible: true, maintain: true));
+  expect(_lastRegions().keys, <int>[1, 2]);
+  expect(_lastRegions(), <int, Set<Rect>>{
+    1: <Rect>{above},
+    2: <Rect>{below, overlay},
+  });
+  expect(paintsDirectChild(), isTrue);
+
+  // Toggling back to false drops PV 2's group while keeping claims on PV 1.
+  await tester.pumpWidget(buildWidget(visible: false, maintain: true));
+  expect(_lastRegions(), <int, Set<Rect>>{
+    1: <Rect>{above, below, overlay},
+  });
+  expect(paintsDirectChild(), isFalse);
+}
+
 class _PaintCounter extends CustomPainter {
   int count = 0;
 
@@ -103,21 +199,29 @@ class _PaintCounter extends CustomPainter {
   bool shouldRepaint(_PaintCounter oldDelegate) => false;
 }
 
-void main() {
-  // Must reset through addTearDown: the binding verifies that debug variables
-  // are unset before tearDown callbacks run.
-  void enablePass(WidgetTester tester) {
-    final bool wasEnabled = isAutomaticPointerInterceptorsEnabled;
-    debugEnableHitTestRegionsOnAllPlatforms = true;
-    isAutomaticPointerInterceptorsEnabled = true;
-    tester.view.devicePixelRatio = _devicePixelRatio;
-    tester.view.physicalSize = const Size(800, 600) * _devicePixelRatio;
-    addTearDown(() {
-      isAutomaticPointerInterceptorsEnabled = wasEnabled;
-      debugEnableHitTestRegionsOnAllPlatforms = false;
-      tester.view.reset();
-    });
+/// Keeps [child] alive when it is scrolled out of view.
+class _KeepAlive extends StatefulWidget {
+  const _KeepAlive({required this.child});
+
+  final Widget child;
+
+  @override
+  State<_KeepAlive> createState() => _KeepAliveState();
+}
+
+class _KeepAliveState extends State<_KeepAlive> with AutomaticKeepAliveClientMixin {
+  @override
+  bool get wantKeepAlive => true;
+
+  @override
+  Widget build(BuildContext context) {
+    super.build(context);
+    return widget.child;
   }
+}
+
+void main() {
+  void enablePass(WidgetTester tester) => _enableHitTestRegionsPass(tester);
 
   List<(ui.Scene, Float64List?)> captureAttachedRegions() {
     final attached = <(ui.Scene, Float64List?)>[];
@@ -512,7 +616,7 @@ void main() {
     semanticsEnabled: false,
   );
 
-  group('when the flag is already on before enablePass', () {
+  group('when the flag is already on before the pass is enabled', () {
     late bool initialGroupInterceptorsEnabled;
 
     setUpAll(() {
@@ -523,41 +627,1069 @@ void main() {
     tearDownAll(() {
       final bool restored = isAutomaticPointerInterceptorsEnabled;
       isAutomaticPointerInterceptorsEnabled = initialGroupInterceptorsEnabled;
-      // enablePass restored the value the test started with, not a hardcoded false.
+      // enablePass and configureTestView restored the value each test started
+      // with, not a hardcoded false.
       expect(restored, isTrue);
     });
 
+    for (final (String helper, void Function(WidgetTester) enable)
+        in <(String, void Function(WidgetTester))>[
+          ('enablePass', enablePass),
+          ('configureTestView', configureTestView),
+        ]) {
+      testWidgets(
+        'turning the flag off clears the regions on the next frame and turning it back on '
+        'restores them, after $helper',
+        (WidgetTester tester) async {
+          enable(tester);
+          const button = Rect.fromLTWH(20, 30, 80, 40);
+          final double ratio = tester.view.devicePixelRatio;
+          final expected = Float64List.fromList(<double>[
+            1.0,
+            1.0,
+            button.left * ratio,
+            button.top * ratio,
+            button.right * ratio,
+            button.bottom * ratio,
+          ]);
+
+          await tester.pumpWidget(_stackOverPlatformView(<Widget>[_opaqueTarget(button)]));
+          expect(_lastPayload(), expected);
+
+          // true -> false: nothing changes until the next frame.
+          isAutomaticPointerInterceptorsEnabled = false;
+          expect(tester.binding.hasScheduledFrame, isFalse);
+          expect(_lastPayload(), expected);
+          tester.binding.scheduleFrame();
+          await tester.pump();
+          expect(_lastPayload(), isNull);
+
+          // false -> true: the next frame computes the regions again.
+          isAutomaticPointerInterceptorsEnabled = true;
+          expect(_lastPayload(), isNull);
+          tester.binding.scheduleFrame();
+          await tester.pump();
+          expect(_lastPayload(), expected);
+
+          // Leave the flag off so that the helper has something to restore.
+          isAutomaticPointerInterceptorsEnabled = false;
+          tester.binding.scheduleFrame();
+          await tester.pump();
+          expect(_lastPayload(), isNull);
+        },
+      );
+    }
+  });
+
+  testWidgets('platform view in a sliver scrolled out of view starts no group', (
+    WidgetTester tester,
+  ) async {
+    configureTestView(tester);
+
+    final controller = ScrollController(initialScrollOffset: 300);
+    addTearDown(controller.dispose);
+
+    Widget build({
+      required bool grouped,
+      SliverPaintOrder paintOrder = SliverPaintOrder.firstIsTop,
+    }) {
+      final slivers = <Widget>[
+        // Occupies scroll offsets 0 to 200, entirely above the viewport.
+        SliverToBoxAdapter(child: SizedBox(height: 200, child: _platformView(1))),
+        SliverToBoxAdapter(child: SizedBox(height: 1000, child: _platformView(2))),
+      ];
+      return Directionality(
+        textDirection: TextDirection.ltr,
+        child: CustomScrollView(
+          controller: controller,
+          cacheExtent: 0,
+          paintOrder: paintOrder,
+          slivers: grouped ? <Widget>[SliverMainAxisGroup(slivers: slivers)] : slivers,
+        ),
+      );
+    }
+
+    // The first sliver is laid out but not visible, so the viewport does not
+    // paint it, whichever sliver it paints on top.
+    await tester.pumpWidget(build(grouped: false));
+    expect(_lastRegions(), <int, Set<Rect>>{2: <Rect>{}});
+    await tester.pumpWidget(build(grouped: false, paintOrder: SliverPaintOrder.lastIsTop));
+    expect(controller.offset, 300);
+    expect(_lastRegions(), <int, Set<Rect>>{2: <Rect>{}});
+
+    // Likewise, a SliverMainAxisGroup does not paint the slivers in it that
+    // are not visible.
+    await tester.pumpWidget(build(grouped: true));
+    expect(controller.offset, 300);
+    expect(find.byType(PlatformViewSurface, skipOffstage: false), findsNWidgets(2));
+    expect(_lastRegions(), <int, Set<Rect>>{2: <Rect>{}});
+  });
+
+  testWidgets('kept-alive platform view scrolled out of a list starts no group', (
+    WidgetTester tester,
+  ) async {
+    configureTestView(tester);
+
+    final controller = ScrollController();
+    addTearDown(controller.dispose);
+
+    await tester.pumpWidget(
+      Directionality(
+        textDirection: TextDirection.ltr,
+        child: ListView.builder(
+          controller: controller,
+          cacheExtent: 0,
+          itemExtent: 200,
+          itemCount: 20,
+          itemBuilder: (BuildContext context, int index) {
+            return switch (index) {
+              0 => _KeepAlive(child: _platformView(1)),
+              5 => _platformView(2),
+              _ => const SizedBox.shrink(),
+            };
+          },
+        ),
+      ),
+    );
+    expect(_lastRegions(), <int, Set<Rect>>{1: <Rect>{}});
+
+    // Item 0 scrolls out of view and is kept alive (laid out earlier, still
+    // attached, but not painted); item 5 is now at the top of the viewport.
+    controller.jumpTo(1000);
+    await tester.pump();
+    expect(find.byType(PlatformViewSurface, skipOffstage: false), findsNWidgets(2));
+    expect(_lastRegions(), <int, Set<Rect>>{2: <Rect>{}});
+  });
+
+  testWidgets(
+    'kept-alive platform view scrolled out of a two-dimensional viewport starts no group',
+    (WidgetTester tester) async {
+      configureTestView(tester);
+
+      final controller = ScrollController();
+      addTearDown(controller.dispose);
+      final delegate = TwoDimensionalChildBuilderDelegate(
+        maxXIndex: 0,
+        maxYIndex: 9,
+        builder: (BuildContext context, ChildVicinity vicinity) {
+          return switch (vicinity.yIndex) {
+            0 => _KeepAlive(child: _platformView(1)),
+            5 => _platformView(2),
+            _ => const SizedBox.shrink(),
+          };
+        },
+      );
+      addTearDown(delegate.dispose);
+
+      await tester.pumpWidget(
+        simpleBuilderTest(
+          verticalDetails: ScrollableDetails.vertical(controller: controller),
+          delegate: delegate,
+        ),
+      );
+      expect(_lastRegions(), <int, Set<Rect>>{1: <Rect>{}});
+
+      // Row 0 scrolls out of view and is kept alive; row 5 (200 pixels tall) is
+      // now at the top of the viewport.
+      controller.jumpTo(1000);
+      await tester.pump();
+      expect(find.byType(PlatformViewSurface, skipOffstage: false), findsNWidgets(2));
+      final Map<int, Set<Rect>> scrolledAwayRegions = _lastRegions();
+
+      // Scroll row 0 back into view before asserting: unmounting a
+      // two-dimensional viewport while it holds kept-alive children fails
+      // framework assertions unrelated to hit-test regions.
+      controller.jumpTo(0);
+      await tester.pump();
+      expect(scrolledAwayRegions, <int, Set<Rect>>{2: <Rect>{}});
+    },
+  );
+
+  testWidgets('route below an opaque route is offstage and contributes nothing', (
+    WidgetTester tester,
+  ) async {
+    configureTestView(tester);
+
+    late BuildContext savedContext;
+
+    await tester.pumpWidget(
+      _app(
+        Builder(
+          builder: (BuildContext context) {
+            savedContext = context;
+            return Stack(
+              children: <Widget>[
+                _positioned(const Rect.fromLTWH(0, 0, 400, 400), _platformView(1)),
+                _opaqueTarget(const Rect.fromLTWH(10, 20, 100, 50)),
+              ],
+            );
+          },
+        ),
+      ),
+    );
+    expect(_lastRegions(), <int, Set<Rect>>{
+      1: <Rect>{const Rect.fromLTWH(10, 20, 100, 50)},
+    });
+
+    Navigator.of(savedContext).push(
+      PageRouteBuilder<void>(
+        pageBuilder:
+            (
+              BuildContext context,
+              Animation<double> animation,
+              Animation<double> secondaryAnimation,
+            ) {
+              return Stack(
+                children: <Widget>[
+                  _positioned(const Rect.fromLTWH(100, 100, 200, 200), _platformView(2)),
+                  _opaqueTarget(const Rect.fromLTWH(150, 150, 40, 40)),
+                ],
+              );
+            },
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // The home route is kept in the overlay (maintainState) but is offstage
+    // below the opaque route, so neither platform view 1 nor the hit target
+    // over it contributes.
+    expect(find.byType(PlatformViewSurface, skipOffstage: false), findsNWidgets(2));
+    expect(_lastRegions(), <int, Set<Rect>>{
+      2: <Rect>{const Rect.fromLTWH(150, 150, 40, 40)},
+    });
+  });
+
+  testWidgets('an OverlayPortal child is painted after its whole overlay entry and under later '
+      'entries, and stops claiming once hidden', (WidgetTester tester) async {
+    configureTestView(tester);
+    const portalChild = Rect.fromLTWH(10, 20, 100, 50);
+
+    final controller = OverlayPortalController()..show();
+    final firstEntry = OverlayEntry(
+      builder: (BuildContext context) => Stack(
+        children: <Widget>[
+          Positioned.fill(child: _platformView(1)),
+          OverlayPortal(
+            controller: controller,
+            overlayChildBuilder: (BuildContext context) => _opaqueTarget(portalChild),
+          ),
+          _positioned(const Rect.fromLTWH(0, 0, 400, 300), _platformView(2)),
+        ],
+      ),
+    );
+    final secondEntry = OverlayEntry(
+      builder: (BuildContext context) =>
+          _positioned(const Rect.fromLTWH(0, 0, 50, 300), _platformView(3)),
+    );
+    addTearDown(() {
+      firstEntry
+        ..remove()
+        ..dispose();
+      secondEntry
+        ..remove()
+        ..dispose();
+    });
+
+    await tester.pumpWidget(
+      Directionality(
+        textDirection: TextDirection.ltr,
+        child: Overlay(
+          initialEntries: <OverlayEntry>[
+            // The OverlayPortal comes before platform view 2 in this entry, but
+            // its overlay child is painted after the whole entry.
+            firstEntry,
+            // Platform view 3, in the next entry, is painted over the overlay
+            // child, so the overlay child claims nothing in its group.
+            secondEntry,
+          ],
+        ),
+      ),
+    );
+    expect(_lastRegions().keys, <int>[1, 2, 3]);
+    expect(_lastRegions(), <int, Set<Rect>>{
+      1: <Rect>{},
+      2: <Rect>{portalChild},
+      3: <Rect>{},
+    });
+
+    controller.hide();
+    await tester.pump();
+    expect(_lastRegions().keys, <int>[1, 2, 3]);
+    expect(_lastRegions(), <int, Set<Rect>>{1: <Rect>{}, 2: <Rect>{}, 3: <Rect>{}});
+
+    controller.show();
+    await tester.pump();
+    expect(_lastRegions().keys, <int>[1, 2, 3]);
+    expect(_lastRegions(), <int, Set<Rect>>{
+      1: <Rect>{},
+      2: <Rect>{portalChild},
+      3: <Rect>{},
+    });
+  });
+
+  testWidgets(
+    'unlinked CompositedTransformFollower contributes nothing unless showWhenUnlinked is true',
+    (WidgetTester tester) async {
+      configureTestView(tester);
+
+      final link = LayerLink();
+      // Without a target, or with an offstage one, the follower is unlinked.
+      Widget build({
+        required double? targetLeft,
+        bool targetOffstage = false,
+        bool showWhenUnlinked = false,
+      }) {
+        return Directionality(
+          textDirection: TextDirection.ltr,
+          child: Stack(
+            children: <Widget>[
+              _positioned(const Rect.fromLTWH(0, 0, 400, 400), _platformView(1)),
+              if (targetLeft != null)
+                _positioned(
+                  Rect.fromLTWH(targetLeft, 50, 60, 30),
+                  Offstage(
+                    offstage: targetOffstage,
+                    child: CompositedTransformTarget(link: link, child: const SizedBox.expand()),
+                  ),
+                ),
+              _positioned(
+                const Rect.fromLTWH(0, 0, 100, 50),
+                CompositedTransformFollower(
+                  link: link,
+                  showWhenUnlinked: showWhenUnlinked,
+                  offset: const Offset(0, 30),
+                  child: const ColoredBox(color: Color(0xFF00FF00)),
+                ),
+              ),
+            ],
+          ),
+        );
+      }
+
+      const linkedRect = Rect.fromLTWH(20, 80, 100, 50);
+      await tester.pumpWidget(build(targetLeft: 20));
+      expect(_lastRegions(), <int, Set<Rect>>{
+        1: <Rect>{linkedRect},
+      });
+
+      // Unlinked with showWhenUnlinked false, the follower is neither painted
+      // nor hit tested, until it is linked again.
+      await tester.pumpWidget(build(targetLeft: null));
+      expect(_lastRegions(), <int, Set<Rect>>{1: <Rect>{}});
+      await tester.pumpWidget(build(targetLeft: 20));
+      expect(_lastRegions(), <int, Set<Rect>>{
+        1: <Rect>{linkedRect},
+      });
+
+      // An offstage target is laid out but not painted, so it does not link
+      // the follower.
+      await tester.pumpWidget(build(targetLeft: 20, targetOffstage: true));
+      expect(_lastRegions(), <int, Set<Rect>>{1: <Rect>{}});
+
+      // While linked, showWhenUnlinked makes no difference.
+      await tester.pumpWidget(build(targetLeft: 20, showWhenUnlinked: true));
+      expect(_lastRegions(), <int, Set<Rect>>{
+        1: <Rect>{linkedRect},
+      });
+      // Shown when unlinked, the follower is painted and hit tested where it
+      // is laid out, without its offset, once its target goes away.
+      await tester.pumpWidget(build(targetLeft: null, showWhenUnlinked: true));
+      expect(tester.getRect(find.byType(ColoredBox)), const Rect.fromLTWH(0, 0, 100, 50));
+      expect(_lastRegions(), <int, Set<Rect>>{
+        1: <Rect>{const Rect.fromLTWH(0, 0, 100, 50)},
+      });
+    },
+  );
+
+  testWidgets(
+    'pinned header claims its rect only when the viewport paints it over platform views',
+    (WidgetTester tester) async {
+      configureTestView(tester);
+
+      final controller = ScrollController(initialScrollOffset: 150);
+      addTearDown(controller.dispose);
+
+      Widget build(SliverPaintOrder paintOrder, {bool grouped = false}) {
+        final slivers = <Widget>[
+          const PinnedHeaderSliver(
+            child: SizedBox(height: 100, child: ColoredBox(color: Color(0xFF0000FF))),
+          ),
+          SliverFixedExtentList(
+            itemExtent: 250,
+            delegate: SliverChildBuilderDelegate(
+              (BuildContext context, int index) => _platformView(index + 1),
+              childCount: 10,
+            ),
+          ),
+        ];
+        return Directionality(
+          textDirection: TextDirection.ltr,
+          child: CustomScrollView(
+            controller: controller,
+            cacheExtent: 0,
+            paintOrder: paintOrder,
+            slivers: grouped ? <Widget>[SliverMainAxisGroup(slivers: slivers)] : slivers,
+          ),
+        );
+      }
+
+      // The list starts below the 100 pixel header and is scrolled by 150, so
+      // platform view 1 is at -50 to 200 (under the header), platform view 2 at
+      // 200 to 450 and platform view 3 at 450 to 700.
+      //
+      // With the last sliver on top, the pinned header is painted first, under
+      // platform view 1, so it claims nothing.
+      const header = Rect.fromLTWH(0, 0, 800, 100);
+      await tester.pumpWidget(build(SliverPaintOrder.lastIsTop));
+      expect(tester.getRect(find.byType(ColoredBox)), header);
+      expect(_lastRegions().keys, <int>[1, 2, 3]);
+      expect(_lastRegions(), <int, Set<Rect>>{1: <Rect>{}, 2: <Rect>{}, 3: <Rect>{}});
+
+      // With the first sliver on top (the default), the pinned header is painted
+      // over every list item; its rect lands in the group of the last platform
+      // view painted before it.
+      await tester.pumpWidget(build(SliverPaintOrder.firstIsTop));
+      expect(_lastRegions().keys, <int>[1, 2, 3]);
+      expect(_lastRegions(), <int, Set<Rect>>{
+        1: <Rect>{},
+        2: <Rect>{},
+        3: <Rect>{header},
+      });
+
+      // A SliverMainAxisGroup paints its first sliver on top whatever the
+      // viewport's paint order, so the header in it claims over the list.
+      await tester.pumpWidget(build(SliverPaintOrder.lastIsTop, grouped: true));
+      expect(tester.getRect(find.byType(ColoredBox)), header);
+      expect(_lastRegions().keys, <int>[1, 2, 3]);
+      expect(_lastRegions(), <int, Set<Rect>>{
+        1: <Rect>{},
+        2: <Rect>{},
+        3: <Rect>{header},
+      });
+    },
+  );
+
+  group('sliver wrappers over platform views', () {
+    const above = Rect.fromLTWH(0, 10, 800, 100);
+    const below = Rect.fromLTWH(0, 310, 800, 100);
+    const overlay = Rect.fromLTWH(10, 150, 50, 50);
+
+    // Platform view 1 fills the view. Over it, a viewport shows [wrap] applied
+    // to a sliver holding a hit target at [above], platform view 2 in the 200
+    // pixels below it and a hit target at [below]. Last, a hit target at
+    // [overlay] sits over both platform views.
+    //
+    // The sliver is padded so that the viewport still paints, and so visits,
+    // the wrapper even when [wrap] gives the sliver no extent.
+    Widget build(Widget Function(Widget sliver) wrap) {
+      return _stackOverPlatformView(fill: true, <Widget>[
+        _sliverOverlay(<Widget>[
+          SliverPadding(
+            padding: const EdgeInsets.only(top: 10),
+            sliver: wrap(
+              SliverToBoxAdapter(
+                child: Column(
+                  children: <Widget>[
+                    const SizedBox(height: 100, child: Listener(behavior: HitTestBehavior.opaque)),
+                    SizedBox(height: 200, child: _platformView(2)),
+                    const SizedBox(height: 100, child: Listener(behavior: HitTestBehavior.opaque)),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ]),
+        _opaqueTarget(overlay),
+      ]);
+    }
+
+    testWidgets('an offstage SliverOffstage contributes nothing, and an onstage one is '
+        'transparent', (WidgetTester tester) async {
+      enablePass(tester);
+
+      await tester.pumpWidget(
+        build((Widget sliver) => SliverOffstage(offstage: false, sliver: sliver)),
+      );
+      expect(_lastRegions().keys, <int>[1, 2]);
+      expect(_lastRegions(), <int, Set<Rect>>{
+        1: <Rect>{above},
+        2: <Rect>{below, overlay},
+      });
+
+      // Platform view 2 is laid out but not painted, so it starts no group.
+      await tester.pumpWidget(build((Widget sliver) => SliverOffstage(sliver: sliver)));
+      expect(find.byType(PlatformViewSurface, skipOffstage: false), findsNWidgets(2));
+      expect(_lastRegions(), <int, Set<Rect>>{
+        1: <Rect>{overlay},
+      });
+    });
+
+    testWidgets('content of an ignoring SliverIgnorePointer claims nothing, but its platform '
+        'views still start groups', (WidgetTester tester) async {
+      enablePass(tester);
+
+      await tester.pumpWidget(build((Widget sliver) => SliverIgnorePointer(sliver: sliver)));
+      expect(_lastRegions().keys, <int>[1, 2]);
+      expect(_lastRegions(), <int, Set<Rect>>{
+        1: <Rect>{},
+        2: <Rect>{overlay},
+      });
+
+      await tester.pumpWidget(
+        build((Widget sliver) => SliverIgnorePointer(ignoring: false, sliver: sliver)),
+      );
+      expect(_lastRegions(), <int, Set<Rect>>{
+        1: <Rect>{above},
+        2: <Rect>{below, overlay},
+      });
+
+      // Pointer events stay ignored inside a SliverMainAxisGroup.
+      await tester.pumpWidget(
+        build(
+          (Widget sliver) =>
+              SliverMainAxisGroup(slivers: <Widget>[SliverIgnorePointer(sliver: sliver)]),
+        ),
+      );
+      expect(_lastRegions(), <int, Set<Rect>>{
+        1: <Rect>{},
+        2: <Rect>{overlay},
+      });
+
+      // Under an offstage SliverOffstage, the platform view is not painted
+      // either, so it starts no group.
+      await tester.pumpWidget(
+        build((Widget sliver) => SliverOffstage(sliver: SliverIgnorePointer(sliver: sliver))),
+      );
+      expect(_lastRegions(), <int, Set<Rect>>{
+        1: <Rect>{overlay},
+      });
+    });
+
     testWidgets(
-      'turning the flag off clears the regions on the next frame and turning it back on restores them',
+      'unpainted SliverVisibility subtrees with maintainSize start no platform-view groups '
+      'until visible',
       (WidgetTester tester) async {
         enablePass(tester);
-        const button = Rect.fromLTWH(20, 30, 80, 40);
-        final expected = <int, Set<Rect>>{
-          1: <Rect>{button},
-        };
-
-        await tester.pumpWidget(_stackOverPlatformView(<Widget>[_opaqueTarget(button)]));
-        expect(_lastRegions(), expected);
-
-        isAutomaticPointerInterceptorsEnabled = false;
-        expect(tester.binding.hasScheduledFrame, isFalse);
-        expect(_lastRegions(), expected);
-        tester.binding.scheduleFrame();
-        await tester.pump();
-        expect(_lastPayload(), isNull);
-
-        isAutomaticPointerInterceptorsEnabled = true;
-        expect(_lastPayload(), isNull);
-        tester.binding.scheduleFrame();
-        await tester.pump();
-        expect(_lastRegions(), expected);
-
-        // Leave the flag off so enablePass restoration is exercised.
-        isAutomaticPointerInterceptorsEnabled = false;
-        tester.binding.scheduleFrame();
-        await tester.pump();
-        expect(_lastPayload(), isNull);
+        await _expectMaintainSizeVisibilityLifecycle(
+          tester,
+          finder: find.byType(SliverVisibility),
+          above: above,
+          below: below,
+          overlay: overlay,
+          buildWidget: ({required bool visible, required bool maintain}) => build(
+            (Widget sliver) => maintain
+                ? SliverVisibility.maintain(visible: visible, sliver: sliver)
+                : SliverVisibility(
+                    visible: visible,
+                    maintainSize: true,
+                    maintainAnimation: true,
+                    maintainState: true,
+                    sliver: sliver,
+                  ),
+          ),
+        );
       },
     );
   });
+
+  testWidgets('platform views laid out in the cache extent of a reversed list start no group', (
+    WidgetTester tester,
+  ) async {
+    configureTestView(tester);
+
+    final controller = ScrollController(initialScrollOffset: 100);
+    addTearDown(controller.dispose);
+    const target = Rect.fromLTWH(10, 20, 100, 50);
+
+    await tester.pumpWidget(
+      Directionality(
+        textDirection: TextDirection.ltr,
+        child: Stack(
+          children: <Widget>[
+            Positioned.fill(
+              child: ListView.builder(
+                controller: controller,
+                reverse: true,
+                cacheExtent: 250,
+                itemExtent: 200,
+                itemCount: 20,
+                itemBuilder: (BuildContext context, int index) => _platformView(index + 1),
+              ),
+            ),
+            _opaqueTarget(target),
+          ],
+        ),
+      ),
+    );
+
+    // The list grows upwards from the bottom and is scrolled by 100: platform
+    // views 1 to 4 are (partially) visible, from the bottom up, and platform
+    // view 5 (at -300 to -100) is laid out in the cache extent but not painted.
+    expect(find.byType(PlatformViewSurface, skipOffstage: false), findsNWidgets(5));
+    expect(
+      tester.getRect(find.byType(PlatformViewSurface, skipOffstage: false).at(3)),
+      const Rect.fromLTWH(0, -100, 800, 200),
+    );
+    expect(_lastRegions().keys, <int>[1, 2, 3, 4]);
+    expect(_lastRegions(), <int, Set<Rect>>{
+      1: <Rect>{},
+      2: <Rect>{},
+      3: <Rect>{},
+      4: <Rect>{target},
+    });
+
+    // Scrolled by 300, platform views 2 to 5 are (partially) visible.
+    // Platform view 1 (at 700 to 900, below the viewport) is laid out in the
+    // cache extent before the visible items, and platform view 6 in the one
+    // after them, but neither is painted.
+    controller.jumpTo(300);
+    await tester.pump();
+    expect(find.byType(PlatformViewSurface, skipOffstage: false), findsNWidgets(6));
+    expect(
+      tester.getRect(find.byType(PlatformViewSurface, skipOffstage: false).first),
+      const Rect.fromLTWH(0, 700, 800, 200),
+    );
+    expect(_lastRegions().keys, <int>[2, 3, 4, 5]);
+    expect(_lastRegions(), <int, Set<Rect>>{
+      2: <Rect>{},
+      3: <Rect>{},
+      4: <Rect>{},
+      5: <Rect>{target},
+    });
+  });
+
+  testWidgets('platform view overflowing an unclipped viewport is covered beyond its bounds', (
+    WidgetTester tester,
+  ) async {
+    configureTestView(tester);
+
+    final controller = ScrollController(initialScrollOffset: 50);
+    addTearDown(controller.dispose);
+    const target = Rect.fromLTWH(10, 55, 100, 40);
+
+    await tester.pumpWidget(
+      Directionality(
+        textDirection: TextDirection.ltr,
+        child: Stack(
+          children: <Widget>[
+            _positioned(
+              const Rect.fromLTWH(0, 100, 400, 300),
+              CustomScrollView(
+                controller: controller,
+                cacheExtent: 0,
+                clipBehavior: Clip.none,
+                slivers: <Widget>[
+                  SliverToBoxAdapter(child: SizedBox(height: 200, child: _platformView(1))),
+                  const SliverToBoxAdapter(child: SizedBox(height: 1000)),
+                ],
+              ),
+            ),
+            // Above the viewport, but over the part of platform view 1 that
+            // the unclipped viewport paints above its top edge.
+            _opaqueTarget(target),
+          ],
+        ),
+      ),
+    );
+
+    expect(tester.getRect(find.byType(PlatformViewSurface)), const Rect.fromLTWH(0, 50, 400, 200));
+    expect(_lastRegions(), <int, Set<Rect>>{
+      1: <Rect>{target},
+    });
+  });
+
+  testWidgets(
+    'platform view laid out in the cache extent of a two-dimensional viewport starts no group',
+    (WidgetTester tester) async {
+      configureTestView(tester);
+
+      final delegate = TwoDimensionalChildBuilderDelegate(
+        maxXIndex: 0,
+        maxYIndex: 9,
+        builder: (BuildContext context, ChildVicinity vicinity) {
+          return switch (vicinity.yIndex) {
+            1 => _platformView(1),
+            3 => _platformView(2),
+            _ => const SizedBox.shrink(),
+          };
+        },
+      );
+      addTearDown(delegate.dispose);
+
+      await tester.pumpWidget(
+        simpleBuilderTest(delegate: delegate, useCacheExtent: true, cacheExtent: 200),
+      );
+
+      // Rows are 200 pixels tall in a 600 pixel viewport: row 1 is visible and
+      // row 3 (at 600 to 800) is laid out in the cache extent but not painted.
+      expect(find.byType(PlatformViewSurface, skipOffstage: false), findsNWidgets(2));
+      expect(
+        tester.getRect(find.byType(PlatformViewSurface, skipOffstage: false).last),
+        const Rect.fromLTWH(0, 600, 200, 200),
+      );
+      expect(_lastRegions(), <int, Set<Rect>>{1: <Rect>{}});
+    },
+  );
+
+  testWidgets(
+    'unpainted Opacity, FadeTransition, SliverOpacity, and SliverFadeTransition subtrees claim '
+    'regions over earlier platform views without starting platform-view groups',
+    (WidgetTester tester) async {
+      enablePass(tester);
+      const opacityClaim = Rect.fromLTWH(10, 10, 60, 30);
+      const fadeClaim = Rect.fromLTWH(20, 50, 60, 30);
+      const subAlphaFadeClaim = Rect.fromLTWH(20, 90, 60, 30);
+      const sliverClaim = Rect.fromLTWH(0, 100, 800, 40);
+      const sliverFadeClaim = Rect.fromLTWH(0, 240, 800, 40);
+      final subAlphaNotifier = ValueNotifier<double>(0.4 / 255);
+      addTearDown(subAlphaNotifier.dispose);
+      final subAlphaOpacity = Animation<double>.fromValueListenable(subAlphaNotifier);
+
+      await tester.pumpWidget(
+        _stackOverPlatformView(fill: true, <Widget>[
+          // Platform views inside unpainted zero-opacity and sub-alpha
+          // wrappers start no groups, while hit-testable targets inside
+          // them still claim over platform view 1.
+          _positioned(
+            const Rect.fromLTWH(100, 100, 100, 100),
+            Opacity(opacity: 0.0, child: _platformView(2)),
+          ),
+          _positioned(
+            opacityClaim,
+            const Opacity(opacity: 0.0, child: Listener(behavior: HitTestBehavior.opaque)),
+          ),
+          _positioned(
+            const Rect.fromLTWH(220, 100, 100, 100),
+            FadeTransition(
+              opacity: const AlwaysStoppedAnimation<double>(0.0),
+              child: _platformView(3),
+            ),
+          ),
+          _positioned(
+            fadeClaim,
+            const FadeTransition(
+              opacity: AlwaysStoppedAnimation<double>(0.0),
+              child: Listener(behavior: HitTestBehavior.opaque),
+            ),
+          ),
+          _positioned(
+            const Rect.fromLTWH(340, 100, 100, 100),
+            FadeTransition(opacity: subAlphaOpacity, child: _platformView(5)),
+          ),
+          _positioned(
+            subAlphaFadeClaim,
+            FadeTransition(
+              opacity: subAlphaOpacity,
+              child: const Listener(behavior: HitTestBehavior.opaque),
+            ),
+          ),
+          _sliverOverlay(<Widget>[
+            SliverOpacity(opacity: 0.0, sliver: _sliverPvAndTarget(4)),
+            SliverFadeTransition(opacity: subAlphaOpacity, sliver: _sliverPvAndTarget(6)),
+          ]),
+        ]),
+      );
+
+      expect(find.byType(PlatformViewSurface, skipOffstage: false), findsNWidgets(6));
+      expect(_lastRegions(), <int, Set<Rect>>{
+        1: <Rect>{opacityClaim, fadeClaim, subAlphaFadeClaim, sliverClaim, sliverFadeClaim},
+      });
+
+      // Raising the animated opacity to 1 / 255 (alpha == 1) starts groups for
+      // PV 5 and PV 6; under CustomScrollView's default firstIsTop paint order,
+      // SliverFadeTransition (PV 6) paints before SliverOpacity (sliverClaim).
+      subAlphaNotifier.value = 1 / 255;
+      await tester.pump();
+      expect(_lastRegions().keys, <int>[1, 5, 6]);
+      expect(_lastRegions(), <int, Set<Rect>>{
+        1: <Rect>{opacityClaim, fadeClaim},
+        5: <Rect>{subAlphaFadeClaim},
+        6: <Rect>{sliverFadeClaim, sliverClaim},
+      });
+    },
+  );
+
+  testWidgets(
+    'unpainted Visibility subtrees with maintainSize start no platform-view groups until visible',
+    (WidgetTester tester) async {
+      enablePass(tester);
+      const above = Rect.fromLTWH(10, 10, 60, 30);
+      const below = Rect.fromLTWH(120, 120, 60, 30);
+      const overlay = Rect.fromLTWH(150, 150, 50, 50);
+
+      Widget build(Widget Function(Widget child) wrap) {
+        return _stackOverPlatformView(fill: true, <Widget>[
+          Positioned.fill(
+            child: wrap(
+              Stack(
+                children: <Widget>[
+                  _opaqueTarget(above),
+                  _positioned(const Rect.fromLTWH(100, 100, 200, 200), _platformView(2)),
+                  _opaqueTarget(below),
+                ],
+              ),
+            ),
+          ),
+          _opaqueTarget(overlay),
+        ]);
+      }
+
+      await _expectMaintainSizeVisibilityLifecycle(
+        tester,
+        finder: find.byType(Visibility),
+        above: above,
+        below: below,
+        overlay: overlay,
+        buildWidget: ({required bool visible, required bool maintain}) => build(
+          (Widget child) => maintain
+              ? Visibility.maintain(visible: visible, child: child)
+              : Visibility(
+                  visible: visible,
+                  maintainSize: true,
+                  maintainAnimation: true,
+                  maintainState: true,
+                  child: child,
+                ),
+        ),
+      );
+    },
+  );
+
+  testWidgets(
+    'nested painted Visibility and SliverVisibility inside unpainted ancestors stay unpainted',
+    (WidgetTester tester) async {
+      enablePass(tester);
+      const visibilityClaim = Rect.fromLTWH(10, 10, 60, 30);
+      const fadeClaim = Rect.fromLTWH(80, 10, 60, 30);
+      const sliverVisibilityClaim = Rect.fromLTWH(0, 100, 800, 40);
+      const sliverFadeClaim = Rect.fromLTWH(0, 240, 800, 40);
+      final subAlphaNotifier = ValueNotifier<double>(0.4 / 255);
+      addTearDown(subAlphaNotifier.dispose);
+      final subAlphaOpacity = Animation<double>.fromValueListenable(subAlphaNotifier);
+
+      Widget build({
+        required bool outerVisible,
+        required bool innerVisible,
+        bool outerMaintainInteractivity = true,
+      }) {
+        return _stackOverPlatformView(fill: true, <Widget>[
+          Positioned.fill(
+            child: Visibility(
+              visible: outerVisible,
+              maintainSize: true,
+              maintainAnimation: true,
+              maintainState: true,
+              maintainInteractivity: outerMaintainInteractivity,
+              child: Visibility.maintain(
+                visible: innerVisible,
+                child: Stack(
+                  children: <Widget>[
+                    _positioned(const Rect.fromLTWH(10, 50, 80, 80), _platformView(2)),
+                    _opaqueTarget(visibilityClaim),
+                  ],
+                ),
+              ),
+            ),
+          ),
+          Positioned.fill(
+            child: FadeTransition(
+              opacity: subAlphaOpacity,
+              child: Visibility.maintain(
+                visible: innerVisible,
+                child: Stack(
+                  children: <Widget>[
+                    _positioned(const Rect.fromLTWH(120, 50, 80, 80), _platformView(3)),
+                    _opaqueTarget(fadeClaim),
+                  ],
+                ),
+              ),
+            ),
+          ),
+          _sliverOverlay(<Widget>[
+            SliverVisibility.maintain(
+              visible: outerVisible,
+              sliver: SliverVisibility.maintain(
+                visible: innerVisible,
+                sliver: _sliverPvAndTarget(4),
+              ),
+            ),
+            SliverFadeTransition(
+              opacity: subAlphaOpacity,
+              sliver: SliverVisibility.maintain(
+                visible: innerVisible,
+                sliver: _sliverPvAndTarget(5),
+              ),
+            ),
+          ]),
+        ]);
+      }
+
+      // Outer unpainted wrappers keep inner visible: true subtrees unpainted:
+      // PVs 2..5 start no groups, while interactive targets still claim on PV 1.
+      await tester.pumpWidget(build(outerVisible: false, innerVisible: true));
+      expect(find.byType(PlatformViewSurface, skipOffstage: false), findsNWidgets(5));
+      expect(_lastRegions(), <int, Set<Rect>>{
+        1: <Rect>{visibilityClaim, fadeClaim, sliverVisibilityClaim, sliverFadeClaim},
+      });
+
+      // Outer Visibility with maintainInteractivity: false suppresses both PV 2
+      // and visibilityClaim even though inner Visibility.maintain is visible.
+      await tester.pumpWidget(
+        build(outerVisible: false, innerVisible: true, outerMaintainInteractivity: false),
+      );
+      expect(_lastRegions(), <int, Set<Rect>>{
+        1: <Rect>{fadeClaim, sliverVisibilityClaim, sliverFadeClaim},
+      });
+
+      // Making outer wrappers painted while inner stays visible brings PVs 2..5
+      // online (under firstIsTop, PV 5 paints before PV 4).
+      subAlphaNotifier.value = 0.5 / 255;
+      await tester.pumpWidget(build(outerVisible: true, innerVisible: true));
+      expect(_lastRegions().keys, <int>[1, 2, 3, 5, 4]);
+      expect(_lastRegions(), <int, Set<Rect>>{
+        1: <Rect>{},
+        2: <Rect>{visibilityClaim},
+        3: <Rect>{fadeClaim},
+        5: <Rect>{sliverFadeClaim},
+        4: <Rect>{sliverVisibilityClaim},
+      });
+
+      // Hiding the inner Visibility.maintain wrappers drops PVs 2..5 again
+      // while outer wrappers stay painted, keeping claims on PV 1.
+      await tester.pumpWidget(build(outerVisible: true, innerVisible: false));
+      expect(_lastRegions(), <int, Set<Rect>>{
+        1: <Rect>{visibilityClaim, fadeClaim, sliverVisibilityClaim, sliverFadeClaim},
+      });
+    },
+  );
+
+  testWidgets('paintsChild asserts its argument is a child, and visibility and sub-alpha opacity '
+      'toggles schedule frames without semantics', (WidgetTester tester) async {
+    enablePass(tester);
+    final subAlphaNotifier = ValueNotifier<double>(0.4 / 255);
+    addTearDown(subAlphaNotifier.dispose);
+    final subAlphaOpacity = Animation<double>.fromValueListenable(subAlphaNotifier);
+
+    final unrelatedBox = RenderConstrainedBox(additionalConstraints: const BoxConstraints());
+    final unrelatedSliver = RenderSliverToBoxAdapter();
+    addTearDown(unrelatedBox.dispose);
+    addTearDown(unrelatedSliver.dispose);
+
+    Widget build({required bool boxVisible, required bool sliverVisible}) {
+      return Directionality(
+        textDirection: TextDirection.ltr,
+        child: Stack(
+          children: <Widget>[
+            _positioned(
+              const Rect.fromLTWH(0, 0, 100, 100),
+              Visibility.maintain(visible: boxVisible, child: _platformView(1)),
+            ),
+            _positioned(
+              const Rect.fromLTWH(120, 0, 100, 100),
+              FadeTransition(opacity: subAlphaOpacity, child: _platformView(3)),
+            ),
+            Positioned.fill(
+              child: CustomScrollView(
+                hitTestBehavior: HitTestBehavior.deferToChild,
+                slivers: <Widget>[
+                  SliverVisibility.maintain(
+                    visible: sliverVisible,
+                    sliver: SliverToBoxAdapter(
+                      child: SizedBox(height: 100, child: _platformView(2)),
+                    ),
+                  ),
+                  SliverFadeTransition(
+                    opacity: subAlphaOpacity,
+                    sliver: SliverToBoxAdapter(
+                      child: SizedBox(height: 100, child: _platformView(4)),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      );
+    }
+
+    // All attached platform views are unpainted, so the cached payload is null.
+    await tester.pumpWidget(build(boxVisible: false, sliverVisible: false));
+    expect(tester.binding.semanticsEnabled, isFalse);
+    expect(find.byType(PlatformViewSurface, skipOffstage: false), findsNWidgets(4));
+    expect(_lastPayload(), isNull);
+
+    // paintsChild asserts in debug mode that its argument is a direct child.
+    expect(
+      () => tester.renderObject(find.byType(Visibility)).paintsChild(unrelatedBox),
+      throwsAssertionError,
+    );
+    expect(
+      () => tester.renderObject(find.byType(FadeTransition)).paintsChild(unrelatedBox),
+      throwsAssertionError,
+    );
+    expect(
+      () => tester.renderObject(find.byType(SliverVisibility)).paintsChild(unrelatedSliver),
+      throwsAssertionError,
+    );
+    expect(
+      () => tester.renderObject(find.byType(SliverFadeTransition)).paintsChild(unrelatedSliver),
+      throwsAssertionError,
+    );
+
+    // Toggling Visibility and SliverVisibility without semantics updates and
+    // clears regions back to null.
+    await tester.pumpWidget(build(boxVisible: true, sliverVisible: false));
+    expect(_lastRegions().keys, <int>[1]);
+    await tester.pumpWidget(build(boxVisible: false, sliverVisible: true));
+    expect(_lastRegions().keys, <int>[2]);
+    await tester.pumpWidget(build(boxVisible: false, sliverVisible: false));
+    expect(_lastPayload(), isNull);
+    expect(tester.binding.hasScheduledFrame, isFalse);
+
+    // Driving animated opacity directly across 0.5 / 255 without semantics
+    // schedules a frame and updates / clears regions.
+    subAlphaNotifier.value = 0.5 / 255;
+    expect(tester.binding.hasScheduledFrame, isTrue);
+    await tester.pump();
+    expect(_lastRegions().keys, <int>[3, 4]);
+
+    expect(tester.binding.hasScheduledFrame, isFalse);
+    subAlphaNotifier.value = 0.49 / 255;
+    expect(tester.binding.hasScheduledFrame, isTrue);
+    await tester.pump();
+    expect(_lastPayload(), isNull);
+  }, semanticsEnabled: false);
+
+  testWidgets(
+    'directly toggling a RenderSliverIgnorePointer schedules a frame that updates the regions',
+    (WidgetTester tester) async {
+      enablePass(tester);
+      const sliverButton = Rect.fromLTWH(0, 0, 800, 60);
+
+      await tester.pumpWidget(
+        _stackOverPlatformView(fill: true, <Widget>[
+          _sliverOverlay(const <Widget>[
+            SliverIgnorePointer(
+              sliver: SliverToBoxAdapter(
+                child: SizedBox(height: 60, child: Listener(behavior: HitTestBehavior.opaque)),
+              ),
+            ),
+          ]),
+        ]),
+      );
+      expect(_lastRegions(), <int, Set<Rect>>{1: <Rect>{}});
+      expect(tester.binding.semanticsEnabled, isFalse);
+      expect(tester.binding.hasScheduledFrame, isFalse);
+
+      // Without semantics, only the hit-test region pass needs a new frame.
+      tester.renderObject<RenderSliverIgnorePointer>(find.byType(SliverIgnorePointer)).ignoring =
+          false;
+      expect(tester.binding.hasScheduledFrame, isTrue);
+      await tester.pump();
+      expect(_lastRegions(), <int, Set<Rect>>{
+        1: <Rect>{sliverButton},
+      });
+    },
+    semanticsEnabled: false,
+  );
 }

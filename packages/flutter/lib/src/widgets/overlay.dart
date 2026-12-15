@@ -22,6 +22,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/scheduler.dart';
 
+import '../rendering/_hit_test_regions.dart';
 import 'basic.dart';
 import 'framework.dart';
 import 'layout_builder.dart';
@@ -369,6 +370,21 @@ class _OverlayEntryWidgetState extends State<_OverlayEntryWidget> {
   late final Iterable<_RenderDeferredLayoutBox> _hitTestOrderIterable = _createChildIterable(
     reversed: true,
   );
+
+  void _visitOverlayPortalChildrenInPaintOrder(RenderObjectVisitor visitor) {
+    final LinkedList<_OverlayEntryLocation>? children = _sortedTheaterSiblings;
+    if (children == null || children.isEmpty) {
+      return;
+    }
+    _OverlayEntryLocation? candidate = children.first;
+    while (candidate != null) {
+      final _RenderDeferredLayoutBox? renderBox = candidate._overlayChildRenderBox;
+      candidate = candidate.next;
+      if (renderBox != null) {
+        visitor(renderBox);
+      }
+    }
+  }
 
   // The following uses sync* because hit-testing is lazy, and LinkedList as a
   // Iterable doesn't support concurrent modification.
@@ -1201,9 +1217,11 @@ class _TheaterParentData extends StackParentData {
       overlayEntry?._overlayEntryStateNotifier?.value!._hitTestOrderIterable.iterator;
 
   // A convenience method for traversing `paintOrderIterator` with a
-  // [RenderObjectVisitor].
-  void visitOverlayPortalChildrenOnOverlayEntry(RenderObjectVisitor visitor) =>
-      overlayEntry?._overlayEntryStateNotifier?.value!._paintOrderIterable.forEach(visitor);
+  // [RenderObjectVisitor] without allocating a sync* iterator.
+  void visitOverlayPortalChildrenOnOverlayEntry(RenderObjectVisitor visitor) => overlayEntry
+      ?._overlayEntryStateNotifier
+      ?.value!
+      ._visitOverlayPortalChildrenInPaintOrder(visitor);
 }
 
 class _RenderTheater extends RenderBox
@@ -1217,6 +1235,24 @@ class _RenderTheater extends RenderBox
   }) : assert(skipCount >= 0),
        _skipCount = skipCount {
     addAll(children);
+    // Gate on (kIsWeb || kDebugMode) so non-web release/profile builds
+    // tree-shake the hit-test region hook machinery completely.
+    if (kIsWeb || kDebugMode) {
+      registerHitTestRegionPaintOrderVisitor(this, _visitChildrenInPaintOrder);
+    }
+  }
+
+  // Mirrors [paint]. For a theater, this skips the offstage children and
+  // includes the children of OverlayPortals right after the onstage child
+  // they are painted on top of.
+  void _visitChildrenInPaintOrder(RenderObjectVisitor visitor) {
+    RenderBox? child = _firstOnstageChild;
+    while (child != null) {
+      visitor(child);
+      final childParentData = child.parentData! as _TheaterParentData;
+      childParentData.visitOverlayPortalChildrenOnOverlayEntry(visitor);
+      child = childParentData.nextSibling;
+    }
   }
 
   @override
