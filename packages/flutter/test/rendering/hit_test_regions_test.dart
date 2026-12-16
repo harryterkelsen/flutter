@@ -2205,43 +2205,46 @@ void main() {
       );
     });
 
-    test('claims are grouped under the platform view painted most recently before them when uncovered', () {
-      // Full-screen barrier covers PV1 and empties its uncovered rects, so
-      // onlyOverPv1 is dropped while PV2 still receives buttonOverPv2.
-      const buttonOverPv1 = Rect.fromLTWH(20, 30, 80, 40);
-      const barrier = Rect.fromLTWH(0, 0, 800, 600);
-      const dialogHeader = Rect.fromLTWH(100, 100, 200, 40);
-      const buttonOverPv2 = Rect.fromLTWH(120, 160, 50, 30);
-      const onlyOverPv1 = Rect.fromLTWH(320, 20, 40, 40);
-      RenderStack buildBarrierStack(Rect cover) => _stack(<RenderBox>[
-        _at(const Rect.fromLTWH(0, 0, 400, 400), _platformView(1)),
-        _at(buttonOverPv1, _hitTarget()),
-        _at(cover, _hitTarget()),
-        _at(dialogHeader, _hitTarget()),
-        _at(const Rect.fromLTWH(100, 140, 200, 200), _platformView(2)),
-        _at(buttonOverPv2, _hitTarget()),
-        _at(onlyOverPv1, _hitTarget()),
-      ]);
-      expectRegionsWithParity(
-        buildBarrierStack(barrier),
-        _payload(<int, List<Rect>>{
-          1: <Rect>[barrier],
-          2: <Rect>[buttonOverPv2],
-        }),
-        byteIdentical: true,
-        reason: 'full barrier covers PV1',
-      );
-      const partialBarrier = Rect.fromLTWH(0, 0, 300, 600);
-      expectRegionsWithParity(
-        buildBarrierStack(partialBarrier),
-        _payload(<int, List<Rect>>{
-          1: <Rect>[partialBarrier],
-          2: <Rect>[buttonOverPv2, onlyOverPv1],
-        }),
-        byteIdentical: true,
-        reason: 'partial barrier leaves PV1 strip uncovered',
-      );
-    });
+    test(
+      'claims are grouped under the platform view painted most recently before them when uncovered',
+      () {
+        // Full-screen barrier covers PV1 and empties its uncovered rects, so
+        // onlyOverPv1 is dropped while PV2 still receives buttonOverPv2.
+        const buttonOverPv1 = Rect.fromLTWH(20, 30, 80, 40);
+        const barrier = Rect.fromLTWH(0, 0, 800, 600);
+        const dialogHeader = Rect.fromLTWH(100, 100, 200, 40);
+        const buttonOverPv2 = Rect.fromLTWH(120, 160, 50, 30);
+        const onlyOverPv1 = Rect.fromLTWH(320, 20, 40, 40);
+        RenderStack buildBarrierStack(Rect cover) => _stack(<RenderBox>[
+          _at(const Rect.fromLTWH(0, 0, 400, 400), _platformView(1)),
+          _at(buttonOverPv1, _hitTarget()),
+          _at(cover, _hitTarget()),
+          _at(dialogHeader, _hitTarget()),
+          _at(const Rect.fromLTWH(100, 140, 200, 200), _platformView(2)),
+          _at(buttonOverPv2, _hitTarget()),
+          _at(onlyOverPv1, _hitTarget()),
+        ]);
+        expectRegionsWithParity(
+          buildBarrierStack(barrier),
+          _payload(<int, List<Rect>>{
+            1: <Rect>[barrier],
+            2: <Rect>[buttonOverPv2],
+          }),
+          byteIdentical: true,
+          reason: 'full barrier covers PV1',
+        );
+        const partialBarrier = Rect.fromLTWH(0, 0, 300, 600);
+        expectRegionsWithParity(
+          buildBarrierStack(partialBarrier),
+          _payload(<int, List<Rect>>{
+            1: <Rect>[partialBarrier],
+            2: <Rect>[buttonOverPv2, onlyOverPv1],
+          }),
+          byteIdentical: true,
+          reason: 'partial barrier leaves PV1 strip uncovered',
+        );
+      },
+    );
 
     test('paint clips, empty boxes, edge-touching boxes, singular/non-finite transforms, '
         'and unlaid-out roots are handled accurately', () {
