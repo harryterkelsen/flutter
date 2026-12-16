@@ -701,8 +701,6 @@ void main() {
         },
       );
 
-      // Tests for the flag already on before enablePass/configureTestView live
-      // in this group so they share its setUpAll/tearDownAll fixture.
       testWidgets('$helper restores the initial flag value on teardown', (
         WidgetTester tester,
       ) async {
@@ -2286,7 +2284,7 @@ void main() {
     },
   );
 
-  // The second call sees the flag that the first call (or the test) turned on,
+  // The second call sees the flag that the first call turned on,
   // so only the first call's teardown may decide the final value.
   for (final (String name, void Function(WidgetTester) helper)
       in <(String, void Function(WidgetTester))>[
@@ -2306,7 +2304,6 @@ void main() {
       });
 
       helper(tester);
-      isAutomaticPointerInterceptorsEnabled = true;
       helper(tester);
       expect(isAutomaticPointerInterceptorsEnabled, isTrue);
       expect(debugCheckHitTestRegions, isTrue);

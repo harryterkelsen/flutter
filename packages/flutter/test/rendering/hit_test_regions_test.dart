@@ -2420,8 +2420,6 @@ void main() {
           2: [claimOverMirroredPv],
         }, scale: 2.0),
       );
-      // A NaN translation cannot be inverted safely during debug hit-test checks.
-      debugCheckHitTestRegions = false;
       expect(
         regionsFor(
           _stack([_at(_ltwh(100, 100, 200, 100), _translated(double.nan, 0, _platformView(3)))]),
@@ -4594,8 +4592,6 @@ void main() {
       binding.renderView.configuration = _viewConfiguration(devicePixelRatio: 2.0);
 
       // 1. Non-finite transformed claim must not mark own bounds claimed or skip child targets.
-      // Synthetic visitor does not mirror the claim in hitTest.
-      debugCheckHitTestRegions = false;
       final Rect childRect = _ltwh(10, 10, 40, 40);
       final nonFiniteClaimContainer = RenderProxyBox(_stack([_targetAt(childRect)]));
       registerHitTestRegionVisitor(nonFiniteClaimContainer, (HitTestRegionVisitor visitor) {
@@ -6315,6 +6311,16 @@ void main() {
       return errors;
     }
 
+    ({Float64List? regions, List<FlutterErrorDetails> errors}) captureRegions(
+      Float64List? Function() runFrame,
+    ) {
+      Float64List? regions;
+      final List<FlutterErrorDetails> errors = captureFrameErrors(() {
+        regions = runFrame();
+      });
+      return (regions: regions, errors: errors);
+    }
+
     List<String> errorSummaries(List<FlutterErrorDetails> errors) {
       return <String>[
         for (final FlutterErrorDetails e in errors) e.exceptionAsString().split('\n').first,
@@ -6348,10 +6354,12 @@ void main() {
         _at(const Rect.fromLTWH(0, 0, 200, 200), RenderProxyBox(unclaimedBox)),
       ]);
 
-      Float64List? payloadWithCheck;
-      final List<FlutterErrorDetails> firstFrameErrors = captureFrameErrors(() {
-        payloadWithCheck = regionsFor(root);
-      });
+      final (
+        regions: Float64List? payloadWithCheck,
+        errors: List<FlutterErrorDetails> firstFrameErrors,
+      ) = captureRegions(
+        () => regionsFor(root),
+      );
       expect(payloadWithCheck, _payload(<int, List<Rect>>{1: <Rect>[]}));
       expect(firstFrameErrors, hasLength(1));
       expect(firstFrameErrors.single.toString(), contains(describeIdentity(unclaimedBox)));
@@ -6361,10 +6369,12 @@ void main() {
       expect(secondFrameErrors.single.toString(), contains(describeIdentity(unclaimedBox)));
 
       debugCheckHitTestRegions = false;
-      Float64List? payloadWithoutCheck;
-      final List<FlutterErrorDetails> disabledErrors = captureFrameErrors(() {
-        payloadWithoutCheck = regionsAfterFrame();
-      });
+      final (
+        regions: Float64List? payloadWithoutCheck,
+        errors: List<FlutterErrorDetails> disabledErrors,
+      ) = captureRegions(
+        regionsAfterFrame,
+      );
       expect(disabledErrors, isEmpty);
       expect(payloadWithoutCheck, equals(payloadWithCheck));
     });
@@ -6377,10 +6387,12 @@ void main() {
         _at(overclaimedRect, RenderProxyBox(overclaimingBox)),
       ]);
 
-      Float64List? payloadWithCheck;
-      final List<FlutterErrorDetails> firstFrameErrors = captureFrameErrors(() {
-        payloadWithCheck = regionsFor(root);
-      });
+      final (
+        regions: Float64List? payloadWithCheck,
+        errors: List<FlutterErrorDetails> firstFrameErrors,
+      ) = captureRegions(
+        () => regionsFor(root),
+      );
       expect(
         payloadWithCheck,
         _payload(<int, List<Rect>>{
@@ -6395,10 +6407,12 @@ void main() {
       expect(secondFrameErrors.single.toString(), contains(describeIdentity(overclaimingBox)));
 
       debugCheckHitTestRegions = false;
-      Float64List? payloadWithoutCheck;
-      final List<FlutterErrorDetails> disabledErrors = captureFrameErrors(() {
-        payloadWithoutCheck = regionsAfterFrame();
-      });
+      final (
+        regions: Float64List? payloadWithoutCheck,
+        errors: List<FlutterErrorDetails> disabledErrors,
+      ) = captureRegions(
+        regionsAfterFrame,
+      );
       expect(disabledErrors, isEmpty);
       expect(payloadWithoutCheck, equals(payloadWithCheck));
     });
@@ -6418,10 +6432,9 @@ void main() {
         _at(opaqueOverPv2, _hitTarget()),
       ]);
 
-      Float64List? regions;
-      final List<FlutterErrorDetails> errors = captureFrameErrors(() {
-        regions = regionsFor(root);
-      });
+      final (:Float64List? regions, :List<FlutterErrorDetails> errors) = captureRegions(
+        () => regionsFor(root),
+      );
       expect(errors, isEmpty);
       expect(
         regions,
@@ -6501,10 +6514,8 @@ void main() {
       expect(uncheckedPayload, isNotNull);
 
       debugCheckHitTestRegions = true;
-      Float64List? checkedPayload;
-      final List<FlutterErrorDetails> errors = captureFrameErrors(() {
-        checkedPayload = regionsAfterFrame();
-      });
+      final (regions: Float64List? checkedPayload, :List<FlutterErrorDetails> errors) =
+          captureRegions(regionsAfterFrame);
       expect(checkedPayload, equals(uncheckedPayload));
       expect(errors, hasLength(1));
       expect(errors.single.toString(), contains(describeIdentity(unclaimed)));
@@ -6530,10 +6541,8 @@ void main() {
           _at(const Rect.fromLTWH(220, 0, 200, 200), RenderIgnorePointer(child: _platformView(2))),
         ]),
       );
-      Float64List? validPayload;
-      final List<FlutterErrorDetails> validErrors = captureFrameErrors(() {
-        validPayload = regionsFor(validRoot);
-      });
+      final (regions: Float64List? validPayload, errors: List<FlutterErrorDetails> validErrors) =
+          captureRegions(() => regionsFor(validRoot));
       expect(validErrors, isEmpty);
       expect(validPayload, _payload(<int, List<Rect>>{1: <Rect>[], 2: <Rect>[]}));
 
@@ -6580,10 +6589,9 @@ void main() {
         _at(unclaimedRect, unclaimedPaint),
       ]);
 
-      Float64List? regions;
-      final List<FlutterErrorDetails> errors = captureFrameErrors(() {
-        regions = regionsFor(root);
-      });
+      final (:Float64List? regions, :List<FlutterErrorDetails> errors) = captureRegions(
+        () => regionsFor(root),
+      );
       expect(
         regions,
         _payload(<int, List<Rect>>{
@@ -6638,10 +6646,9 @@ void main() {
         _at(const Rect.fromLTWH(180, 100, 60, 60), unclaimedAbsorberRegion),
       ]);
 
-      Float64List? regions;
-      final List<FlutterErrorDetails> errors = captureFrameErrors(() {
-        regions = regionsFor(root);
-      });
+      final (:Float64List? regions, :List<FlutterErrorDetails> errors) = captureRegions(
+        () => regionsFor(root),
+      );
       expect(
         regions,
         _payload(<int, List<Rect>>{
@@ -6739,10 +6746,9 @@ void main() {
         ),
       ]);
 
-      Float64List? regions;
-      final List<FlutterErrorDetails> errors = captureFrameErrors(() {
-        regions = regionsFor(root);
-      });
+      final (:Float64List? regions, :List<FlutterErrorDetails> errors) = captureRegions(
+        () => regionsFor(root),
+      );
       expect(
         regions,
         _payload(<int, List<Rect>>{
@@ -6822,10 +6828,9 @@ void main() {
       for (var i = 0; i < steps.length; i++) {
         final (CustomPainter? painter, bool claims) = steps[i];
         toggledPaint.foregroundPainter = painter;
-        Float64List? regions;
-        final List<FlutterErrorDetails> errors = captureFrameErrors(() {
-          regions = i == 0 ? regionsFor(root) : regionsAfterFrame();
-        });
+        final (:Float64List? regions, :List<FlutterErrorDetails> errors) = captureRegions(
+          () => i == 0 ? regionsFor(root) : regionsAfterFrame(),
+        );
         expect(errors, isEmpty, reason: 'step $i');
         expect(
           regions,
@@ -6917,10 +6922,9 @@ void main() {
         ),
       ]);
 
-      Float64List? regions;
-      final List<FlutterErrorDetails> errors = captureFrameErrors(() {
-        regions = regionsFor(root);
-      });
+      final (:Float64List? regions, :List<FlutterErrorDetails> errors) = captureRegions(
+        () => regionsFor(root),
+      );
       expect(
         regions,
         _payload(<int, List<Rect>>{
@@ -7094,10 +7098,9 @@ void main() {
           ]),
         );
 
-        Float64List? regions;
-        final List<FlutterErrorDetails> errors = captureFrameErrors(() {
-          regions = regionsFor(root);
-        });
+        final (:Float64List? regions, :List<FlutterErrorDetails> errors) = captureRegions(
+          () => regionsFor(root),
+        );
         expect(
           regions,
           axis == Axis.horizontal
@@ -7196,10 +7199,9 @@ void main() {
         ]),
       );
 
-      Float64List? regions;
-      final List<FlutterErrorDetails> errors = captureFrameErrors(() {
-        regions = regionsFor(root);
-      });
+      final (:Float64List? regions, :List<FlutterErrorDetails> errors) = captureRegions(
+        () => regionsFor(root),
+      );
       expect(
         regions,
         _payload(<int, List<Rect>>{
@@ -7326,10 +7328,9 @@ void main() {
         _at(const Rect.fromLTWH(0, 240, 200, 100), rotatedHost),
       ]);
 
-      Float64List? regions;
-      final List<FlutterErrorDetails> errors = captureFrameErrors(() {
-        regions = regionsFor(root);
-      });
+      final (:Float64List? regions, :List<FlutterErrorDetails> errors) = captureRegions(
+        () => regionsFor(root),
+      );
       expect(
         regions,
         _payloadCloseTo(<int, List<Rect>>{
@@ -7596,10 +7597,9 @@ void main() {
         ),
       ]);
 
-      Float64List? regions;
-      final List<FlutterErrorDetails> errors = captureFrameErrors(() {
-        regions = regionsFor(root);
-      });
+      final (:Float64List? regions, :List<FlutterErrorDetails> errors) = captureRegions(
+        () => regionsFor(root),
+      );
       expect(
         regions,
         _payload(<int, List<Rect>>{
@@ -7690,10 +7690,9 @@ void main() {
         _at(const Rect.fromLTWH(220, 120, 100, 100), ignoredSliverAbsorberHost),
       ]);
 
-      Float64List? regions;
-      final List<FlutterErrorDetails> errors = captureFrameErrors(() {
-        regions = regionsFor(root);
-      });
+      final (:Float64List? regions, :List<FlutterErrorDetails> errors) = captureRegions(
+        () => regionsFor(root),
+      );
       expect(
         regions,
         _payload(<int, List<Rect>>{
@@ -7772,10 +7771,12 @@ void main() {
         _at(const Rect.fromLTWH(0, 0, 100, 100), _platformView(2)),
         _at(const Rect.fromLTWH(0, 0, 100, 100), _OverclaimingHitBox()),
       ]);
-      Float64List? singularRegions;
-      final List<FlutterErrorDetails> singularErrors = captureFrameErrors(() {
-        singularRegions = regionsFor(singularRoot);
-      });
+      final (
+        regions: Float64List? singularRegions,
+        errors: List<FlutterErrorDetails> singularErrors,
+      ) = captureRegions(
+        () => regionsFor(singularRoot),
+      );
       expect(singularRegions, isNull);
       expect(singularErrors, isEmpty);
 
@@ -7792,10 +7793,12 @@ void main() {
         _at(const Rect.fromLTWH(0, 0, 100, 100), _platformView(3)),
         _at(const Rect.fromLTWH(0, 0, 100, 100), _OverclaimingHitBox()),
       ]);
-      Float64List? overflowRegions;
-      final List<FlutterErrorDetails> overflowErrors = captureFrameErrors(() {
-        overflowRegions = regionsFor(overflowInverseRoot);
-      });
+      final (
+        regions: Float64List? overflowRegions,
+        errors: List<FlutterErrorDetails> overflowErrors,
+      ) = captureRegions(
+        () => regionsFor(overflowInverseRoot),
+      );
       expect(overflowRegions, isNotNull);
       expect(overflowErrors, isEmpty);
     });
@@ -7848,10 +7851,9 @@ void main() {
         _at(const Rect.fromLTWH(0, 120, 200, 200), sliverGroupViewport),
       ]);
 
-      Float64List? regions;
-      final List<FlutterErrorDetails> errors = captureFrameErrors(() {
-        regions = regionsFor(root);
-      });
+      final (:Float64List? regions, :List<FlutterErrorDetails> errors) = captureRegions(
+        () => regionsFor(root),
+      );
       expect(
         regions,
         _payload(<int, List<Rect>>{

@@ -287,8 +287,10 @@ bool debugEnableHitTestRegionsOnAllPlatforms = false;
 /// under-claims or over-claims a region over a platform view.
 ///
 /// By default this is turned off because running additional hit tests on every
-/// frame is expensive. Turn this on in tests to validate custom hit-test region
-/// visitors.
+/// frame is expensive. Turn this on in tests to validate that render objects'
+/// computed hit-test regions agree with their [RenderBox.hitTest]
+/// implementations (including custom `hitTest` overrides and internal hit-test
+/// region visitors).
 ///
 /// See also:
 ///
