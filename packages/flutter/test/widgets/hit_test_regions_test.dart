@@ -2736,14 +2736,9 @@ void main() {
                     rect: topBar,
                     child: const ColoredBox(color: Color(0xFF112233)),
                   ),
-                  Positioned.fromRect(
-                    rect: const Rect.fromLTWH(20, 10, 120, 60),
-                    child: ClipRect(
-                      child: _VisitCounter(
-                        key: topToolbarKey,
-                        child: const Listener(behavior: HitTestBehavior.opaque),
-                      ),
-                    ),
+                  _positionedClippedVisitCounter(
+                    const Rect.fromLTWH(20, 10, 120, 60),
+                    topToolbarKey,
                   ),
                   _opaqueTarget(bottomButton),
                 ],
@@ -2782,15 +2777,7 @@ void main() {
               child: _platformView(2),
             ),
             _opaqueTarget(dialogButton),
-            Positioned.fromRect(
-              rect: const Rect.fromLTWH(350, 20, 40, 40),
-              child: ClipRect(
-                child: _VisitCounter(
-                  key: onlyOverPv1Key,
-                  child: const Listener(behavior: HitTestBehavior.opaque),
-                ),
-              ),
-            ),
+            _positionedClippedVisitCounter(const Rect.fromLTWH(350, 20, 40, 40), onlyOverPv1Key),
           ],
         ),
       );
@@ -2837,16 +2824,6 @@ void main() {
       final GlobalKey topCounterKey = GlobalKey();
       final GlobalKey bottomCounterKey = GlobalKey();
 
-      Widget countedTarget(Rect rect, GlobalKey key) => Positioned.fromRect(
-        rect: rect,
-        child: ClipRect(
-          child: _VisitCounter(
-            key: key,
-            child: const Listener(behavior: HitTestBehavior.opaque),
-          ),
-        ),
-      );
-
       Widget buildTree({required bool showTop, required Rect bottomRect}) => Directionality(
         textDirection: TextDirection.ltr,
         child: Stack(
@@ -2854,8 +2831,8 @@ void main() {
             Positioned.fromRect(rect: pvRect, child: _platformView(1)),
             if (showTop) _opaqueTarget(topBar),
             _opaqueTarget(bottomRect),
-            countedTarget(topTarget, topCounterKey),
-            countedTarget(bottomTarget, bottomCounterKey),
+            _positionedClippedVisitCounter(topTarget, topCounterKey),
+            _positionedClippedVisitCounter(bottomTarget, bottomCounterKey),
           ],
         ),
       );
@@ -2991,6 +2968,16 @@ Widget _multiViewStack({
 
 Widget _positionedPlatformView(Widget child) =>
     _positioned(const Rect.fromLTWH(0, 0, 200, 200), child);
+
+Widget _positionedClippedVisitCounter(Rect rect, GlobalKey key) => Positioned.fromRect(
+  rect: rect,
+  child: ClipRect(
+    child: _VisitCounter(
+      key: key,
+      child: const Listener(behavior: HitTestBehavior.opaque),
+    ),
+  ),
+);
 
 Widget _positionedTranslatedPlatformView(Rect rect, int viewId, Offset offset) {
   return Positioned.fromRect(

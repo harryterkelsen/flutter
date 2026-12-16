@@ -877,8 +877,8 @@ bool _rectContains(Rect outer, Rect inner) {
 // dropping fully contained rects, and replacing 1-strip edge trims in place) so
 // 1 -> 0 removals free slots before Pass 2 considers 2–4-strip splits. Pass 2
 // splits a remaining overlapping rect into its disjoint remainder strips only
-// when the resulting length stays within [_maxUncoveredRectsPerPlatformView]
-// (8); otherwise that rect is left unsplit so [uncovered] always remains a
+// when the resulting length stays within [_maxUncoveredRectsPerPlatformView];
+// otherwise that rect is left unsplit so [uncovered] always remains a
 // conservative superset of the true uncovered area.
 void _subtractRectFromUncovered(List<Rect> uncovered, Rect claimed) {
   assert(claimed.isFinite && !claimed.isEmpty);
@@ -943,17 +943,19 @@ void _subtractRectFromUncovered(List<Rect> uncovered, Rect claimed) {
         (hasTop ? 1 : 0) + (hasBottom ? 1 : 0) + (hasLeft ? 1 : 0) + (hasRight ? 1 : 0);
     assert(stripCount >= 2 && stripCount <= 4);
     if (uncovered.length - 1 + stripCount > _maxUncoveredRectsPerPlatformView) {
+      // Leave this rect unsplit and keep scanning so a smaller subsequent split
+      // (2 or 3 strips) can still fit within the cap.
       continue;
     }
-    final double interTop = hasTop ? claimed.top : u.top;
-    final double interBottom = hasBottom ? claimed.bottom : u.bottom;
+    final double overlapTop = hasTop ? claimed.top : u.top;
+    final double overlapBottom = hasBottom ? claimed.bottom : u.bottom;
     var replacedFirst = false;
     if (hasTop) {
-      uncovered[i] = Rect.fromLTRB(u.left, u.top, u.right, interTop);
+      uncovered[i] = Rect.fromLTRB(u.left, u.top, u.right, overlapTop);
       replacedFirst = true;
     }
     if (hasBottom) {
-      final bottom = Rect.fromLTRB(u.left, interBottom, u.right, u.bottom);
+      final bottom = Rect.fromLTRB(u.left, overlapBottom, u.right, u.bottom);
       if (!replacedFirst) {
         uncovered[i] = bottom;
         replacedFirst = true;
@@ -962,7 +964,7 @@ void _subtractRectFromUncovered(List<Rect> uncovered, Rect claimed) {
       }
     }
     if (hasLeft) {
-      final left = Rect.fromLTRB(u.left, interTop, claimed.left, interBottom);
+      final left = Rect.fromLTRB(u.left, overlapTop, claimed.left, overlapBottom);
       if (!replacedFirst) {
         uncovered[i] = left;
         replacedFirst = true;
@@ -972,7 +974,7 @@ void _subtractRectFromUncovered(List<Rect> uncovered, Rect claimed) {
     }
     if (hasRight) {
       assert(replacedFirst);
-      uncovered.add(Rect.fromLTRB(claimed.right, interTop, u.right, interBottom));
+      uncovered.add(Rect.fromLTRB(claimed.right, overlapTop, u.right, overlapBottom));
     }
     if (uncovered.length >= _maxUncoveredRectsPerPlatformView) {
       break;
@@ -1217,7 +1219,7 @@ bool _isInterceptablePlatformView(PlatformViewRenderBox view) {
 ///   group tracks a conservative list of uncovered remainder rectangles
 ///   initialized to the platform view's clipped bounds and capped at
 ///   [_maxUncoveredRectsPerPlatformView] entries: whenever a claimed rectangle
-///   is kept, it is subtracted from every earlier group's uncovered rectangles
+///   is kept, it is subtracted from every group painted so far
 ///   (dropping fully covered entries and trimming single-edge overlaps in
 ///   place, and only splitting into 2–4 strips when the group stays within the
 ///   cap so the tracked rectangles remain a conservative superset of the true
@@ -1533,6 +1535,9 @@ Float64List? computeHitTestRegions(
     rects.add(claimedRect);
     assert(debugTracker == null || debugTracker.finishAddClaim(writeIndex));
 
+    // Subtract unconditionally (even when [enableEarlyStop] is false) so
+    // [overlapsAnyUncoveredPlatformView] sees the same shrinking uncovered sets
+    // in both modes and produces byte-identical output.
     var allCovered = true;
     for (var i = 0; i < groups.length; i++) {
       final List<Rect> uncoveredRects = groups[i].uncoveredRects;

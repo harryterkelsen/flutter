@@ -7747,7 +7747,6 @@ void main() {
         const Rect.fromLTWH(0, 160, 20, 20),
         for (var i = 0; i < 7; i++) Rect.fromLTWH(20.0 + i * 45, 200.0 + (i % 2) * 50, 20, 20),
       ];
-      expect(chips, hasLength(10));
 
       // Conservative fallback keeps all chips and remaining exposed areas
       // claimable while preserving the earlier top-bar trim.
@@ -7973,27 +7972,32 @@ void main() {
       const topBar = Rect.fromLTWH(0, 0, 400, 100);
       const bottomPostOrder = Rect.fromLTWH(0, 100, 400, 300);
 
-      final claimers = <({String description, RenderBox Function(RenderBox child) wrap})>[
-        (
-          description: 'RenderAbsorbPointer',
-          wrap: (RenderBox child) => RenderAbsorbPointer(child: child),
-        ),
-        (
-          description: 'RenderCustomPaint.foregroundPainter',
-          wrap: (RenderBox child) => RenderCustomPaint(
-            foregroundPainter: const _NullableHitTestPainter(true),
-            child: child,
-          ),
-        ),
-      ];
+      final claimers =
+          <({String description, bool absorbsChildren, RenderBox Function(RenderBox child) wrap})>[
+            (
+              description: 'RenderAbsorbPointer',
+              absorbsChildren: true,
+              wrap: (RenderBox child) => RenderAbsorbPointer(child: child),
+            ),
+            (
+              description: 'RenderCustomPaint.foregroundPainter',
+              absorbsChildren: false,
+              wrap: (RenderBox child) => RenderCustomPaint(
+                foregroundPainter: const _NullableHitTestPainter(true),
+                child: child,
+              ),
+            ),
+          ];
 
       for (final claimer in claimers) {
         // Post-order claim completes coverage of earlier PV1.
-        final absorbedChild = _CountingVisitChildrenBox(child: _hitTarget());
+        final _CountingVisitChildrenBox? absorbedChild = claimer.absorbsChildren
+            ? _CountingVisitChildrenBox(child: _hitTarget())
+            : null;
         final trailingSingle = _CountingVisitChildrenBox(child: _hitTarget());
-        final RenderBox singleInner = claimer.description == 'RenderAbsorbPointer'
-            ? absorbedChild
-            : _stack(<RenderBox>[_at(const Rect.fromLTWH(20, 20, 60, 60), _hitTarget())]);
+        final RenderBox singleInner =
+            absorbedChild ??
+            _stack(<RenderBox>[_at(const Rect.fromLTWH(20, 20, 60, 60), _hitTarget())]);
         final RenderStack singleRoot = _stack(<RenderBox>[
           _at(pv1Rect, _platformView(1)),
           _at(topBar, _hitTarget()),
@@ -8007,10 +8011,7 @@ void main() {
           _payload(<int, List<Rect>>{
             1: const <Rect>[topBar, bottomPostOrder],
           }),
-          pruned: <_CountingVisitChildrenBox>[
-            if (claimer.description == 'RenderAbsorbPointer') absorbedChild,
-            trailingSingle,
-          ],
+          pruned: <_CountingVisitChildrenBox>[?absorbedChild, trailingSingle],
           byteIdentical: true,
           reason: '${claimer.description} single PV',
         );
