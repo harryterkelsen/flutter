@@ -4929,9 +4929,9 @@ void main() {
 
       _expectPrunedRegions(
         root,
-        _payload(<(int, List<Rect>)>[
-          (1, <Rect>[overlayClaim]),
-        ]),
+        _payload(<int, List<Rect>>{
+          1: <Rect>[overlayClaim],
+        }),
         pruned: <_CountingVisitChildrenBox>[beforePvSubtree],
       );
 
@@ -4953,7 +4953,7 @@ void main() {
       );
       final invisibleSubtree = _CountingVisitChildrenBox(child: _platformView(2));
       final nonHitTestableSubtree = _CountingVisitChildrenBox(
-        child: _NonHitTestablePlatformViewRenderBox(controller: FakePlatformViewController(6)),
+        child: _NonHitTestablePlatformViewRenderBox(6),
       );
       final unlaidOutPv = _SizeReadingPlatformViewRenderBox(
         controller: FakePlatformViewController(7),
@@ -4987,9 +4987,9 @@ void main() {
 
       _expectPrunedRegions(
         root,
-        _payload(<(int, List<Rect>)>[
-          (5, <Rect>[claimOverPv5]),
-        ]),
+        _payload(<int, List<Rect>>{
+          5: <Rect>[claimOverPv5],
+        }),
         pruned: <_CountingVisitChildrenBox>[
           transparentSubtree,
           invisibleSubtree,
@@ -5076,10 +5076,10 @@ void main() {
 
         _expectPrunedRegions(
           root,
-          _payload(<(int, List<Rect>)>[
-            (1, testCase.expectedPv1Rects),
-            (2, <Rect>[claimOverPv2]),
-          ]),
+          _payload(<int, List<Rect>>{
+            1: testCase.expectedPv1Rects,
+            2: <Rect>[claimOverPv2],
+          }),
           pruned: <_CountingVisitChildrenBox>[pruned],
           reason: testCase.description,
         );
@@ -5117,10 +5117,10 @@ void main() {
       branchA.visitChildrenCount = 0;
       branchB.visitChildrenCount = 0;
       compositeOwner(owner);
-      final Float64List expectedFrame1 = _payload(<(int, List<Rect>)>[
-        (1, <Rect>[claimInBranchA]),
-        (2, <Rect>[claimOverPv2]),
-      ]);
+      final Float64List expectedFrame1 = _payload(<int, List<Rect>>{
+        1: <Rect>[claimInBranchA],
+        2: <Rect>[claimOverPv2],
+      });
       expect(debugLastHitTestRegionsFor(owner), equals(expectedFrame1));
       expect(attached.last, equals(expectedFrame1));
       expect(branchB.visitChildrenCount, 0);
@@ -5133,10 +5133,10 @@ void main() {
       branchA.visitChildrenCount = 0;
       branchB.visitChildrenCount = 0;
       compositeOwner(owner);
-      final Float64List expectedFrame2 = _payload(<(int, List<Rect>)>[
-        (1, <Rect>[fullCoverInBranchB]),
-        (2, <Rect>[claimOverPv2]),
-      ]);
+      final Float64List expectedFrame2 = _payload(<int, List<Rect>>{
+        1: <Rect>[fullCoverInBranchB],
+        2: <Rect>[claimOverPv2],
+      });
       expect(debugLastHitTestRegionsFor(owner), equals(expectedFrame2));
       expect(attached.last, equals(expectedFrame2));
       expect(branchB.visitChildrenCount, 1);
@@ -5148,10 +5148,10 @@ void main() {
       stackB.remove(pv1Box);
       branchA.visitChildrenCount = 0;
       branchB.visitChildrenCount = 0;
-      flushOwner(owner);
-      final Float64List expectedFrame3 = _payload(<(int, List<Rect>)>[
-        (2, <Rect>[claimOverPv2]),
-      ]);
+      layoutAndFlushRegions(owner);
+      final Float64List expectedFrame3 = _payload(<int, List<Rect>>{
+        2: <Rect>[claimOverPv2],
+      });
       expect(debugLastHitTestRegionsFor(owner), equals(expectedFrame3));
       expect(branchB.visitChildrenCount, 0);
       expect(branchA.visitChildrenCount, 0);
@@ -5321,10 +5321,10 @@ void main() {
       detached.layout(BoxConstraints.tight(const Size(400, 400)));
       expect(detached.owner, isNull);
 
-      final Float64List expected = _payload(<(int, List<Rect>)>[
-        (1, <Rect>[claim1]),
-        (2, <Rect>[claim2]),
-      ]);
+      final Float64List expected = _payload(<int, List<Rect>>{
+        1: <Rect>[claim1],
+        2: <Rect>[claim2],
+      });
 
       beforePv.visitChildrenCount = 0;
       expect(computeHitTestRegions(detached, totalVisiblePlatformViews: 0), equals(expected));
@@ -5362,9 +5362,9 @@ void main() {
 
       expect(
         computeHitTestRegions(subtreeA, totalVisiblePlatformViews: 0),
-        _payload(<(int, List<Rect>)>[
-          (1, <Rect>[claim1]),
-        ]),
+        _payload(<int, List<Rect>>{
+          1: <Rect>[claim1],
+        }),
       );
       final Float64List? subtreeBRegions = computeHitTestRegions(
         subtreeB,
@@ -5373,10 +5373,10 @@ void main() {
       expect(subtreeBRegions, equals(computeHitTestRegions(subtreeB, enableEarlyStop: false)));
       expect(
         subtreeBRegions,
-        _payload(<(int, List<Rect>)>[
-          (2, <Rect>[fullCover2]),
-          (3, <Rect>[claim3]),
-        ]),
+        _payload(<int, List<Rect>>{
+          2: <Rect>[fullCover2],
+          3: <Rect>[claim3],
+        }),
       );
 
       subtreeC.visitChildrenCount = 0;
@@ -5456,9 +5456,9 @@ void main() {
 
       _expectPrunedRegions(
         root,
-        _payload(<(int, List<Rect>)>[
-          (3, <Rect>[claimOverPv3]),
-        ]),
+        _payload(<int, List<Rect>>{
+          3: <Rect>[claimOverPv3],
+        }),
         pruned: <_CountingVisitChildrenBox>[afterSingular, afterNonFinite],
       );
     });
@@ -5501,10 +5501,10 @@ void main() {
 
       _expectPrunedRegions(
         nonRootSubtree,
-        _payload(<(int, List<Rect>)>[
-          (1, <Rect>[fgRect, postOrderGlobalRect]),
-          (2, <Rect>[claimOverPv2]),
-        ]),
+        _payload(<int, List<Rect>>{
+          1: <Rect>[fgRect, postOrderGlobalRect],
+          2: <Rect>[claimOverPv2],
+        }),
         pruned: <_CountingVisitChildrenBox>[beforePv1, prunedUnderFg, prunedUnderPostOrder],
       );
     });
@@ -5626,11 +5626,11 @@ void main() {
         layout(root, phase: EnginePhase.composite);
         _expectPrunedRegions(
           root,
-          _payload(<(int, List<Rect>)>[
-            (1, testCase.expectedPv1Rects),
-            (2, testCase.expectedPv2Rects),
-            (3, const <Rect>[claimOverPv3]),
-          ]),
+          _payload(<int, List<Rect>>{
+            1: testCase.expectedPv1Rects,
+            2: testCase.expectedPv2Rects,
+            3: const <Rect>[claimOverPv3],
+          }),
           pruned: pruned,
           byteIdentical: true,
           reason: testCase.description,
@@ -5662,7 +5662,7 @@ void main() {
       ]);
       layout(root, phase: EnginePhase.composite);
 
-      final Float64List expectedPv1 = _payload(<(int, List<Rect>)>[(1, <Rect>[])]);
+      final Float64List expectedPv1 = _payload(<int, List<Rect>>{1: <Rect>[]});
       expect(computeHitTestRegions(pv1), equals(expectedPv1));
       expect(computeHitTestRegions(pv1, totalVisiblePlatformViews: 0), equals(expectedPv1));
       expect(computeHitTestRegions(pv1, enableEarlyStop: false), equals(expectedPv1));
@@ -5683,7 +5683,7 @@ void main() {
         rootOwner.dispose();
       });
       rootPv.layout(BoxConstraints.tight(const Size(100, 100)));
-      final Float64List expectedRootPv = _payload(<(int, List<Rect>)>[(6, <Rect>[])]);
+      final Float64List expectedRootPv = _payload(<int, List<Rect>>{6: <Rect>[]});
       expect(computeHitTestRegions(rootPv), equals(expectedRootPv));
       expect(computeHitTestRegions(rootPv, enableEarlyStop: false), equals(expectedRootPv));
       expect(computeHitTestRegions(rootPv, totalVisiblePlatformViews: 0), isNull);
@@ -5692,7 +5692,7 @@ void main() {
       addTearDown(detachedPv.dispose);
       detachedPv.layout(BoxConstraints.tight(const Size(100, 100)));
       expect(detachedPv.owner, isNull);
-      final Float64List expectedDetached = _payload(<(int, List<Rect>)>[(7, <Rect>[])]);
+      final Float64List expectedDetached = _payload(<int, List<Rect>>{7: <Rect>[]});
       expect(computeHitTestRegions(detachedPv), equals(expectedDetached));
       expect(computeHitTestRegions(detachedPv, enableEarlyStop: false), equals(expectedDetached));
     });
@@ -5752,11 +5752,11 @@ void main() {
         final Float64List? withEarlyStop = computeHitTestRegions(root);
         expect(
           withEarlyStop,
-          _payload(<(int, List<Rect>)>[
-            (1, testCase.expectedPv1Rects),
-            (2, const <Rect>[overflowOverPv2]),
-            (3, const <Rect>[claimOverPv3]),
-          ]),
+          _payload(<int, List<Rect>>{
+            1: testCase.expectedPv1Rects,
+            2: const <Rect>[overflowOverPv2],
+            3: const <Rect>[claimOverPv3],
+          }),
           reason: testCase.description,
         );
         expect(
@@ -5827,9 +5827,9 @@ void main() {
         final Float64List? siblingRegions = computeHitTestRegions(siblingOwnerWithPv.rootNode!);
         expect(
           siblingRegions,
-          _payload(<(int, List<Rect>)>[
-            (1, const <Rect>[claimOverPv1]),
-          ]),
+          _payload(<int, List<Rect>>{
+            1: const <Rect>[claimOverPv1],
+          }),
         );
         expect(siblingBeforePv.visitChildrenCount, 0);
         expect(
@@ -5841,9 +5841,9 @@ void main() {
         final Float64List? otherRegions = computeHitTestRegions(otherOwnerWithPv.rootNode!);
         expect(
           otherRegions,
-          _payload(<(int, List<Rect>)>[
-            (2, const <Rect>[claimOverPv2]),
-          ]),
+          _payload(<int, List<Rect>>{
+            2: const <Rect>[claimOverPv2],
+          }),
         );
         expect(otherBeforePv.visitChildrenCount, 0);
         expect(
@@ -5883,9 +5883,9 @@ void main() {
       expect(pv1.attached, isTrue);
       expect(pv1.hasSize, isFalse);
       expect(attachedPlatformViewsFor(owner), hasLength(2));
-      final Float64List expectedFrame1 = _payload(<(int, List<Rect>)>[
-        (2, const <Rect>[fullCoverAll]),
-      ]);
+      final Float64List expectedFrame1 = _payload(<int, List<Rect>>{
+        2: const <Rect>[fullCoverAll],
+      });
       expect(debugLastHitTestRegionsFor(owner), equals(expectedFrame1));
       expect(branch1.visitChildrenCount, 0);
       expect(afterFullCover.visitChildrenCount, 0);
@@ -5900,10 +5900,10 @@ void main() {
       afterFullCover.visitChildrenCount = 0;
       compositeOwner(owner);
       expect(pv1.hasSize, isTrue);
-      final Float64List expectedFrame2 = _payload(<(int, List<Rect>)>[
-        (1, const <Rect>[claimOverPv1]),
-        (2, const <Rect>[fullCoverAll]),
-      ]);
+      final Float64List expectedFrame2 = _payload(<int, List<Rect>>{
+        1: const <Rect>[claimOverPv1],
+        2: const <Rect>[fullCoverAll],
+      });
       expect(debugLastHitTestRegionsFor(owner), equals(expectedFrame2));
       expect(branch1.visitChildrenCount, 1);
       expect(afterFullCover.visitChildrenCount, 0);
@@ -5930,9 +5930,9 @@ void main() {
 
       _expectPrunedRegions(
         offstageRoot,
-        _payload(<(int, List<Rect>)>[
-          (2, const <Rect>[fullCoverPv2]),
-        ]),
+        _payload(<int, List<Rect>>{
+          2: const <Rect>[fullCoverPv2],
+        }),
         pruned: <_CountingVisitChildrenBox>[
           preOffstage,
           betweenOffstageAndPv2,
@@ -5980,10 +5980,10 @@ void main() {
 
       _expectPrunedRegions(
         opacityRoot,
-        _payload(<(int, List<Rect>)>[
-          (1, const <Rect>[claimBeforeUnpainted, claimAfterUnpainted]),
-          (3, const <Rect>[fullCoverAll]),
-        ]),
+        _payload(<int, List<Rect>>{
+          1: const <Rect>[claimBeforeUnpainted, claimAfterUnpainted],
+          3: const <Rect>[fullCoverAll],
+        }),
         pruned: <_CountingVisitChildrenBox>[prunedBeforeUnpainted, prunedAfterUnpainted],
       );
     });
