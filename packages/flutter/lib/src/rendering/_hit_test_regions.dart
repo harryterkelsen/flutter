@@ -1557,7 +1557,7 @@ Float64List? computeHitTestRegions(
         assert(
           debugTracker == null ||
               debugTracker.addPlatformView(
-                node,
+                box,
                 pointerEventsReachable: canClaim,
                 hitTestClip: hitClip,
               ),

@@ -2280,9 +2280,7 @@ void main() {
       debugCheckHitTestRegions = false;
       expect(
         regionsFor(
-          _stack([
-            _at(_ltwh(100, 100, 200, 100), _translated(double.nan, 0, _platformView(3))),
-          ]),
+          _stack([_at(_ltwh(100, 100, 200, 100), _translated(double.nan, 0, _platformView(3)))]),
         ),
         isNull,
       );
@@ -2365,7 +2363,13 @@ void main() {
         ('huge and tiny scales', [scale(1e300, 1e-300)], [_ltrb(0, 0, 800, 20 * 1e-300)], false),
       ];
 
-      for (final (String description, List<Matrix4> scales, List<Rect> expectedRects, bool checkHitTest) in cases) {
+      for (final (
+            String description,
+            List<Matrix4> scales,
+            List<Rect> expectedRects,
+            bool checkHitTest,
+          )
+          in cases) {
         RenderBox claim = _hitTarget();
         for (final Matrix4 transform in scales.reversed) {
           claim = RenderTransform(transform: transform, child: claim);
