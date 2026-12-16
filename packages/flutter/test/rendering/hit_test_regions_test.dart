@@ -5573,6 +5573,178 @@ void main() {
       _expectByteIdentical(combinedWithEarlyStop!, combinedWithoutEarlyStop!);
     });
 
+    test('subsumes and deduplicates rects on exact single-axis width and height boundaries', () {
+      const pvRect = Rect.fromLTWH(0, 0, 400, 400);
+      // Fill uncoveredRects to cap 8 (1 -> 4 -> 7 -> 8) so the top strip
+      // (0, 0, 400, 200) stays unsplit and later contained rects reach Pass 1.
+      const setupRects = <Rect>[
+        Rect.fromLTRB(10, 200, 390, 240),
+        Rect.fromLTRB(10, 260, 390, 300),
+        Rect.fromLTRB(0, 320, 400, 360),
+      ];
+      // Height-only strict growth (w == minRectWidth, h > minRectHeight)
+      // subsumes [smallH], and [containedSameMaxH] hits Pass 1 at h == maxRectHeight.
+      const smallH = Rect.fromLTWH(20, 40, 40, 20);
+      const taller = Rect.fromLTWH(20, 20, 40, 60);
+      const containedSameMaxH = Rect.fromLTWH(25, 20, 30, 60);
+      // Width-only strict growth (w > minRectWidth, h == minRectHeight)
+      // subsumes [smallW], and [containedSameMaxW] hits Pass 1 at w == maxRectWidth.
+      const smallW = Rect.fromLTWH(100, 20, 20, 40);
+      const wider = Rect.fromLTWH(80, 20, 60, 40);
+      const wideTop = Rect.fromLTWH(0, 100, 400, 40);
+      const containedSameMaxW = Rect.fromLTWH(0, 110, 400, 20);
+
+      expectRegionsWithParity(
+        _stack(<RenderBox>[
+          _pvAt(pvRect, 1),
+          for (final Rect rect in <Rect>[
+            ...setupRects,
+            smallH,
+            taller,
+            containedSameMaxH,
+            smallW,
+            wider,
+            wideTop,
+            containedSameMaxW,
+          ])
+            _targetAt(rect),
+        ]),
+        _oneGroup(1, <Rect>[...setupRects, taller, wider, wideTop]),
+        byteIdentical: true,
+      );
+    });
+
+    test('maintains cross-axis dimension bounds across no-op scans and partial compaction', () {
+      const pvRect = Rect.fromLTWH(0, 0, 400, 400);
+      // Three 60x50 setup rects fill uncoveredRects to cap 8 (1 -> 4 -> 7 -> 8)
+      // while staying strictly inside the cross-axis bounds set below.
+      const setupRects = <Rect>[
+        Rect.fromLTWH(20, 210, 60, 50),
+        Rect.fromLTWH(20, 280, 60, 50),
+        Rect.fromLTWH(0, 350, 60, 50),
+      ];
+      // [tallNarrow] sets minW=20, maxH=100; [shortWide] sets maxW=100, minH=20.
+      const tallNarrow = Rect.fromLTWH(10, 10, 20, 100);
+      const shortWide = Rect.fromLTWH(100, 10, 100, 20);
+      // [medium] (60x60) enters both Pass 1 and Pass 2 without matching or
+      // subsuming any rect (no-op compaction where writeIndex == priorLength).
+      const medium = Rect.fromLTWH(220, 10, 60, 60);
+      // [coverShortWide] (120x40) partially compacts only [shortWide], shifting
+      // [medium] left and recomputing cross-axis bounds from [tallNarrow] and
+      // [coverShortWide] (min=20x40, max=120x100).
+      const coverShortWide = Rect.fromLTWH(90, 5, 120, 40);
+      const insideCover = Rect.fromLTWH(95, 10, 110, 30);
+      const insideTall = Rect.fromLTWH(12, 15, 16, 90);
+      const coverTall = Rect.fromLTWH(5, 5, 30, 110);
+
+      expectRegionsWithParity(
+        _stack(<RenderBox>[
+          _pvAt(pvRect, 1),
+          for (final Rect rect in <Rect>[
+            ...setupRects,
+            tallNarrow,
+            shortWide,
+            medium,
+            coverShortWide,
+            insideCover,
+            insideTall,
+            coverTall,
+          ])
+            _targetAt(rect),
+        ]),
+        _oneGroup(1, <Rect>[...setupRects, medium, coverShortWide, coverTall]),
+        byteIdentical: true,
+      );
+    });
+
+    test('isolates per-group rect dimension bounds across multiple platform view groups', () {
+      const ulp1e9 = 1.1920928955078125e-7;
+      const pv1Rect = Rect.fromLTRB(-1e9 - 1000, 0, 1e9 + 1000, 500);
+      const pv2Rect = Rect.fromLTRB(-1e9 - 1000, 600, 1e9 + 1000, 2600);
+      // Group 1 records a tiny 20x20 rect and a 300x300 rect.
+      const g1Small = Rect.fromLTRB(-1e9, 10, -1e9 + 20, 30);
+      const g1Large = Rect.fromLTRB(-1e9, 100, -1e9 + 300, 400);
+      // Group 2 starts fresh: cap-8 setup rects keep its min dimensions at
+      // 2e9 x 100 so Group 1's 20x20 bounds must not leak and cause [g2c] to
+      // subsume [g2e].
+      const g2Setup = <Rect>[
+        Rect.fromLTRB(-1e9, 1800, 1e9, 1900),
+        Rect.fromLTRB(-1e9, 2000, 1e9, 2100),
+        Rect.fromLTRB(-1e9 - 1000, 2200, 1e9 + 1000, 2300),
+      ];
+      const g2e = Rect.fromLTRB(-1e9, 700, 1e9 - ulp1e9, 800);
+      const g2c = Rect.fromLTRB(-1e9, 700, 1e9 + ulp1e9, 800);
+      const g2c2 = Rect.fromLTRB(-1e9, 700, 1e9, 800);
+      // Claims over PV1's uncovered area painted after PV2 belong to Group 2
+      // and compact within Group 2 without affecting Group 1.
+      const g2OverPv1Small = Rect.fromLTRB(-1e9 + 500, 10, -1e9 + 550, 60);
+      const g2OverPv1Large = Rect.fromLTRB(-1e9 + 490, 5, -1e9 + 560, 75);
+
+      final root = _OutsideBoundsStack(<RenderBox>[
+        _at(pv1Rect, _platformView(1)),
+        for (final Rect rect in <Rect>[g1Small, g1Large])
+          _at(const Rect.fromLTWH(0, 0, 100, 100), _RegionHitTestBox(<Rect>[rect])),
+        _at(pv2Rect, _platformView(2)),
+        for (final Rect rect in <Rect>[...g2Setup, g2e, g2c, g2c2, g2OverPv1Small, g2OverPv1Large])
+          _at(const Rect.fromLTWH(0, 0, 100, 100), _RegionHitTestBox(<Rect>[rect])),
+      ]);
+      layout(root);
+
+      final Float64List expected = _payload(<int, List<Rect>>{
+        1: <Rect>[g1Small, g1Large],
+        2: <Rect>[...g2Setup, g2e, g2c, g2OverPv1Large],
+      });
+      final Float64List? withEarlyStop = computeHitTestRegions(root);
+      final Float64List? withoutEarlyStop = computeHitTestRegions(root, enableEarlyStop: false);
+      expect(withEarlyStop, expected);
+      _expectByteIdentical(withEarlyStop!, withoutEarlyStop!);
+    });
+
+    test('deduplicates finite rects whose width overflows to infinity without losing '
+        'containment', () {
+      const pvRect = Rect.fromLTWH(0, 0, 400, 1000);
+      // Seven full-width overflow strips split uncoveredRects to cap 8
+      // (1 -> 2 -> ... -> 8), leaving (0, 0, 400, 200) unsplit with
+      // minRectWidth == maxRectWidth == infinity and min/max height == 60.
+      final setupRects = <Rect>[
+        for (var i = 0; i < 7; i++)
+          Rect.fromLTRB(-1e308, 200.0 + i * 70.0, 1e308, 260.0 + i * 70.0),
+      ];
+      // [infNarrow] ⊂ [infMid] ⊂ [infWide] all have width == infinity, h == 50.
+      const infNarrow = Rect.fromLTRB(-1e308, 10, 1e308, 60);
+      const infWide = Rect.fromLTRB(-1.5e308, 10, 1.5e308, 60);
+      const infMid = Rect.fromLTRB(-1.2e308, 10, 1.2e308, 60);
+      const finiteInner = Rect.fromLTRB(20, 20, 100, 50);
+      // Height growth (inf >= inf && 60 > 50) subsumes both [infNarrow] and
+      // [infWide] and recomputes minRectWidth back to infinity.
+      const infTaller = Rect.fromLTRB(-1.5e308, 5, 1.5e308, 65);
+      // A finite rect lowers minRectWidth, and an overflow-width rect subsumes it.
+      const finiteSmall = Rect.fromLTRB(20, 100, 60, 120);
+      const infSubsumer = Rect.fromLTRB(-1e308, 95, 1e308, 125);
+
+      final root = _OutsideBoundsStack(<RenderBox>[
+        _at(pvRect, _platformView(1)),
+        for (final Rect rect in <Rect>[
+          ...setupRects,
+          infNarrow,
+          infWide,
+          infMid,
+          finiteInner,
+          infTaller,
+          finiteSmall,
+          infSubsumer,
+        ])
+          _at(const Rect.fromLTWH(0, 0, 100, 100), _RegionHitTestBox(<Rect>[rect])),
+      ]);
+      layout(root);
+
+      final Float64List expected = _oneGroup(1, <Rect>[...setupRects, infTaller, infSubsumer]);
+      final Float64List? withEarlyStop = computeHitTestRegions(root);
+      final Float64List? withoutEarlyStop = computeHitTestRegions(root, enableEarlyStop: false);
+      expect(withEarlyStop, expected);
+      _expectByteIdentical(withEarlyStop!, withoutEarlyStop!);
+    });
+
     test('reuses cached Float64List when unchanged and allocates fresh ones on change or '
         'platform-view re-attachment', () {
       final List<Float64List?> attached = captureAttachedRegions();
