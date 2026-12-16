@@ -378,26 +378,45 @@ void attachHitTestRegionsToScene(ui.Scene scene, Float64List? regions) {
 @internal
 typedef HitTestRegionVisitor = void Function(Rect localRect);
 
+// Maximum number of uncovered remainder rects tracked per platform view group.
+// Keeping this small caps per-claim work to O(1) while covering common layouts
+// (top bar + body, side rail + content, dialogs, split panes, and several
+// small overlays); when splitting a rect would exceed the cap, that rect is
+// left unsplit so `uncoveredRects` remains a conservative superset of the true
+// uncovered area.
+const int _maxUncoveredRectsPerPlatformView = 8;
+
 /// The hit-test regions collected for a single [PlatformViewRenderBox].
 ///
 /// One group is created for every painted, visible, non-transparent platform
-/// view whose clipped `platformViewRect` is finite and non-empty during the
+/// view whose clipped [platformViewRect] is finite and non-empty during the
 /// paint-order walk in [computeHitTestRegions].
 ///
-/// * `viewId` is the [PlatformViewController.viewId] of the platform view, so
+/// * [viewId] is the [PlatformViewController.viewId] of the platform view, so
 ///   the engine can tell which platform view the regions sit on top of.
-/// * `platformViewRect` is the platform view's bounds in the root coordinate
+/// * [platformViewRect] is the platform view's bounds in the root coordinate
 ///   space, intersected with any ancestor paint clip and, when the walk root is
 ///   a configured [RenderView], the view's physical bounds (clamped to its
 ///   transformed logical bounds), but not ancestor [RenderBox] hit-test bounds,
 ///   since the browser still delivers pointer events to the visible DOM
 ///   element. Always finite and non-empty (platform views whose clipped bounds
-///   are empty or non-finite do not create a group). It is used to decide
-///   whether a render object painted later actually covers a platform view.
-/// * `rects` are the regions, in the root coordinate space, of the render
+///   are empty or non-finite do not create a group). It initializes
+///   [uncoveredRects] and is used by [_DebugHitTestRegionVerifier].
+/// * [rects] are the regions, in the root coordinate space, of the render
 ///   boxes painted after this platform view (and before the next one) that
-///   overlap a platform view and accept pointer events.
-typedef _PlatformViewHitTestGroup = ({int viewId, Rect platformViewRect, List<Rect> rects});
+///   overlap an uncovered portion of a platform view and accept pointer events.
+/// * [uncoveredRects] tracks a conservative superset of the portion of
+///   [platformViewRect] not yet covered by claimed regions painted after this
+///   platform view, capped at [_maxUncoveredRectsPerPlatformView] rectangles.
+class _PlatformViewHitTestGroup {
+  _PlatformViewHitTestGroup({required this.viewId, required this.platformViewRect})
+    : uncoveredRects = <Rect>[platformViewRect];
+
+  final int viewId;
+  final Rect platformViewRect;
+  final List<Rect> rects = <Rect>[];
+  final List<Rect> uncoveredRects;
+}
 
 // Per-render-object hit-test region overrides registered by render objects
 // outside `rendering/` or those with library-private state (such as
@@ -852,6 +871,115 @@ bool _rectContains(Rect outer, Rect inner) {
       outer.bottom >= inner.bottom;
 }
 
+// Subtracts [claimed] from the conservative list of [uncovered] rects in place.
+//
+// Pass 1 applies all non-growing updates first (keeping non-overlapping rects,
+// dropping fully contained rects, and replacing 1-strip edge trims in place) so
+// 1 -> 0 removals free slots before Pass 2 considers 2–4-strip splits. Pass 2
+// splits a remaining overlapping rect into its disjoint remainder strips only
+// when the resulting length stays within [_maxUncoveredRectsPerPlatformView]
+// (8); otherwise that rect is left unsplit so [uncovered] always remains a
+// conservative superset of the true uncovered area.
+void _subtractRectFromUncovered(List<Rect> uncovered, Rect claimed) {
+  assert(claimed.isFinite && !claimed.isEmpty);
+  var writeIndex = 0;
+  var hasPendingSplits = false;
+  for (var i = 0; i < uncovered.length; i++) {
+    final Rect u = uncovered[i];
+    if (!u.overlaps(claimed)) {
+      if (writeIndex != i) {
+        uncovered[writeIndex] = u;
+      }
+      writeIndex++;
+      continue;
+    }
+    final bool hasTop = claimed.top > u.top;
+    final bool hasBottom = claimed.bottom < u.bottom;
+    final bool hasLeft = claimed.left > u.left;
+    final bool hasRight = claimed.right < u.right;
+    final int stripCount =
+        (hasTop ? 1 : 0) + (hasBottom ? 1 : 0) + (hasLeft ? 1 : 0) + (hasRight ? 1 : 0);
+    if (stripCount == 0) {
+      // [claimed] completely contains [u]: drop it (1 -> 0).
+      continue;
+    }
+    if (stripCount == 1) {
+      // Single-edge overlap (1 -> 1): trim [u] in place without growing.
+      final Rect trimmed;
+      if (hasTop) {
+        trimmed = Rect.fromLTRB(u.left, u.top, u.right, claimed.top);
+      } else if (hasBottom) {
+        trimmed = Rect.fromLTRB(u.left, claimed.bottom, u.right, u.bottom);
+      } else if (hasLeft) {
+        trimmed = Rect.fromLTRB(u.left, u.top, claimed.left, u.bottom);
+      } else {
+        trimmed = Rect.fromLTRB(claimed.right, u.top, u.right, u.bottom);
+      }
+      uncovered[writeIndex++] = trimmed;
+      continue;
+    }
+    if (writeIndex != i) {
+      uncovered[writeIndex] = u;
+    }
+    writeIndex++;
+    hasPendingSplits = true;
+  }
+  uncovered.length = writeIndex;
+  if (!hasPendingSplits || uncovered.length >= _maxUncoveredRectsPerPlatformView) {
+    return;
+  }
+
+  final pass1Length = writeIndex;
+  for (var i = 0; i < pass1Length; i++) {
+    final Rect u = uncovered[i];
+    if (!u.overlaps(claimed)) {
+      continue;
+    }
+    final bool hasTop = claimed.top > u.top;
+    final bool hasBottom = claimed.bottom < u.bottom;
+    final bool hasLeft = claimed.left > u.left;
+    final bool hasRight = claimed.right < u.right;
+    final int stripCount =
+        (hasTop ? 1 : 0) + (hasBottom ? 1 : 0) + (hasLeft ? 1 : 0) + (hasRight ? 1 : 0);
+    assert(stripCount >= 2 && stripCount <= 4);
+    if (uncovered.length - 1 + stripCount > _maxUncoveredRectsPerPlatformView) {
+      continue;
+    }
+    final double interTop = hasTop ? claimed.top : u.top;
+    final double interBottom = hasBottom ? claimed.bottom : u.bottom;
+    var replacedFirst = false;
+    if (hasTop) {
+      uncovered[i] = Rect.fromLTRB(u.left, u.top, u.right, interTop);
+      replacedFirst = true;
+    }
+    if (hasBottom) {
+      final bottom = Rect.fromLTRB(u.left, interBottom, u.right, u.bottom);
+      if (!replacedFirst) {
+        uncovered[i] = bottom;
+        replacedFirst = true;
+      } else {
+        uncovered.add(bottom);
+      }
+    }
+    if (hasLeft) {
+      final left = Rect.fromLTRB(u.left, interTop, claimed.left, interBottom);
+      if (!replacedFirst) {
+        uncovered[i] = left;
+        replacedFirst = true;
+      } else {
+        uncovered.add(left);
+      }
+    }
+    if (hasRight) {
+      assert(replacedFirst);
+      uncovered.add(Rect.fromLTRB(claimed.right, interTop, u.right, interBottom));
+    }
+    if (uncovered.length >= _maxUncoveredRectsPerPlatformView) {
+      break;
+    }
+  }
+}
+
 // Whether [transform] only scales by positive finite factors along the x and y
 // axes and translates by finite offsets in the plane.
 //
@@ -1004,8 +1132,8 @@ bool _isInterceptablePlatformView(PlatformViewRenderBox view) {
 /// accumulated paint transform and clips; every time a platform view is
 /// painted with finite, non-empty clipped bounds, start a new group for it,
 /// and every region in which a render box painted after that accepts pointer
-/// events is transformed and clipped, and, if it overlaps any platform view
-/// painted so far, added to the most recent group.
+/// events is transformed and clipped, and, if it overlaps an uncovered portion
+/// of any platform view painted so far, added to the most recent group.
 ///
 /// In more detail:
 ///
@@ -1085,31 +1213,39 @@ bool _isInterceptablePlatformView(PlatformViewRenderBox view) {
 ///   post-order claims via [registerHitTestRegionVisitor] and
 ///   [registerPostOrderHitTestRegionVisitor].
 /// * Empty, inverted, or non-finite local rectangles are skipped before
-///   transforming and clipping ([Rect.largest] is finite and accepted). A
-///   claimed rectangle is kept only if it is finite and non-empty after
-///   clipping and overlaps at least one platform view painted before it. It is
-///   attributed to the most recently painted platform view (even if it only
-///   overlaps an earlier one), because that is the platform view directly
-///   beneath it in paint order. Within each group, rectangles contained inside
-///   another rectangle in the same group are deduplicated.
-/// * When [enableEarlyStop] is true (the default), once a claimed rectangle in
-///   the current group covers all earlier platform views, subsequent render
-///   boxes skip pre- and post-order region visitors until another platform view
-///   starts a new group; descendants whose accumulated paint or hit clip misses
-///   all earlier platform views, or descendants of a box that only hit-tests
-///   within its own bounds and has already claimed those bounds, likewise skip
-///   region visitors in the current group. If [root] is attached to a
-///   [PipelineOwner], the pass also builds an identity set of the laid-out,
-///   visible, non-transparent platform views attached to that owner under
-///   [root] and their ancestors up to [root] before walking. Subtrees with no
-///   remaining platform views (those outside that ancestor set, or all subtrees
-///   once every attached visible platform view has been visited) are skipped
-///   before the first platform view group starts and pruned without descending
-///   whenever they cannot claim in the current group (because the current group
-///   already covers all earlier platform views, pointer events cannot reach the
-///   subtree, the node only hit-tests within its own bounds and already claimed
-///   those bounds, or the subtree's paint or hit-test clip misses all earlier
-///   platform views).
+///   transforming and clipping ([Rect.largest] is finite and accepted). Each
+///   group tracks a conservative list of uncovered remainder rectangles
+///   initialized to the platform view's clipped bounds and capped at
+///   [_maxUncoveredRectsPerPlatformView] entries: whenever a claimed rectangle
+///   is kept, it is subtracted from every earlier group's uncovered rectangles
+///   (dropping fully covered entries and trimming single-edge overlaps in
+///   place, and only splitting into 2–4 strips when the group stays within the
+///   cap so the tracked rectangles remain a conservative superset of the true
+///   uncovered area). A claimed rectangle is kept only if it is finite and
+///   non-empty after clipping and overlaps an uncovered rectangle of at least
+///   one platform view painted before it. It is attributed to the most recently
+///   painted platform view (even if it only overlaps an earlier one), because
+///   that is the platform view directly beneath it in paint order. Within each
+///   group, rectangles contained inside another rectangle in the same group are
+///   deduplicated.
+/// * When [enableEarlyStop] is true (the default), once claimed rectangles have
+///   collectively emptied the uncovered rectangles of all earlier platform
+///   views, subsequent render boxes skip pre- and post-order region visitors
+///   until another platform view starts a new group; descendants whose
+///   accumulated paint or hit clip misses all remaining uncovered platform-view
+///   rectangles, or descendants of a box that only hit-tests within its own
+///   bounds and has already claimed those bounds, likewise skip region visitors
+///   in the current group. If [root] is attached to a [PipelineOwner], the pass
+///   also builds an identity set of the laid-out, visible, non-transparent
+///   platform views attached to that owner under [root] and their ancestors up
+///   to [root] before walking. Subtrees with no remaining platform views (those
+///   outside that ancestor set, or all subtrees once every attached visible
+///   platform view has been visited) are skipped before the first platform view
+///   group starts and pruned without descending whenever they cannot claim in
+///   the current group (because all earlier platform views are already covered,
+///   pointer events cannot reach the subtree, the node only hit-tests within
+///   its own bounds and already claimed those bounds, or the subtree's paint or
+///   hit-test clip misses all remaining uncovered platform-view rectangles).
 ///   Callers that have already counted the visible, interceptable platform
 ///   views attached to `root.owner` may pass [totalVisiblePlatformViews] when
 ///   [root] is `root.owner!.rootNode`; passing `0` returns `null` immediately
@@ -1242,13 +1378,16 @@ Float64List? computeHitTestRegions(
         (ancestorsWithPlatformViews != null && !ancestorsWithPlatformViews.contains(node));
   }
 
-  bool overlapsAnyPlatformView(Rect rect) {
+  bool overlapsAnyUncoveredPlatformView(Rect rect) {
     assert(rect.isFinite && !rect.isEmpty);
     for (var i = 0; i < groups.length; i++) {
-      final Rect platformViewRect = groups[i].platformViewRect;
-      assert(platformViewRect.isFinite && !platformViewRect.isEmpty);
-      if (rect.overlaps(platformViewRect)) {
-        return true;
+      final List<Rect> uncoveredRects = groups[i].uncoveredRects;
+      for (var j = 0; j < uncoveredRects.length; j++) {
+        final Rect uncovered = uncoveredRects[j];
+        assert(uncovered.isFinite && !uncovered.isEmpty);
+        if (rect.overlaps(uncovered)) {
+          return true;
+        }
       }
     }
     return false;
@@ -1256,11 +1395,11 @@ Float64List? computeHitTestRegions(
 
   // Non-finite clips (such as single-axis infinite clips or clips whose scaled
   // edge overflows to infinity) must not prune subtrees because intersecting
-  // them with a finite child rect can still overlap a platform view.
+  // them with a finite child rect can still overlap an uncovered platform view.
   // Transform-induced NaN clips fall through conservatively and drop child
   // claims or platform views individually.
-  bool clipMissesAllPlatformViews(Rect clip) {
-    return clip.isEmpty || (clip.isFinite && !overlapsAnyPlatformView(clip));
+  bool clipMissesAllUncoveredPlatformViews(Rect clip) {
+    return clip.isEmpty || (clip.isFinite && !overlapsAnyUncoveredPlatformView(clip));
   }
 
   bool canClaimInCurrentGroup(bool canClaim, int? skippedAtGroupCount) {
@@ -1364,9 +1503,9 @@ Float64List? computeHitTestRegions(
         claimedOwnBounds = true;
       }
     }
-    // Only content that covers a platform view needs a region; everywhere
-    // else Flutter already receives the pointer events.
-    if (!overlapsAnyPlatformView(claimedRect)) {
+    // Only content that covers an uncovered portion of a platform view needs a
+    // region; everywhere else Flutter already receives the pointer events.
+    if (!overlapsAnyUncoveredPlatformView(claimedRect)) {
       return;
     }
     // Attribute the region to the topmost platform view painted so far,
@@ -1394,19 +1533,19 @@ Float64List? computeHitTestRegions(
     rects.add(claimedRect);
     assert(debugTracker == null || debugTracker.finishAddClaim(writeIndex));
 
-    if (enableEarlyStop && !currentGroupFullyCovered) {
-      var coversAll = true;
-      for (var i = 0; i < groups.length; i++) {
-        final Rect platformViewRect = groups[i].platformViewRect;
-        assert(platformViewRect.isFinite && !platformViewRect.isEmpty);
-        if (!_rectContains(claimedRect, platformViewRect)) {
-          coversAll = false;
-          break;
-        }
+    var allCovered = true;
+    for (var i = 0; i < groups.length; i++) {
+      final List<Rect> uncoveredRects = groups[i].uncoveredRects;
+      if (uncoveredRects.isEmpty) {
+        continue;
       }
-      if (coversAll) {
-        currentGroupFullyCovered = true;
+      _subtractRectFromUncovered(uncoveredRects, claimedRect);
+      if (uncoveredRects.isNotEmpty) {
+        allCovered = false;
       }
+    }
+    if (enableEarlyStop && allCovered) {
+      currentGroupFullyCovered = true;
     }
   }
 
@@ -1441,8 +1580,8 @@ Float64List? computeHitTestRegions(
   // zero-opacity [RenderOpacity] or [RenderSliverOpacity], or a hidden
   // [Visibility] or [SliverVisibility] with `maintainSize: true`), and
   // [claimsSkippedAtGroupCount] records the `groups.length` at which an
-  // ancestor's paint or hit clip missed all earlier platform views (or was
-  // already covered by the ancestor's own claimed bounds) when
+  // ancestor's paint or hit clip missed all remaining uncovered platform views
+  // (or was already covered by the ancestor's own claimed bounds) when
   // [enableEarlyStop] is true, which automatically invalidates if a descendant
   // platform view appends a new group.
   late final void Function(RenderObject child) visitChild;
@@ -1532,11 +1671,12 @@ Float64List? computeHitTestRegions(
         if (!platformViewRect.isFinite || platformViewRect.isEmpty) {
           return;
         }
-        groups.add((
-          viewId: box.controller.viewId,
-          platformViewRect: platformViewRect,
-          rects: <Rect>[],
-        ));
+        groups.add(
+          _PlatformViewHitTestGroup(
+            viewId: box.controller.viewId,
+            platformViewRect: platformViewRect,
+          ),
+        );
         assert(
           debugTracker == null ||
               debugTracker.addPlatformView(
@@ -1698,7 +1838,7 @@ Float64List? computeHitTestRegions(
         if (enableEarlyStop &&
             groups.isNotEmpty &&
             claimsSkippedAtGroupCount != groups.length &&
-            clipMissesAllPlatformViews(descendantsHitClip)) {
+            clipMissesAllUncoveredPlatformViews(descendantsHitClip)) {
           claimsSkippedAtGroupCount = groups.length;
           currentClaimsSkippedAtGroupCount = claimsSkippedAtGroupCount;
           if (noMorePlatformViewsIn(child)) {
@@ -1723,12 +1863,13 @@ Float64List? computeHitTestRegions(
     // earlier sibling discovered a new platform view (advancing [groups.length]
     // and invalidating [childClaimsSkippedAtGroupCount]), so claim skipping
     // re-arms if inherited clips (including empty Size.zero hit clips) still
-    // miss all earlier platform views.
+    // miss all remaining uncovered platform views.
     if (enableEarlyStop &&
         (localClip != null ? groups.isNotEmpty : childClaimsSkippedAtGroupCount != null) &&
         childClaimsSkippedAtGroupCount != groups.length &&
-        ((childPaintClip != null && clipMissesAllPlatformViews(childPaintClip)) ||
-            (descendantsHitClip != null && clipMissesAllPlatformViews(descendantsHitClip)))) {
+        ((childPaintClip != null && clipMissesAllUncoveredPlatformViews(childPaintClip)) ||
+            (descendantsHitClip != null &&
+                clipMissesAllUncoveredPlatformViews(descendantsHitClip)))) {
       childClaimsSkippedAtGroupCount = groups.length;
       if (noMorePlatformViewsIn(child)) {
         return;
