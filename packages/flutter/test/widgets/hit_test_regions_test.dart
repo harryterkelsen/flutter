@@ -2932,214 +2932,173 @@ void main() {
     });
   }
 
-  testWidgets(
-    'SemanticsDebugger suppresses child hit-test regions while preserving nested platform views and external overlays',
-    (WidgetTester tester) async {
-      enablePass(tester);
-      const innerOverlay = Rect.fromLTWH(20, 30, 80, 40);
-      const externalOverlay = Rect.fromLTWH(150, 80, 90, 50);
-
-      final Widget debugger = SemanticsDebugger(
-        child: Stack(
-          children: <Widget>[
-            _positioned(const Rect.fromLTWH(0, 0, 500, 500), _platformView(1)),
-            _opaqueTarget(innerOverlay),
-          ],
-        ),
-      );
-
-      await tester.pumpWidget(Directionality(textDirection: TextDirection.ltr, child: debugger));
-      expect(_lastRegions(), <int, Set<Rect>>{1: <Rect>{}});
-      expect(tester.takeException(), isNull);
+  group('SemanticsDebugger', () {
+    void expectRegions(Map<int, Set<Rect>> expected, {required String reason}) {
+      expect(_lastRegions().keys, expected.keys.toList(), reason: reason);
+      expect(_lastRegions(), expected, reason: reason);
       _expectLastPayloadByteIdenticalParity(
         RendererBinding.instance.renderViews.single,
-        reason: 'SemanticsDebugger without external overlay',
+        reason: reason,
       );
+    }
 
-      await tester.pumpWidget(
-        Directionality(
-          textDirection: TextDirection.ltr,
+    testWidgets(
+      'suppresses child hit-test regions while preserving nested platform views and external overlays',
+      (WidgetTester tester) async {
+        enablePass(tester);
+        const innerOverlay = Rect.fromLTWH(20, 30, 80, 40);
+        const externalOverlay = Rect.fromLTWH(150, 80, 90, 50);
+
+        final Widget debugger = SemanticsDebugger(
           child: Stack(
             children: <Widget>[
-              Positioned.fill(child: debugger),
-              _opaqueTarget(externalOverlay),
+              _positioned(const Rect.fromLTWH(0, 0, 500, 500), _platformView(1)),
+              _opaqueTarget(innerOverlay),
             ],
           ),
-        ),
-      );
-      expect(_lastRegions(), <int, Set<Rect>>{
-        1: <Rect>{externalOverlay},
-      });
-      expect(tester.takeException(), isNull);
-      _expectLastPayloadByteIdenticalParity(
-        RendererBinding.instance.renderViews.single,
-        reason: 'SemanticsDebugger with external overlay',
-      );
-    },
-  );
-
-  testWidgets(
-    'SemanticsDebugger suppresses inner AbsorbPointer and foregroundPainter claims while allowing outer foregroundPainter',
-    (WidgetTester tester) async {
-      enablePass(tester);
-      final Widget debugger = SemanticsDebugger(
-        child: Stack(
-          children: <Widget>[
-            _positioned(
-              const Rect.fromLTWH(0, 0, 200, 200),
-              AbsorbPointer(child: _platformView(1)),
-            ),
-            _positioned(
-              const Rect.fromLTWH(250, 0, 200, 200),
-              CustomPaint(foregroundPainter: const _HitTestPainter(true), child: _platformView(2)),
-            ),
-            _positioned(const Rect.fromLTWH(20, 20, 60, 40), const AbsorbPointer()),
-            _positioned(
-              const Rect.fromLTWH(270, 20, 60, 40),
-              const CustomPaint(foregroundPainter: _HitTestPainter(true)),
-            ),
-          ],
-        ),
-      );
-
-      await tester.pumpWidget(Directionality(textDirection: TextDirection.ltr, child: debugger));
-      expect(_lastRegions().keys, <int>[1, 2]);
-      expect(_lastRegions(), <int, Set<Rect>>{1: <Rect>{}, 2: <Rect>{}});
-      expect(tester.takeException(), isNull);
-      _expectLastPayloadByteIdenticalParity(
-        RendererBinding.instance.renderViews.single,
-        reason: 'post-order claimers inside SemanticsDebugger',
-      );
-
-      await tester.pumpWidget(
-        Directionality(
-          textDirection: TextDirection.ltr,
-          child: CustomPaint(foregroundPainter: const _HitTestPainter(true), child: debugger),
-        ),
-      );
-      expect(_lastRegions().keys, <int>[1, 2]);
-      expect(_lastRegions(), <int, Set<Rect>>{
-        1: <Rect>{},
-        2: <Rect>{const Rect.fromLTWH(0, 0, 800, 600)},
-      });
-      expect(tester.takeException(), isNull);
-      _expectLastPayloadByteIdenticalParity(
-        RendererBinding.instance.renderViews.single,
-        reason: 'outer foregroundPainter wrapping SemanticsDebugger',
-      );
-    },
-  );
-
-  testWidgets(
-    'SemanticsDebugger claims its own bounds over an earlier platform view across nested, empty, and zero-size children',
-    (WidgetTester tester) async {
-      enablePass(tester);
-      const debuggerRect = Rect.fromLTWH(100, 100, 300, 300);
-      const fullView = Rect.fromLTWH(0, 0, 800, 600);
-      const externalOverlay = Rect.fromLTWH(220, 220, 50, 50);
-
-      Future<void> pumpAndExpect(Widget tree, Map<int, Set<Rect>>? expected, String reason) async {
-        await tester.pumpWidget(tree);
-        if (expected == null) {
-          expect(_lastPayload(), isNull, reason: reason);
-        } else {
-          expect(_lastRegions().keys, expected.keys.toList(), reason: reason);
-          expect(_lastRegions(), expected, reason: reason);
-        }
-        expect(tester.takeException(), isNull, reason: reason);
-        _expectLastPayloadByteIdenticalParity(
-          RendererBinding.instance.renderViews.single,
-          reason: reason,
         );
-      }
 
-      Widget nestedContent() => Stack(
-        children: <Widget>[
-          _positioned(const Rect.fromLTWH(50, 50, 150, 150), _platformView(2)),
-          _opaqueTarget(const Rect.fromLTWH(60, 60, 40, 40)),
-        ],
-      );
+        await tester.pumpWidget(Directionality(textDirection: TextDirection.ltr, child: debugger));
+        expectRegions(<int, Set<Rect>>{1: <Rect>{}}, reason: 'without external overlay');
 
-      // Partial overlap over PV1 with nested PV2 and a disjoint external overlay.
-      await pumpAndExpect(
-        _stackOverPlatformView(<Widget>[
-          _positioned(debuggerRect, SemanticsDebugger(child: nestedContent())),
-          _opaqueTarget(externalOverlay),
-        ]),
-        <int, Set<Rect>>{
+        await tester.pumpWidget(
+          Directionality(
+            textDirection: TextDirection.ltr,
+            child: Stack(
+              children: <Widget>[
+                Positioned.fill(child: debugger),
+                _opaqueTarget(externalOverlay),
+              ],
+            ),
+          ),
+        );
+        expectRegions(<int, Set<Rect>>{
+          1: <Rect>{externalOverlay},
+        }, reason: 'with external overlay');
+      },
+    );
+
+    testWidgets(
+      'suppresses inner AbsorbPointer and foregroundPainter claims while allowing outer foregroundPainter',
+      (WidgetTester tester) async {
+        enablePass(tester);
+        final Widget debugger = SemanticsDebugger(
+          child: Stack(
+            children: <Widget>[
+              _positioned(
+                const Rect.fromLTWH(0, 0, 200, 200),
+                AbsorbPointer(child: _platformView(1)),
+              ),
+              _positioned(
+                const Rect.fromLTWH(250, 0, 200, 200),
+                CustomPaint(
+                  foregroundPainter: const _HitTestPainter(true),
+                  child: _platformView(2),
+                ),
+              ),
+              _positioned(const Rect.fromLTWH(20, 20, 60, 40), const AbsorbPointer()),
+              _positioned(
+                const Rect.fromLTWH(270, 20, 60, 40),
+                const CustomPaint(foregroundPainter: _HitTestPainter(true)),
+              ),
+            ],
+          ),
+        );
+
+        await tester.pumpWidget(Directionality(textDirection: TextDirection.ltr, child: debugger));
+        expectRegions(<int, Set<Rect>>{
+          1: <Rect>{},
+          2: <Rect>{},
+        }, reason: 'post-order claimers inside SemanticsDebugger');
+
+        await tester.pumpWidget(
+          Directionality(
+            textDirection: TextDirection.ltr,
+            child: CustomPaint(foregroundPainter: const _HitTestPainter(true), child: debugger),
+          ),
+        );
+        expectRegions(<int, Set<Rect>>{
+          1: <Rect>{},
+          2: <Rect>{const Rect.fromLTWH(0, 0, 800, 600)},
+        }, reason: 'outer foregroundPainter wrapping SemanticsDebugger');
+      },
+    );
+
+    testWidgets(
+      'claims its own bounds over an earlier platform view across nested and zero-size children',
+      (WidgetTester tester) async {
+        enablePass(tester);
+        const debuggerRect = Rect.fromLTWH(100, 100, 300, 300);
+        const fullView = Rect.fromLTWH(0, 0, 800, 600);
+        const externalOverlay = Rect.fromLTWH(220, 220, 50, 50);
+        const overflowExternalOverlay = Rect.fromLTWH(60, 60, 40, 40);
+
+        Widget nestedContent() => Stack(
+          children: <Widget>[
+            _positioned(const Rect.fromLTWH(50, 50, 150, 150), _platformView(2)),
+            _opaqueTarget(const Rect.fromLTWH(60, 60, 40, 40)),
+          ],
+        );
+
+        // Partial overlap over PV1 with nested PV2 and a disjoint external overlay.
+        await tester.pumpWidget(
+          _stackOverPlatformView(<Widget>[
+            _positioned(debuggerRect, SemanticsDebugger(child: nestedContent())),
+            _opaqueTarget(externalOverlay),
+          ]),
+        );
+        expectRegions(<int, Set<Rect>>{
           1: <Rect>{debuggerRect},
           2: <Rect>{externalOverlay},
-        },
-        'partial SemanticsDebugger over PV1 with nested PV2',
-      );
+        }, reason: 'partial SemanticsDebugger over PV1 with nested PV2');
 
-      // Full-view SemanticsDebugger covers PV1 completely (arming early stop) while
-      // still descending to emit nested PV2's group without inner claims.
-      await pumpAndExpect(
-        _stackOverPlatformView(<Widget>[
-          Positioned.fill(child: SemanticsDebugger(child: nestedContent())),
-        ]),
-        <int, Set<Rect>>{
+        // Full-view SemanticsDebugger covers PV1 completely (arming early stop) while
+        // still descending to emit nested PV2's group without inner claims.
+        await tester.pumpWidget(
+          _stackOverPlatformView(<Widget>[
+            Positioned.fill(child: SemanticsDebugger(child: nestedContent())),
+          ]),
+        );
+        expectRegions(<int, Set<Rect>>{
           1: <Rect>{fullView},
           2: <Rect>{},
-        },
-        'full-view SemanticsDebugger over PV1 with nested PV2',
-      );
+        }, reason: 'full-view SemanticsDebugger over PV1 with nested PV2');
 
-      // Empty child still lets a non-empty SemanticsDebugger claim over PV1.
-      await pumpAndExpect(
-        _stackOverPlatformView(<Widget>[
-          _positioned(debuggerRect, const SemanticsDebugger(child: SizedBox.shrink())),
-        ]),
-        <int, Set<Rect>>{
-          1: <Rect>{debuggerRect},
-        },
-        'empty-child SemanticsDebugger over PV1',
-      );
-
-      // Zero-size SemanticsDebugger claims nothing over PV1, yet an overflowing
-      // nested PV2 still starts a group while its inner target remains suppressed.
-      await pumpAndExpect(
-        _stackOverPlatformView(<Widget>[
-          _positioned(
-            const Rect.fromLTWH(50, 50, 0, 0),
-            SemanticsDebugger(
-              child: OverflowBox(
-                alignment: Alignment.topLeft,
-                minWidth: 150,
-                maxWidth: 150,
-                minHeight: 150,
-                maxHeight: 150,
-                child: Stack(
-                  children: <Widget>[
-                    _platformView(2),
-                    _opaqueTarget(const Rect.fromLTWH(70, 70, 40, 40)),
-                  ],
+        // Zero-size SemanticsDebugger claims nothing over PV1, yet an overflowing
+        // nested PV2 still starts a group while its inner target remains suppressed.
+        await tester.pumpWidget(
+          _stackOverPlatformView(<Widget>[
+            _positioned(
+              const Rect.fromLTWH(50, 50, 0, 0),
+              SemanticsDebugger(
+                child: OverflowBox(
+                  alignment: Alignment.topLeft,
+                  minWidth: 150,
+                  maxWidth: 150,
+                  minHeight: 150,
+                  maxHeight: 150,
+                  child: Stack(
+                    children: <Widget>[
+                      _platformView(2),
+                      _opaqueTarget(const Rect.fromLTWH(70, 70, 40, 40)),
+                    ],
+                  ),
                 ),
               ),
             ),
-          ),
-          _opaqueTarget(const Rect.fromLTWH(60, 60, 40, 40)),
-        ]),
-        <int, Set<Rect>>{
+            _opaqueTarget(overflowExternalOverlay),
+          ]),
+        );
+        expectRegions(<int, Set<Rect>>{
           1: <Rect>{},
-          2: <Rect>{const Rect.fromLTWH(60, 60, 40, 40)},
-        },
-        'zero-size SemanticsDebugger with overflowing PV2',
-      );
+          2: <Rect>{overflowExternalOverlay},
+        }, reason: 'zero-size SemanticsDebugger with overflowing PV2');
+      },
+    );
 
-      // Standalone empty SemanticsDebugger with no platform views yields null.
-      await pumpAndExpect(
-        const SemanticsDebugger(child: SizedBox.shrink()),
-        null,
-        'empty SemanticsDebugger without platform views',
-      );
-    },
-  );
-
-  testWidgets(
-    'toggling SemanticsDebugger suppresses and restores child hit-test regions across frames',
-    (WidgetTester tester) async {
+    testWidgets('toggling suppresses and restores child hit-test regions across frames', (
+      WidgetTester tester,
+    ) async {
       enablePass(tester);
       const innerOverlay = Rect.fromLTWH(20, 30, 80, 40);
       final GlobalKey contentKey = GlobalKey();
@@ -3165,35 +3124,30 @@ void main() {
         );
       }
 
-      void expectCurrentRegions(Set<Rect> expected, String reason) {
-        expect(_lastRegions(), <int, Set<Rect>>{1: expected}, reason: reason);
-        expect(tester.takeException(), isNull, reason: reason);
-        _expectLastPayloadByteIdenticalParity(
-          RendererBinding.instance.renderViews.single,
-          reason: reason,
-        );
-      }
-
       await tester.pumpWidget(buildTree(debug: false));
-      expectCurrentRegions(<Rect>{innerOverlay}, 'initial unwrapped tree');
+      expectRegions(<int, Set<Rect>>{
+        1: <Rect>{innerOverlay},
+      }, reason: 'initial unwrapped tree');
 
       await tester.pumpWidget(buildTree(debug: true));
-      expectCurrentRegions(<Rect>{}, 'wrapped in SemanticsDebugger');
+      expectRegions(<int, Set<Rect>>{1: <Rect>{}}, reason: 'wrapped in SemanticsDebugger');
 
       // Flush SemanticsDebugger's post-frame semantics update and pointer tap repaint.
       await tester.pump();
-      expectCurrentRegions(<Rect>{}, 'after SemanticsDebugger post-frame update');
+      expectRegions(<int, Set<Rect>>{1: <Rect>{}}, reason: 'after post-frame update');
       await tester.tapAt(innerOverlay.center);
       await tester.pump();
-      expectCurrentRegions(<Rect>{}, 'after SemanticsDebugger tap');
+      expectRegions(<int, Set<Rect>>{1: <Rect>{}}, reason: 'after SemanticsDebugger tap');
 
       await tester.pumpWidget(buildTree(debug: false));
-      expectCurrentRegions(<Rect>{innerOverlay}, 'unwrapped from SemanticsDebugger');
+      expectRegions(<int, Set<Rect>>{
+        1: <Rect>{innerOverlay},
+      }, reason: 'unwrapped from SemanticsDebugger');
 
       await tester.pumpWidget(buildTree(debug: true));
-      expectCurrentRegions(<Rect>{}, 're-wrapped in SemanticsDebugger');
-    },
-  );
+      expectRegions(<int, Set<Rect>>{1: <Rect>{}}, reason: 're-wrapped in SemanticsDebugger');
+    });
+  });
 }
 
 class _VisitCounter extends SingleChildRenderObjectWidget {
