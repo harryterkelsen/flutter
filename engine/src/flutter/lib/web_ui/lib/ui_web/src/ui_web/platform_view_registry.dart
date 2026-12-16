@@ -31,6 +31,19 @@ void debugOverridePlatformViewRegistry(PlatformViewRegistry? value) {
   _platformViewRegistryOverride = value;
 }
 
+/// Returns whether the platform view with [viewId] belongs to a factory
+/// registered with `isVisible: false`.
+///
+/// Returns `false` if no platform view with [viewId] has been created.
+///
+/// Used by Flutter's rendering library; apps shouldn't call this directly.
+///
+/// Exposed as a public top-level function rather than an `@internal` helper or
+/// a method on [PlatformViewRegistry] to avoid cross-package `@internal`
+/// analyzer warnings in `package:flutter` and to avoid breaking external
+/// implementations or test doubles using `implements PlatformViewRegistry`.
+bool isPlatformViewInvisible(int viewId) => PlatformViewManager.instance.isInvisible(viewId);
+
 /// A registry for factories that create platform views.
 class PlatformViewRegistry {
   /// The view type of the built-in factory that creates visible platform view

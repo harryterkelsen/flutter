@@ -10,3 +10,8 @@ import 'package:flutter/foundation.dart';
 /// scenes.
 @internal
 void attachHitTestRegionsToScene(ui.Scene scene, Float64List? regions) {}
+
+/// Always returns `false` because non-web platforms do not register invisible
+/// web platform views.
+@internal
+bool isInvisiblePlatformView(int viewId) => false;

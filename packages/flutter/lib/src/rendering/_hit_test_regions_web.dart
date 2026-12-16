@@ -15,3 +15,10 @@ import 'package:flutter/foundation.dart';
 void attachHitTestRegionsToScene(ui.Scene scene, Float64List? regions) {
   ui_web.setSceneHitTestRegions(scene, regions);
 }
+
+/// Returns whether the web platform view with [viewId] was registered with
+/// `isVisible: false`.
+@internal
+bool isInvisiblePlatformView(int viewId) {
+  return ui_web.isPlatformViewInvisible(viewId);
+}
