@@ -109,10 +109,12 @@ void _openDismissibleDialog(BuildContext context, Widget child) {
 void _enableHitTestRegionsPass(WidgetTester tester, {double devicePixelRatio = _devicePixelRatio}) {
   final bool initialAutomaticPointerInterceptorsEnabled = isAutomaticPointerInterceptorsEnabled;
   debugEnableHitTestRegionsOnAllPlatforms = true;
+  debugCheckHitTestRegions = true;
   isAutomaticPointerInterceptorsEnabled = true;
   tester.view.devicePixelRatio = devicePixelRatio;
   tester.view.physicalSize = const Size(800, 600) * devicePixelRatio;
   addTearDown(() {
+    debugCheckHitTestRegions = false;
     isAutomaticPointerInterceptorsEnabled = initialAutomaticPointerInterceptorsEnabled;
     debugEnableHitTestRegionsOnAllPlatforms = false;
     tester.view.reset();
@@ -698,6 +700,25 @@ void main() {
           expect(_lastPayload(), isNull);
         },
       );
+
+      testWidgets('$helper restores the initial flag value on teardown', (
+        WidgetTester tester,
+      ) async {
+        final bool initialFlag = isAutomaticPointerInterceptorsEnabled;
+        expect(initialFlag, isTrue);
+        // Registered before the helper's teardown, so it runs after it.
+        addTearDown(() {
+          final bool flagAfterHelper = isAutomaticPointerInterceptorsEnabled;
+          final bool checkAfterHelper = debugCheckHitTestRegions;
+          isAutomaticPointerInterceptorsEnabled = initialFlag;
+          expect(flagAfterHelper, isTrue, reason: 'the helper must restore the initial flag');
+          expect(checkAfterHelper, isFalse, reason: 'the helper must turn the cross-check off');
+        });
+
+        enable(tester);
+        isAutomaticPointerInterceptorsEnabled = false;
+        expect(debugCheckHitTestRegions, isTrue);
+      });
     }
   });
 
@@ -2262,6 +2283,32 @@ void main() {
       expect(_lastPayload(), isNull);
     },
   );
+
+  // The second call sees the flag that the first call turned on,
+  // so only the first call's teardown may decide the final value.
+  for (final (String name, void Function(WidgetTester) helper)
+      in <(String, void Function(WidgetTester))>[
+        ('configureTestView', configureTestView),
+        ('enablePass', enablePass),
+      ]) {
+    testWidgets('$name called twice restores the flag from before the first call', (
+      WidgetTester tester,
+    ) async {
+      final bool originalFlag = isAutomaticPointerInterceptorsEnabled;
+      isAutomaticPointerInterceptorsEnabled = false;
+      // Registered before both helper teardowns, so it runs after them.
+      addTearDown(() {
+        final bool flagAfterHelpers = isAutomaticPointerInterceptorsEnabled;
+        isAutomaticPointerInterceptorsEnabled = originalFlag;
+        expect(flagAfterHelpers, isFalse, reason: 'the helpers must restore the initial flag');
+      });
+
+      helper(tester);
+      helper(tester);
+      expect(isAutomaticPointerInterceptorsEnabled, isTrue);
+      expect(debugCheckHitTestRegions, isTrue);
+    });
+  }
 }
 
 class _VisitCounter extends SingleChildRenderObjectWidget {
