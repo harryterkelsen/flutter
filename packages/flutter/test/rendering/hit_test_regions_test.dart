@@ -71,6 +71,40 @@ void _setInvisiblePlatformViews(Set<int> invisibleIds) {
   addTearDown(() => debugIsInvisiblePlatformViewOverride = null);
 }
 
+void _expectByteIdentical(Float64List actual, Float64List expected, {String? reason}) {
+  expect(
+    actual.buffer.asUint8List(actual.offsetInBytes, actual.lengthInBytes),
+    equals(expected.buffer.asUint8List(expected.offsetInBytes, expected.lengthInBytes)),
+    reason: reason,
+  );
+}
+
+void _expectPrunedRegions(
+  RenderObject root,
+  Float64List? expected, {
+  required List<_CountingVisitChildrenBox> pruned,
+  bool byteIdentical = false,
+  String? reason,
+}) {
+  for (final box in pruned) {
+    box.visitChildrenCount = 0;
+  }
+  final Float64List? withEarlyStop = computeHitTestRegions(root);
+  expect(withEarlyStop, equals(expected), reason: reason);
+  for (final box in pruned) {
+    expect(box.visitChildrenCount, 0, reason: reason);
+  }
+
+  final Float64List? withoutEarlyStop = computeHitTestRegions(root, enableEarlyStop: false);
+  expect(withEarlyStop, equals(withoutEarlyStop), reason: reason);
+  if (byteIdentical && withEarlyStop != null && withoutEarlyStop != null) {
+    _expectByteIdentical(withEarlyStop, withoutEarlyStop, reason: reason);
+  }
+  for (final box in pruned) {
+    expect(box.visitChildrenCount, 1, reason: reason);
+  }
+}
+
 RenderBox _hitTarget({HitTestBehavior behavior = HitTestBehavior.opaque}) =>
     RenderPointerListener(behavior: behavior);
 
@@ -404,6 +438,51 @@ class _HitTestableTransparentPlatformViewRenderBox extends PlatformViewRenderBox
 
   @override
   bool hitTestSelf(Offset position) => true;
+}
+
+/// A [PlatformViewRenderBox] whose [hitTestSelf] inspects [size], verifying
+/// ancestor collection does not call [hitTestSelf] before layout.
+class _SizeReadingPlatformViewRenderBox extends PlatformViewRenderBox {
+  _SizeReadingPlatformViewRenderBox({required super.controller})
+    : super(
+        hitTestBehavior: PlatformViewHitTestBehavior.opaque,
+        gestureRecognizers: const <Factory<OneSequenceGestureRecognizer>>{},
+      );
+
+  @override
+  bool hitTestSelf(Offset position) => size.contains(position);
+}
+
+/// A box that keeps its child attached and optionally skips laying it out or
+/// painting it, matching an initially-offstage deferred overlay entry.
+class _UnlaidOutChildBox extends RenderBox with RenderObjectWithChildMixin<RenderBox> {
+  _UnlaidOutChildBox({RenderBox? child}) {
+    this.child = child;
+  }
+
+  bool get layoutChild => _layoutChild;
+  bool _layoutChild = false;
+  set layoutChild(bool value) {
+    if (_layoutChild != value) {
+      _layoutChild = value;
+      markNeedsLayout();
+    }
+  }
+
+  @override
+  void performLayout() {
+    size = constraints.biggest;
+    if (_layoutChild) {
+      child?.layout(BoxConstraints.tight(size), parentUsesSize: true);
+    }
+  }
+
+  @override
+  void paint(PaintingContext context, Offset offset) {
+    if (_layoutChild && child != null) {
+      context.paintChild(child!, offset);
+    }
+  }
 }
 
 /// A [RenderAbsorbPointer] subclass whose [hitTestSelf] returns true, so tests
@@ -4346,9 +4425,10 @@ void main() {
       );
     });
 
-    test('an unregistered hit-testable transparent platform view neither skips later platform '
-        'views nor overflows the visited count', () {
+    test('an unregistered hit-testable transparent platform view is skipped without skipping '
+        'later platform views or overflowing the visited count', () {
       final Rect pv2Claim = _ltwh(210, 10, 40, 40);
+      final Rect pv3Claim = _ltwh(410, 10, 40, 40);
       for (final (String label, Rect pv1Claim) in [
         ('full cover over PV1', _ltwh(0, 0, 100, 100)),
         ('partial claim over PV1', _ltwh(10, 10, 40, 40)),
@@ -4361,12 +4441,16 @@ void main() {
           _targetAt(pv1Claim),
           _pvAt(_ltwh(200, 0, 100, 100), 2),
           _targetAt(pv2Claim),
+          _at(
+            _ltwh(400, 0, 100, 100),
+            _HitTestableTransparentPlatformViewRenderBox(controller: FakePlatformViewController(3)),
+          ),
+          _targetAt(pv3Claim),
         ]);
         expectEarlyStopParity(
           root,
           useRenderView: true,
           expected: _payload({
-            1: [pv1Claim],
             2: [pv2Claim],
           }),
           reason: label,
@@ -4806,16 +4890,1102 @@ void main() {
 
       countedChild.visitChildrenCount = 0;
       visibilityChecks = 0;
-      expect(computeHitTestRegions(root, totalVisiblePlatformViews: 0), isNull);
+      expect(computeHitTestRegions(binding.renderView, totalVisiblePlatformViews: 0), isNull);
       expect(countedChild.visitChildrenCount, 0);
       expect(visibilityChecks, 0);
 
       expect(
-        computeHitTestRegions(root, enableEarlyStop: false, totalVisiblePlatformViews: 0),
+        computeHitTestRegions(
+          binding.renderView,
+          enableEarlyStop: false,
+          totalVisiblePlatformViews: 0,
+        ),
         isNull,
       );
       expect(countedChild.visitChildrenCount, 1);
       expect(visibilityChecks, 1);
+    });
+
+    test('skips platform-view-free subtrees painted before the first platform view and on non-root subtrees', () {
+      final beforePvSubtree = _CountingVisitChildrenBox(
+        child: _stack(<RenderBox>[
+          _at(const Rect.fromLTWH(0, 0, 200, 200), _hitTarget()),
+          _at(const Rect.fromLTWH(50, 50, 100, 100), _hitTarget()),
+        ]),
+      );
+      const overlayClaim = Rect.fromLTWH(320, 40, 60, 40);
+      final RenderStack root = _stack(<RenderBox>[
+        _at(const Rect.fromLTWH(0, 0, 300, 300), beforePvSubtree),
+        _at(
+          const Rect.fromLTWH(300, 0, 200, 200),
+          _stack(<RenderBox>[
+            _at(const Rect.fromLTWH(0, 0, 200, 200), _platformView(1)),
+            _at(const Rect.fromLTWH(20, 40, 60, 40), _hitTarget()),
+          ]),
+        ),
+      ]);
+
+      layout(root, phase: EnginePhase.composite);
+
+      _expectPrunedRegions(
+        root,
+        _payload(<int, List<Rect>>{
+          1: <Rect>[overlayClaim],
+        }),
+        pruned: <_CountingVisitChildrenBox>[beforePvSubtree],
+      );
+
+      // Calling computeHitTestRegions directly on a non-root subtree that
+      // contains no platform views returns null immediately without walking,
+      // even though the pipeline owner has a platform view attached elsewhere.
+      _expectPrunedRegions(
+        beforePvSubtree,
+        null,
+        pruned: <_CountingVisitChildrenBox>[beforePvSubtree],
+      );
+    });
+
+    test('excludes transparent, non-hit-testable, invisible, and unlaid-out platform views from ancestor traversal and skips subtrees after zero-size or unpainted views', () {
+      _setInvisiblePlatformViews(const <int>{2});
+
+      final transparentSubtree = _CountingVisitChildrenBox(
+        child: _platformView(1, hitTestBehavior: PlatformViewHitTestBehavior.transparent),
+      );
+      final invisibleSubtree = _CountingVisitChildrenBox(child: _platformView(2));
+      final nonHitTestableSubtree = _CountingVisitChildrenBox(
+        child: _NonHitTestablePlatformViewRenderBox(6),
+      );
+      final unlaidOutPv = _SizeReadingPlatformViewRenderBox(
+        controller: FakePlatformViewController(7),
+      );
+      final unlaidOutSubtree = _CountingVisitChildrenBox(
+        child: _UnlaidOutChildBox(child: unlaidOutPv),
+      );
+      final afterZeroSizeSubtree = _CountingVisitChildrenBox(child: _hitTarget());
+      final afterUnpaintedSubtree = _CountingVisitChildrenBox(child: _hitTarget());
+      const claimOverPv5 = Rect.fromLTWH(320, 320, 50, 40);
+
+      final RenderStack root = _stack(<RenderBox>[
+        _at(const Rect.fromLTWH(0, 0, 100, 100), transparentSubtree),
+        _at(const Rect.fromLTWH(100, 0, 100, 100), invisibleSubtree),
+        _at(const Rect.fromLTWH(0, 200, 100, 100), nonHitTestableSubtree),
+        _at(const Rect.fromLTWH(100, 200, 100, 100), unlaidOutSubtree),
+        _at(Rect.zero, _platformView(3)),
+        _at(const Rect.fromLTWH(200, 0, 80, 80), afterZeroSizeSubtree),
+        _at(
+          const Rect.fromLTWH(0, 100, 100, 100),
+          RenderOpacity(opacity: 0.0, child: _platformView(4)),
+        ),
+        _at(const Rect.fromLTWH(100, 100, 80, 80), afterUnpaintedSubtree),
+        _at(const Rect.fromLTWH(300, 300, 100, 100), _platformView(5)),
+        _at(claimOverPv5, _hitTarget()),
+      ]);
+
+      layout(root, phase: EnginePhase.composite);
+      expect(unlaidOutPv.attached, isTrue);
+      expect(unlaidOutPv.hasSize, isFalse);
+
+      _expectPrunedRegions(
+        root,
+        _payload(<int, List<Rect>>{
+          5: <Rect>[claimOverPv5],
+        }),
+        pruned: <_CountingVisitChildrenBox>[
+          transparentSubtree,
+          invisibleSubtree,
+          nonHitTestableSubtree,
+          unlaidOutSubtree,
+          afterZeroSizeSubtree,
+          afterUnpaintedSubtree,
+        ],
+      );
+    });
+
+    test('prunes platform-view-free subtrees between two platform views', () {
+      const pv1Rect = Rect.fromLTWH(0, 0, 100, 100);
+      const pv2Rect = Rect.fromLTWH(200, 0, 100, 100);
+      const fullCoverRect = Rect.fromLTWH(0, 0, 120, 120);
+      const partialRect = Rect.fromLTWH(10, 10, 50, 50);
+      const claimOverPv2 = Rect.fromLTWH(210, 10, 40, 40);
+
+      final cases =
+          <
+            ({
+              String description,
+              List<RenderBox> Function(_CountingVisitChildrenBox pruned) buildBetween,
+              List<Rect> expectedPv1Rects,
+            })
+          >[
+            (
+              description: 'covered',
+              buildBetween: (_CountingVisitChildrenBox pruned) => <RenderBox>[
+                _at(fullCoverRect, _hitTarget()),
+                _at(partialRect, pruned),
+              ],
+              expectedPv1Rects: <Rect>[fullCoverRect],
+            ),
+            (
+              description: 'ignoring',
+              buildBetween: (_CountingVisitChildrenBox pruned) => <RenderBox>[
+                _at(partialRect, RenderIgnorePointer(child: pruned)),
+              ],
+              expectedPv1Rects: const <Rect>[],
+            ),
+            (
+              description: 'absorbing preserves post-order claim',
+              buildBetween: (_CountingVisitChildrenBox pruned) => <RenderBox>[
+                _at(partialRect, RenderAbsorbPointer(child: pruned)),
+              ],
+              expectedPv1Rects: <Rect>[partialRect],
+            ),
+            (
+              description: 'clip-missed',
+              buildBetween: (_CountingVisitChildrenBox pruned) => <RenderBox>[
+                _at(
+                  const Rect.fromLTWH(0, 0, 400, 400),
+                  _TestClipRectBox(
+                    clipRect: const Rect.fromLTWH(200, 200, 100, 100),
+                    child: pruned,
+                  ),
+                ),
+              ],
+              expectedPv1Rects: const <Rect>[],
+            ),
+            (
+              description: 'claimed-own-bounds',
+              buildBetween: (_CountingVisitChildrenBox pruned) => <RenderBox>[
+                _at(
+                  partialRect,
+                  RenderPointerListener(behavior: HitTestBehavior.opaque, child: pruned),
+                ),
+              ],
+              expectedPv1Rects: <Rect>[partialRect],
+            ),
+          ];
+
+      for (final testCase in cases) {
+        final pruned = _CountingVisitChildrenBox(child: _hitTarget());
+        final RenderStack root = _stack(<RenderBox>[
+          _at(pv1Rect, _platformView(1)),
+          ...testCase.buildBetween(pruned),
+          _at(pv2Rect, _platformView(2)),
+          _at(claimOverPv2, _hitTarget()),
+        ]);
+
+        layout(root, phase: EnginePhase.composite);
+
+        _expectPrunedRegions(
+          root,
+          _payload(<int, List<Rect>>{
+            1: testCase.expectedPv1Rects,
+            2: <Rect>[claimOverPv2],
+          }),
+          pruned: <_CountingVisitChildrenBox>[pruned],
+          reason: testCase.description,
+        );
+      }
+    });
+
+    test('updates skipped subtrees after reparenting a platform view subtree and removing one of multiple platform views', () {
+      final attached = <Float64List?>[];
+      debugAttachHitTestRegionsToSceneOverride = (ui.Scene scene, Float64List? regions) {
+        attached.add(regions);
+      };
+      addTearDown(() => debugAttachHitTestRegionsToSceneOverride = null);
+
+      const pv1Rect = Rect.fromLTWH(0, 0, 100, 100);
+      const claimInBranchA = Rect.fromLTWH(10, 10, 30, 30);
+      const fullCoverInBranchB = Rect.fromLTWH(0, 0, 120, 120);
+      const claimOverPv2 = Rect.fromLTWH(310, 10, 40, 40);
+
+      final RenderBox pv1Box = _at(pv1Rect, _platformView(1));
+      final RenderStack stackB = _stack(<RenderBox>[_at(fullCoverInBranchB, _hitTarget())]);
+      final RenderStack stackA = _stack(<RenderBox>[pv1Box, _at(claimInBranchA, _hitTarget())]);
+      final branchB = _CountingVisitChildrenBox(child: stackB);
+      final branchA = _CountingVisitChildrenBox(child: stackA);
+
+      final RenderStack root = _stack(<RenderBox>[
+        _at(const Rect.fromLTWH(0, 0, 200, 200), branchB),
+        _at(const Rect.fromLTWH(0, 0, 200, 200), branchA),
+        _at(const Rect.fromLTWH(300, 0, 100, 100), _platformView(2)),
+        _at(claimOverPv2, _hitTarget()),
+      ]);
+      final PipelineOwner owner = createViewOwner(root);
+      final view = owner.rootNode! as RenderView;
+
+      // Frame 1: PV1 is in branchA, so branchB (painted before PV1) is skipped.
+      branchA.visitChildrenCount = 0;
+      branchB.visitChildrenCount = 0;
+      compositeOwner(owner);
+      final Float64List expectedFrame1 = _payload(<int, List<Rect>>{
+        1: <Rect>[claimInBranchA],
+        2: <Rect>[claimOverPv2],
+      });
+      expect(debugLastHitTestRegionsFor(owner), equals(expectedFrame1));
+      expect(attached.last, equals(expectedFrame1));
+      expect(branchB.visitChildrenCount, 0);
+      expect(branchA.visitChildrenCount, 1);
+
+      // Frame 2: Reparent PV1 from stackA to stackB. Now branchB is visited
+      // and its full-cover target covers PV1, so PV-free branchA is skipped.
+      stackA.remove(pv1Box);
+      stackB.insert(_at(pv1Rect, pv1Box));
+      branchA.visitChildrenCount = 0;
+      branchB.visitChildrenCount = 0;
+      compositeOwner(owner);
+      final Float64List expectedFrame2 = _payload(<int, List<Rect>>{
+        1: <Rect>[fullCoverInBranchB],
+        2: <Rect>[claimOverPv2],
+      });
+      expect(debugLastHitTestRegionsFor(owner), equals(expectedFrame2));
+      expect(attached.last, equals(expectedFrame2));
+      expect(branchB.visitChildrenCount, 1);
+      expect(branchA.visitChildrenCount, 0);
+
+      // Frame 3: Remove PV1 completely while PV2 remains attached. Both
+      // branchB and branchA now paint before the only remaining platform view
+      // and are skipped.
+      stackB.remove(pv1Box);
+      branchA.visitChildrenCount = 0;
+      branchB.visitChildrenCount = 0;
+      layoutAndFlushRegions(owner);
+      final Float64List expectedFrame3 = _payload(<int, List<Rect>>{
+        2: <Rect>[claimOverPv2],
+      });
+      expect(debugLastHitTestRegionsFor(owner), equals(expectedFrame3));
+      expect(branchB.visitChildrenCount, 0);
+      expect(branchA.visitChildrenCount, 0);
+
+      compositeOwner(owner);
+      expect(attached.last, equals(expectedFrame3));
+      expect(branchB.visitChildrenCount, 0);
+      expect(branchA.visitChildrenCount, 0);
+      expect(
+        computeHitTestRegions(view),
+        equals(computeHitTestRegions(view, enableEarlyStop: false)),
+      );
+    });
+
+    test(
+      'produces byte-identical payloads with and without early stop across complex topologies',
+      () {
+        _setInvisiblePlatformViews(const <int>{10});
+
+        final topologies = <({String description, RenderBox Function() build})>[
+          (
+            description: 'offstage',
+            build: () => _stack(<RenderBox>[
+              _at(const Rect.fromLTWH(0, 0, 100, 100), RenderOffstage(child: _platformView(1))),
+              _at(const Rect.fromLTWH(10, 10, 40, 40), _hitTarget()),
+              _at(const Rect.fromLTWH(120, 0, 100, 100), _platformView(2)),
+              _at(const Rect.fromLTWH(130, 10, 50, 50), _hitTarget()),
+              _at(const Rect.fromLTWH(250, 0, 100, 100), RenderOffstage(child: _platformView(3))),
+            ]),
+          ),
+          (
+            description: 'indexedStack',
+            build: () => _stack(<RenderBox>[
+              _at(const Rect.fromLTWH(0, 0, 100, 100), _hitTarget()),
+              _at(
+                const Rect.fromLTWH(0, 0, 300, 300),
+                RenderIndexedStack(
+                  index: 1,
+                  textDirection: TextDirection.ltr,
+                  children: <RenderBox>[
+                    _platformView(1),
+                    _stack(<RenderBox>[
+                      _at(const Rect.fromLTWH(20, 20, 150, 150), _platformView(2)),
+                      _at(const Rect.fromLTWH(30, 30, 60, 40), _hitTarget()),
+                    ]),
+                  ],
+                ),
+              ),
+            ]),
+          ),
+          (
+            description: 'invisible',
+            build: () => _stack(<RenderBox>[
+              _at(const Rect.fromLTWH(0, 0, 100, 100), _platformView(10)),
+              _at(const Rect.fromLTWH(10, 10, 40, 40), _hitTarget()),
+              _at(const Rect.fromLTWH(0, 0, 100, 100), _platformView(1)),
+              _at(const Rect.fromLTWH(20, 20, 30, 30), _hitTarget()),
+              _at(const Rect.fromLTWH(200, 0, 100, 100), _platformView(2)),
+              _at(const Rect.fromLTWH(210, 10, 50, 50), _hitTarget()),
+            ]),
+          ),
+          (
+            description: 'sharedAncestorSiblings',
+            build: () => _stack(<RenderBox>[
+              _at(const Rect.fromLTWH(0, 0, 100, 100), _hitTarget()),
+              _at(
+                const Rect.fromLTWH(0, 0, 500, 400),
+                _stack(<RenderBox>[
+                  _at(const Rect.fromLTWH(0, 0, 150, 150), _platformView(1)),
+                  _at(
+                    const Rect.fromLTWH(10, 10, 50, 50),
+                    RenderAbsorbPointer(child: _hitTarget()),
+                  ),
+                  _at(
+                    const Rect.fromLTWH(200, 0, 150, 150),
+                    RenderCustomPaint(
+                      foregroundPainter: const _PointHitTestPainter(Offset(75, 75)),
+                      child: _platformView(2),
+                    ),
+                  ),
+                  _at(const Rect.fromLTWH(210, 20, 40, 40), _hitTarget()),
+                ]),
+              ),
+              _at(const Rect.fromLTWH(350, 350, 40, 40), _hitTarget()),
+            ]),
+          ),
+          (
+            description: 'zeroOpacity',
+            build: () => _stack(<RenderBox>[
+              _at(
+                const Rect.fromLTWH(0, 0, 100, 100),
+                RenderOpacity(opacity: 0.0, child: _platformView(1)),
+              ),
+              _at(const Rect.fromLTWH(20, 20, 40, 40), _hitTarget()),
+              _at(const Rect.fromLTWH(0, 0, 200, 200), _platformView(2)),
+              _at(
+                const Rect.fromLTWH(10, 10, 80, 80),
+                RenderOpacity(
+                  opacity: 0.0,
+                  child: _stack(<RenderBox>[
+                    _at(const Rect.fromLTWH(0, 0, 80, 80), _platformView(3)),
+                    _at(const Rect.fromLTWH(5, 5, 40, 40), _hitTarget()),
+                  ]),
+                ),
+              ),
+            ]),
+          ),
+          (
+            description: 'transforms',
+            build: () => _stack(<RenderBox>[
+              _at(
+                const Rect.fromLTWH(0, 0, 100, 100),
+                RenderTransform(transform: Matrix4.zero(), child: _platformView(1)),
+              ),
+              _at(
+                const Rect.fromLTWH(50, 50, 120, 120),
+                RenderTransform(
+                  transform: Matrix4.diagonal3Values(-1, 1, 1),
+                  alignment: Alignment.center,
+                  child: _platformView(2),
+                ),
+              ),
+              _at(
+                const Rect.fromLTWH(0, 0, 40, 40),
+                RenderTransform(
+                  transform: Matrix4.translationValues(60, 60, 0)
+                    ..multiply(Matrix4.diagonal3Values(2, 1.5, 1)),
+                  child: _hitTarget(),
+                ),
+              ),
+              _at(
+                const Rect.fromLTWH(250, 50, 100, 100),
+                RenderTransform(
+                  transform: Matrix4.diagonal3Values(0.5, 0.5, 1),
+                  alignment: Alignment.center,
+                  child: _platformView(3),
+                ),
+              ),
+              _at(const Rect.fromLTWH(280, 80, 30, 30), _hitTarget()),
+            ]),
+          ),
+        ];
+
+        for (final topology in topologies) {
+          final RenderBox root = topology.build();
+          layout(root, phase: EnginePhase.composite);
+          final Float64List? withEarlyStop = computeHitTestRegions(root);
+          final Float64List? withoutEarlyStop = computeHitTestRegions(root, enableEarlyStop: false);
+          expect(withEarlyStop, isNotNull, reason: topology.description);
+          expect(withEarlyStop, equals(withoutEarlyStop), reason: topology.description);
+          _expectByteIdentical(withEarlyStop!, withoutEarlyStop!, reason: topology.description);
+        }
+      },
+    );
+
+    test('falls back to unpruned walk for unattached trees even with explicit totalVisiblePlatformViews', () {
+      final beforePv = _CountingVisitChildrenBox(child: _hitTarget());
+      const claim1 = Rect.fromLTWH(10, 10, 40, 30);
+      const claim2 = Rect.fromLTWH(210, 10, 40, 30);
+      final RenderStack detached = _stack(<RenderBox>[
+        _at(const Rect.fromLTWH(0, 200, 100, 100), beforePv),
+        _at(const Rect.fromLTWH(0, 0, 100, 100), _platformView(1)),
+        _at(claim1, _hitTarget()),
+        _at(const Rect.fromLTWH(200, 0, 100, 100), _platformView(2)),
+        _at(claim2, _hitTarget()),
+      ]);
+      detached.layout(BoxConstraints.tight(const Size(400, 400)));
+      expect(detached.owner, isNull);
+
+      final Float64List expected = _payload(<int, List<Rect>>{
+        1: <Rect>[claim1],
+        2: <Rect>[claim2],
+      });
+
+      beforePv.visitChildrenCount = 0;
+      expect(computeHitTestRegions(detached, totalVisiblePlatformViews: 0), equals(expected));
+      expect(beforePv.visitChildrenCount, 1);
+
+      beforePv.visitChildrenCount = 0;
+      expect(computeHitTestRegions(detached, totalVisiblePlatformViews: 1), equals(expected));
+      expect(beforePv.visitChildrenCount, 1);
+      expect(computeHitTestRegions(detached, enableEarlyStop: false), equals(expected));
+    });
+
+    test('ignores caller totalVisiblePlatformViews when root is a non-root subtree', () {
+      const claim1 = Rect.fromLTWH(10, 10, 40, 40);
+      const fullCover2 = Rect.fromLTWH(0, 0, 120, 120);
+      const claim3 = Rect.fromLTWH(210, 10, 40, 40);
+
+      final RenderStack subtreeA = _stack(<RenderBox>[
+        _at(const Rect.fromLTWH(0, 0, 100, 100), _platformView(1)),
+        _at(claim1, _hitTarget()),
+      ]);
+      final RenderStack subtreeB = _stack(<RenderBox>[
+        _at(const Rect.fromLTWH(0, 0, 100, 100), _platformView(2)),
+        _at(fullCover2, _hitTarget()),
+        _at(const Rect.fromLTWH(200, 0, 100, 100), _platformView(3)),
+        _at(claim3, _hitTarget()),
+      ]);
+      final subtreeC = _CountingVisitChildrenBox(child: _hitTarget());
+
+      final RenderStack root = _stack(<RenderBox>[
+        _at(const Rect.fromLTWH(0, 0, 200, 200), subtreeA),
+        _at(const Rect.fromLTWH(200, 0, 400, 200), subtreeB),
+        _at(const Rect.fromLTWH(0, 200, 200, 200), subtreeC),
+      ]);
+      layout(root, phase: EnginePhase.composite);
+
+      expect(
+        computeHitTestRegions(subtreeA, totalVisiblePlatformViews: 0),
+        _payload(<int, List<Rect>>{
+          1: <Rect>[claim1],
+        }),
+      );
+      final Float64List? subtreeBRegions = computeHitTestRegions(
+        subtreeB,
+        totalVisiblePlatformViews: 1,
+      );
+      expect(subtreeBRegions, equals(computeHitTestRegions(subtreeB, enableEarlyStop: false)));
+      expect(
+        subtreeBRegions,
+        _payload(<int, List<Rect>>{
+          2: <Rect>[fullCover2],
+          3: <Rect>[claim3],
+        }),
+      );
+
+      subtreeC.visitChildrenCount = 0;
+      expect(computeHitTestRegions(subtreeC, totalVisiblePlatformViews: 3), isNull);
+      expect(subtreeC.visitChildrenCount, 0);
+    });
+
+    test(
+      'returns null without walking when all attached platform views are invisible or transparent',
+      () {
+        _setInvisiblePlatformViews(const <int>{2});
+
+        final mixedRoot = _CountingVisitChildrenBox(
+          child: _stack(<RenderBox>[
+            _at(
+              const Rect.fromLTWH(0, 0, 100, 100),
+              _platformView(1, hitTestBehavior: PlatformViewHitTestBehavior.transparent),
+            ),
+            _at(const Rect.fromLTWH(100, 0, 100, 100), _platformView(2)),
+            _at(const Rect.fromLTWH(0, 0, 200, 200), _hitTarget()),
+          ]),
+        );
+        layout(mixedRoot, phase: EnginePhase.composite);
+        expect(attachedPlatformViewsFor(binding.rootPipelineOwner), hasLength(1));
+
+        void expectNullWithoutWalking(_CountingVisitChildrenBox subtree) {
+          subtree.visitChildrenCount = 0;
+          expect(computeHitTestRegions(binding.renderView), isNull);
+          expect(subtree.visitChildrenCount, 0);
+          expect(computeHitTestRegions(subtree), isNull);
+          expect(subtree.visitChildrenCount, 0);
+          expect(computeHitTestRegions(subtree, enableEarlyStop: false), isNull);
+          expect(subtree.visitChildrenCount, 1);
+        }
+
+        expectNullWithoutWalking(mixedRoot);
+
+        final transparentOnlyRoot = _CountingVisitChildrenBox(
+          child: _stack(<RenderBox>[
+            _at(
+              const Rect.fromLTWH(0, 0, 100, 100),
+              _platformView(3, hitTestBehavior: PlatformViewHitTestBehavior.transparent),
+            ),
+            _at(const Rect.fromLTWH(0, 0, 100, 100), _hitTarget()),
+          ]),
+        );
+        layout(transparentOnlyRoot, phase: EnginePhase.composite);
+        expect(attachedPlatformViewsFor(binding.rootPipelineOwner), isEmpty);
+
+        expectNullWithoutWalking(transparentOnlyRoot);
+      },
+    );
+
+    test('skips platform-view-free subtrees after platform views with singular or non-finite transforms', () {
+      final afterSingular = _CountingVisitChildrenBox(child: _hitTarget());
+      final afterNonFinite = _CountingVisitChildrenBox(child: _hitTarget());
+      const claimOverPv3 = Rect.fromLTWH(310, 10, 40, 40);
+
+      final RenderStack root = _stack(<RenderBox>[
+        _at(
+          const Rect.fromLTWH(0, 0, 100, 100),
+          RenderTransform(transform: Matrix4.zero(), child: _platformView(1)),
+        ),
+        _at(const Rect.fromLTWH(100, 0, 80, 80), afterSingular),
+        _at(
+          const Rect.fromLTWH(180, 0, 100, 100),
+          RenderTransform(
+            transform: Matrix4.translationValues(double.infinity, 0, 0),
+            child: _platformView(2),
+          ),
+        ),
+        _at(const Rect.fromLTWH(200, 100, 80, 80), afterNonFinite),
+        _at(const Rect.fromLTWH(300, 0, 100, 100), _platformView(3)),
+        _at(claimOverPv3, _hitTarget()),
+      ]);
+      layout(root);
+
+      _expectPrunedRegions(
+        root,
+        _payload(<int, List<Rect>>{
+          3: <Rect>[claimOverPv3],
+        }),
+        pruned: <_CountingVisitChildrenBox>[afterSingular, afterNonFinite],
+      );
+    });
+
+    test('prunes inter-platform-view subtrees and preserves foregroundPainter and post-order claims in shared-ancestor non-root subtrees', () {
+      final beforePv1 = _CountingVisitChildrenBox(child: _hitTarget());
+      final prunedUnderFg = _CountingVisitChildrenBox(child: _hitTarget());
+      final prunedUnderPostOrder = _CountingVisitChildrenBox(child: _hitTarget());
+      const fgRect = Rect.fromLTWH(10, 10, 50, 50);
+      const postOrderGlobalRect = Rect.fromLTWH(70, 60, 40, 30);
+      const claimOverPv2 = Rect.fromLTWH(310, 10, 40, 40);
+
+      final RenderStack sharedContainer = _stack(<RenderBox>[
+        _at(const Rect.fromLTWH(0, 0, 100, 100), _platformView(1)),
+        _at(
+          fgRect,
+          RenderCustomPaint(
+            foregroundPainter: const _PointHitTestPainter(Offset(25, 25)),
+            child: RenderIgnorePointer(child: prunedUnderFg),
+          ),
+        ),
+        _at(
+          const Rect.fromLTWH(200, 0, 50, 50),
+          _PostOrderRegionBox(const <Rect>[
+            Rect.fromLTWH(-130, 60, 40, 30),
+          ], child: prunedUnderPostOrder),
+        ),
+        _at(const Rect.fromLTWH(300, 0, 100, 100), _platformView(2)),
+        _at(claimOverPv2, _hitTarget()),
+      ]);
+      final RenderStack nonRootSubtree = _stack(<RenderBox>[
+        _at(const Rect.fromLTWH(0, 200, 100, 100), beforePv1),
+        _at(const Rect.fromLTWH(0, 0, 450, 200), sharedContainer),
+      ]);
+      final RenderStack root = _stack(<RenderBox>[
+        _at(const Rect.fromLTWH(500, 0, 100, 100), _platformView(10)),
+        _at(const Rect.fromLTWH(0, 0, 450, 300), nonRootSubtree),
+      ]);
+      layout(root, phase: EnginePhase.composite);
+
+      _expectPrunedRegions(
+        nonRootSubtree,
+        _payload(<int, List<Rect>>{
+          1: <Rect>[fgRect, postOrderGlobalRect],
+          2: <Rect>[claimOverPv2],
+        }),
+        pruned: <_CountingVisitChildrenBox>[beforePv1, prunedUnderFg, prunedUnderPostOrder],
+      );
+    });
+
+    test('descends into nested platform views under claiming, foregroundPainter, and '
+        'hit-bounds-missed containers while pruning platform-view-free children', () {
+      const containerRect = Rect.fromLTWH(50, 50, 200, 200);
+      const controlOverPv2 = Rect.fromLTWH(80, 170, 50, 40);
+      const outerOverOverflowPv2 = Rect.fromLTWH(390, 210, 40, 40);
+      const pv3Rect = Rect.fromLTWH(600, 0, 100, 100);
+      const claimOverPv3 = Rect.fromLTWH(610, 10, 40, 40);
+
+      List<RenderBox> buildClaimingBox(List<_CountingVisitChildrenBox> pruned) {
+        final prePv2 = _CountingVisitChildrenBox(child: _hitTarget());
+        pruned.add(prePv2);
+        return <RenderBox>[
+          _at(
+            containerRect,
+            RenderPointerListener(
+              behavior: HitTestBehavior.opaque,
+              child: _stack(<RenderBox>[
+                _at(const Rect.fromLTWH(10, 10, 40, 40), prePv2),
+                _at(const Rect.fromLTWH(20, 60, 150, 120), _platformView(2)),
+                _at(const Rect.fromLTWH(30, 120, 50, 40), _hitTarget()),
+              ]),
+            ),
+          ),
+        ];
+      }
+
+      final cases =
+          <
+            ({
+              String description,
+              Rect pv1Rect,
+              List<RenderBox> Function(List<_CountingVisitChildrenBox> pruned) buildMiddle,
+              List<Rect> expectedPv1Rects,
+              List<Rect> expectedPv2Rects,
+            })
+          >[
+            (
+              description: 'claiming box fully covering PV1 (dialog Material case)',
+              pv1Rect: const Rect.fromLTWH(60, 60, 100, 100),
+              buildMiddle: buildClaimingBox,
+              expectedPv1Rects: const <Rect>[containerRect],
+              expectedPv2Rects: const <Rect>[controlOverPv2],
+            ),
+            (
+              description: 'claiming box partially covering PV1 (dialog Material case)',
+              pv1Rect: const Rect.fromLTWH(0, 0, 400, 400),
+              buildMiddle: buildClaimingBox,
+              expectedPv1Rects: const <Rect>[containerRect],
+              expectedPv2Rects: const <Rect>[controlOverPv2],
+            ),
+            (
+              description: 'RenderCustomPaint with painter and foregroundPainter over PV1',
+              pv1Rect: const Rect.fromLTWH(0, 0, 400, 400),
+              buildMiddle: (List<_CountingVisitChildrenBox> pruned) {
+                final prePv2 = _CountingVisitChildrenBox(child: _hitTarget());
+                pruned.add(prePv2);
+                return <RenderBox>[
+                  _at(
+                    containerRect,
+                    RenderCustomPaint(
+                      painter: const _PointHitTestPainter(Offset(100, 100)),
+                      foregroundPainter: const _PointHitTestPainter(Offset(100, 100)),
+                      child: _stack(<RenderBox>[
+                        _at(const Rect.fromLTWH(10, 10, 40, 40), prePv2),
+                        _at(const Rect.fromLTWH(20, 60, 150, 120), _platformView(2)),
+                      ]),
+                    ),
+                  ),
+                ];
+              },
+              expectedPv1Rects: const <Rect>[containerRect],
+              expectedPv2Rects: const <Rect>[containerRect],
+            ),
+            (
+              description: 'hit-bounds-missed Clip.none container with overflowing PV2',
+              pv1Rect: const Rect.fromLTWH(0, 0, 100, 100),
+              buildMiddle: (List<_CountingVisitChildrenBox> pruned) {
+                final prePv2 = _CountingVisitChildrenBox(child: _hitTarget());
+                final postPv2HitClipped = _CountingVisitChildrenBox(child: _hitTarget());
+                pruned
+                  ..add(prePv2)
+                  ..add(postPv2HitClipped);
+                return <RenderBox>[
+                  _at(
+                    const Rect.fromLTWH(200, 200, 100, 100),
+                    _stack(<RenderBox>[
+                      _at(const Rect.fromLTWH(10, 10, 40, 40), prePv2),
+                      _at(
+                        const Rect.fromLTWH(0, 0, 100, 100),
+                        RenderTransform(
+                          transform: Matrix4.translationValues(180, 0, 0),
+                          child: _platformView(2),
+                        ),
+                      ),
+                      _at(const Rect.fromLTWH(10, 10, 40, 40), postPv2HitClipped),
+                    ], clipBehavior: Clip.none),
+                  ),
+                  _at(outerOverOverflowPv2, _hitTarget()),
+                ];
+              },
+              expectedPv1Rects: const <Rect>[],
+              expectedPv2Rects: const <Rect>[outerOverOverflowPv2],
+            ),
+          ];
+
+      for (final testCase in cases) {
+        final pruned = <_CountingVisitChildrenBox>[];
+        final RenderStack root = _stack(<RenderBox>[
+          _at(testCase.pv1Rect, _platformView(1)),
+          ...testCase.buildMiddle(pruned),
+          _at(pv3Rect, _platformView(3)),
+          _at(claimOverPv3, _hitTarget()),
+        ]);
+
+        layout(root, phase: EnginePhase.composite);
+        _expectPrunedRegions(
+          root,
+          _payload(<int, List<Rect>>{
+            1: testCase.expectedPv1Rects,
+            2: testCase.expectedPv2Rects,
+            3: const <Rect>[claimOverPv3],
+          }),
+          pruned: pruned,
+          byteIdentical: true,
+          reason: testCase.description,
+        );
+      }
+    });
+
+    test('handles a PlatformViewRenderBox passed directly as root across attached, unlaid-out, '
+        'excluded, and unattached states', () {
+      _setInvisiblePlatformViews(const <int>{5});
+
+      final PlatformViewRenderBox pv1 = _platformView(1);
+      final PlatformViewRenderBox pv2 = _platformView(2);
+      final unlaidOutPv = _SizeReadingPlatformViewRenderBox(
+        controller: FakePlatformViewController(3),
+      );
+      final PlatformViewRenderBox transparentPv = _platformView(
+        4,
+        hitTestBehavior: PlatformViewHitTestBehavior.transparent,
+      );
+      final PlatformViewRenderBox invisiblePv = _platformView(5);
+
+      final RenderStack root = _stack(<RenderBox>[
+        _at(const Rect.fromLTWH(0, 0, 100, 100), pv1),
+        _at(const Rect.fromLTWH(200, 0, 100, 100), pv2),
+        _at(const Rect.fromLTWH(300, 0, 100, 100), _UnlaidOutChildBox(child: unlaidOutPv)),
+        _at(const Rect.fromLTWH(400, 0, 100, 100), transparentPv),
+        _at(const Rect.fromLTWH(500, 0, 100, 100), invisiblePv),
+      ]);
+      layout(root, phase: EnginePhase.composite);
+
+      final Float64List expectedPv1 = _payload(<int, List<Rect>>{1: <Rect>[]});
+      expect(computeHitTestRegions(pv1), equals(expectedPv1));
+      expect(computeHitTestRegions(pv1, totalVisiblePlatformViews: 0), equals(expectedPv1));
+      expect(computeHitTestRegions(pv1, enableEarlyStop: false), equals(expectedPv1));
+
+      expect(computeHitTestRegions(unlaidOutPv), isNull);
+      expect(computeHitTestRegions(unlaidOutPv, enableEarlyStop: false), isNull);
+      expect(computeHitTestRegions(transparentPv), isNull);
+      expect(computeHitTestRegions(transparentPv, enableEarlyStop: false), isNull);
+      expect(computeHitTestRegions(invisiblePv), isNull);
+      expect(computeHitTestRegions(invisiblePv, enableEarlyStop: false), isNull);
+
+      final rootOwner = PipelineOwner();
+      final PlatformViewRenderBox rootPv = _platformView(6);
+      rootOwner.rootNode = rootPv;
+      addTearDown(() {
+        rootOwner.rootNode = null;
+        rootPv.dispose();
+        rootOwner.dispose();
+      });
+      rootPv.layout(BoxConstraints.tight(const Size(100, 100)));
+      final Float64List expectedRootPv = _payload(<int, List<Rect>>{6: <Rect>[]});
+      expect(computeHitTestRegions(rootPv), equals(expectedRootPv));
+      expect(computeHitTestRegions(rootPv, enableEarlyStop: false), equals(expectedRootPv));
+      expect(computeHitTestRegions(rootPv, totalVisiblePlatformViews: 0), isNull);
+
+      final PlatformViewRenderBox detachedPv = _platformView(7);
+      addTearDown(detachedPv.dispose);
+      detachedPv.layout(BoxConstraints.tight(const Size(100, 100)));
+      expect(detachedPv.owner, isNull);
+      final Float64List expectedDetached = _payload(<int, List<Rect>>{7: <Rect>[]});
+      expect(computeHitTestRegions(detachedPv), equals(expectedDetached));
+      expect(computeHitTestRegions(detachedPv, enableEarlyStop: false), equals(expectedDetached));
+    });
+
+    test('claiming container that hit-tests children outside its bounds preserves overflowing '
+        'claims and nested platform views', () {
+      const containerRect = Rect.fromLTWH(50, 50, 100, 100);
+      const overflowOverPv1 = Rect.fromLTWH(180, 60, 50, 40);
+      const overflowOverPv2 = Rect.fromLTWH(310, 60, 40, 40);
+      const pv3Rect = Rect.fromLTWH(500, 0, 100, 100);
+      const claimOverPv3 = Rect.fromLTWH(510, 10, 40, 40);
+
+      final cases =
+          <
+            ({
+              String description,
+              Rect pv1Rect,
+              int expectedPrePv2Visits,
+              List<Rect> expectedPv1Rects,
+            })
+          >[
+            (
+              description: 'partial cover of PV1 preserves overflowing sibling claim',
+              pv1Rect: const Rect.fromLTWH(0, 0, 260, 200),
+              expectedPrePv2Visits: 1,
+              expectedPv1Rects: const <Rect>[containerRect, overflowOverPv1],
+            ),
+            (
+              description: 'full cover of PV1 prunes overflowing pre-PV2 sibling',
+              pv1Rect: const Rect.fromLTWH(60, 60, 80, 80),
+              expectedPrePv2Visits: 0,
+              expectedPv1Rects: const <Rect>[containerRect],
+            ),
+          ];
+
+      for (final testCase in cases) {
+        final prePv2Overflow = _CountingVisitChildrenBox(child: _hitTarget());
+        final RenderStack container = _stack(<RenderBox>[
+          _at(const Rect.fromLTWH(130, 10, 50, 40), prePv2Overflow),
+          _at(const Rect.fromLTWH(250, 0, 100, 100), _platformView(2)),
+          _at(const Rect.fromLTWH(260, 10, 40, 40), _hitTarget()),
+        ], clipBehavior: Clip.none);
+        registerHitTestRegionVisitor(container, (HitTestRegionVisitor visitor) {
+          visitor(Offset.zero & container.size);
+        });
+        registerHitTestRegionOutsideBoundsFilter(container, () => true);
+
+        final RenderStack root = _stack(<RenderBox>[
+          _at(testCase.pv1Rect, _platformView(1)),
+          _at(containerRect, container),
+          _at(pv3Rect, _platformView(3)),
+          _at(claimOverPv3, _hitTarget()),
+        ]);
+        layout(root, phase: EnginePhase.composite);
+
+        prePv2Overflow.visitChildrenCount = 0;
+        final Float64List? withEarlyStop = computeHitTestRegions(root);
+        expect(
+          withEarlyStop,
+          _payload(<int, List<Rect>>{
+            1: testCase.expectedPv1Rects,
+            2: const <Rect>[overflowOverPv2],
+            3: const <Rect>[claimOverPv3],
+          }),
+          reason: testCase.description,
+        );
+        expect(
+          prePv2Overflow.visitChildrenCount,
+          testCase.expectedPrePv2Visits,
+          reason: testCase.description,
+        );
+
+        prePv2Overflow.visitChildrenCount = 0;
+        final Float64List? withoutEarlyStop = computeHitTestRegions(root, enableEarlyStop: false);
+        expect(withEarlyStop, equals(withoutEarlyStop), reason: testCase.description);
+        expect(prePv2Overflow.visitChildrenCount, 1, reason: testCase.description);
+      }
+    });
+
+    test(
+      'isolates ancestor-set pruning across separate parent, sibling, and child PipelineOwners',
+      () {
+        const claimOverPv1 = Rect.fromLTWH(10, 10, 40, 40);
+        const claimOverPv2 = Rect.fromLTWH(210, 10, 40, 40);
+
+        final parentCounter = _CountingVisitChildrenBox(child: _hitTarget());
+        final siblingBeforePv = _CountingVisitChildrenBox(child: _hitTarget());
+        final emptySiblingCounter = _CountingVisitChildrenBox(child: _hitTarget());
+        final otherBeforePv = _CountingVisitChildrenBox(child: _hitTarget());
+
+        final PipelineOwner parentOwner = createViewOwner(
+          _stack(<RenderBox>[_at(const Rect.fromLTWH(0, 0, 100, 100), parentCounter)]),
+        );
+        final PipelineOwner siblingOwnerWithPv = createViewOwner(
+          _stack(<RenderBox>[
+            _at(const Rect.fromLTWH(0, 200, 100, 100), siblingBeforePv),
+            _at(const Rect.fromLTWH(0, 0, 100, 100), _platformView(1)),
+            _at(claimOverPv1, _hitTarget()),
+          ]),
+          parent: parentOwner,
+        );
+        final PipelineOwner emptySiblingOwner = createViewOwner(
+          _stack(<RenderBox>[_at(const Rect.fromLTWH(0, 0, 100, 100), emptySiblingCounter)]),
+          parent: parentOwner,
+        );
+        final PipelineOwner otherOwnerWithPv = createViewOwner(
+          _stack(<RenderBox>[
+            _at(const Rect.fromLTWH(0, 200, 100, 100), otherBeforePv),
+            _at(const Rect.fromLTWH(200, 0, 100, 100), _platformView(2)),
+            _at(claimOverPv2, _hitTarget()),
+          ]),
+        );
+
+        compositeOwner(parentOwner);
+        compositeOwner(siblingOwnerWithPv);
+        compositeOwner(emptySiblingOwner);
+        compositeOwner(otherOwnerWithPv);
+
+        parentCounter.visitChildrenCount = 0;
+        siblingBeforePv.visitChildrenCount = 0;
+        emptySiblingCounter.visitChildrenCount = 0;
+        otherBeforePv.visitChildrenCount = 0;
+
+        expect(computeHitTestRegions(parentOwner.rootNode!), isNull);
+        expect(parentCounter.visitChildrenCount, 0);
+
+        expect(computeHitTestRegions(emptySiblingOwner.rootNode!), isNull);
+        expect(emptySiblingCounter.visitChildrenCount, 0);
+        expect(computeHitTestRegions(emptySiblingCounter), isNull);
+        expect(emptySiblingCounter.visitChildrenCount, 0);
+
+        final Float64List? siblingRegions = computeHitTestRegions(siblingOwnerWithPv.rootNode!);
+        expect(
+          siblingRegions,
+          _payload(<int, List<Rect>>{
+            1: const <Rect>[claimOverPv1],
+          }),
+        );
+        expect(siblingBeforePv.visitChildrenCount, 0);
+        expect(
+          computeHitTestRegions(siblingOwnerWithPv.rootNode!, enableEarlyStop: false),
+          equals(siblingRegions),
+        );
+        expect(siblingBeforePv.visitChildrenCount, 1);
+
+        final Float64List? otherRegions = computeHitTestRegions(otherOwnerWithPv.rootNode!);
+        expect(
+          otherRegions,
+          _payload(<int, List<Rect>>{
+            2: const <Rect>[claimOverPv2],
+          }),
+        );
+        expect(otherBeforePv.visitChildrenCount, 0);
+        expect(
+          computeHitTestRegions(otherOwnerWithPv.rootNode!, enableEarlyStop: false),
+          equals(otherRegions),
+        );
+        expect(otherBeforePv.visitChildrenCount, 1);
+      },
+    );
+
+    test('updates ancestor-set pruning when an unlaid-out platform view transitions to laid out '
+        'across frames', () {
+      const claimOverPv1 = Rect.fromLTWH(10, 10, 40, 40);
+      const fullCoverAll = Rect.fromLTWH(0, 0, 320, 120);
+
+      final pv1 = _SizeReadingPlatformViewRenderBox(controller: FakePlatformViewController(1));
+      final deferredBox = _UnlaidOutChildBox(child: pv1);
+      final branch1 = _CountingVisitChildrenBox(child: deferredBox);
+      final afterFullCover = _CountingVisitChildrenBox(child: _hitTarget());
+
+      final RenderStack root = _stack(<RenderBox>[
+        _at(const Rect.fromLTWH(0, 0, 100, 100), branch1),
+        _at(claimOverPv1, _hitTarget()),
+        _at(const Rect.fromLTWH(200, 0, 100, 100), _platformView(2)),
+        _at(fullCoverAll, _hitTarget()),
+        _at(const Rect.fromLTWH(200, 0, 100, 100), afterFullCover),
+      ]);
+      final PipelineOwner owner = createViewOwner(root);
+      final view = owner.rootNode! as RenderView;
+
+      // Frame 1: PV1 is attached but unlaid out. _flushHitTestRegionsForRoot
+      // counts both attached views, while ancestor-set pruning still skips
+      // branch1 and prunes afterFullCover after PV2 is covered.
+      branch1.visitChildrenCount = 0;
+      afterFullCover.visitChildrenCount = 0;
+      compositeOwner(owner);
+      expect(pv1.attached, isTrue);
+      expect(pv1.hasSize, isFalse);
+      expect(attachedPlatformViewsFor(owner), hasLength(2));
+      final Float64List expectedFrame1 = _payload(<int, List<Rect>>{
+        2: const <Rect>[fullCoverAll],
+      });
+      expect(debugLastHitTestRegionsFor(owner), equals(expectedFrame1));
+      expect(branch1.visitChildrenCount, 0);
+      expect(afterFullCover.visitChildrenCount, 0);
+      expect(computeHitTestRegions(view, enableEarlyStop: false), equals(expectedFrame1));
+      expect(branch1.visitChildrenCount, 1);
+      expect(afterFullCover.visitChildrenCount, 1);
+
+      // Frame 2: laying out PV1 includes branch1 in the ancestor set and
+      // reports both platform views while still pruning afterFullCover.
+      deferredBox.layoutChild = true;
+      branch1.visitChildrenCount = 0;
+      afterFullCover.visitChildrenCount = 0;
+      compositeOwner(owner);
+      expect(pv1.hasSize, isTrue);
+      final Float64List expectedFrame2 = _payload(<int, List<Rect>>{
+        1: const <Rect>[claimOverPv1],
+        2: const <Rect>[fullCoverAll],
+      });
+      expect(debugLastHitTestRegionsFor(owner), equals(expectedFrame2));
+      expect(branch1.visitChildrenCount, 1);
+      expect(afterFullCover.visitChildrenCount, 0);
+      expect(computeHitTestRegions(view, enableEarlyStop: false), equals(expectedFrame2));
+      expect(afterFullCover.visitChildrenCount, 1);
+    });
+
+    test('prunes platform-view-free subtrees around offstage and zero-opacity platform views '
+        'while preserving zero-opacity sibling claims', () {
+      const fullCoverPv2 = Rect.fromLTWH(190, 0, 120, 120);
+      final preOffstage = _CountingVisitChildrenBox(child: _hitTarget());
+      final betweenOffstageAndPv2 = _CountingVisitChildrenBox(child: _hitTarget());
+      final afterOffstageFullCover = _CountingVisitChildrenBox(child: _hitTarget());
+
+      final RenderStack offstageRoot = _stack(<RenderBox>[
+        _at(const Rect.fromLTWH(0, 0, 100, 100), preOffstage),
+        _at(const Rect.fromLTWH(0, 0, 100, 100), RenderOffstage(child: _platformView(1))),
+        _at(const Rect.fromLTWH(0, 0, 100, 100), betweenOffstageAndPv2),
+        _at(const Rect.fromLTWH(200, 0, 100, 100), _platformView(2)),
+        _at(fullCoverPv2, _hitTarget()),
+        _at(const Rect.fromLTWH(200, 0, 100, 100), afterOffstageFullCover),
+      ]);
+      layout(offstageRoot, phase: EnginePhase.composite);
+
+      _expectPrunedRegions(
+        offstageRoot,
+        _payload(<int, List<Rect>>{
+          2: const <Rect>[fullCoverPv2],
+        }),
+        pruned: <_CountingVisitChildrenBox>[
+          preOffstage,
+          betweenOffstageAndPv2,
+          afterOffstageFullCover,
+        ],
+      );
+
+      // Zero-opacity subtrees containing unpainted platform views still claim
+      // sibling hit targets over earlier painted platform views, and prune
+      // platform-view-free siblings once all earlier painted views are covered.
+      const claimBeforeUnpainted = Rect.fromLTWH(10, 10, 40, 40);
+      const claimAfterUnpainted = Rect.fromLTWH(70, 70, 40, 40);
+      const fullCoverAll = Rect.fromLTWH(0, 0, 520, 320);
+      final prunedBeforeUnpainted = _CountingVisitChildrenBox(child: _hitTarget());
+      final prunedAfterUnpainted = _CountingVisitChildrenBox(child: _hitTarget());
+
+      final RenderStack opacityRoot = _stack(<RenderBox>[
+        _at(const Rect.fromLTWH(0, 0, 300, 300), _platformView(1)),
+        _at(
+          const Rect.fromLTWH(0, 0, 300, 300),
+          RenderOpacity(
+            opacity: 0.0,
+            child: _stack(<RenderBox>[
+              _at(claimBeforeUnpainted, _hitTarget()),
+              _at(const Rect.fromLTWH(60, 60, 80, 80), _platformView(2)),
+              _at(claimAfterUnpainted, _hitTarget()),
+            ]),
+          ),
+        ),
+        _at(const Rect.fromLTWH(400, 0, 100, 100), _platformView(3)),
+        _at(fullCoverAll, _hitTarget()),
+        _at(
+          const Rect.fromLTWH(0, 0, 300, 300),
+          RenderOpacity(
+            opacity: 0.0,
+            child: _stack(<RenderBox>[
+              _at(const Rect.fromLTWH(10, 10, 40, 40), prunedBeforeUnpainted),
+              _at(const Rect.fromLTWH(150, 150, 80, 80), _platformView(4)),
+              _at(const Rect.fromLTWH(200, 200, 40, 40), prunedAfterUnpainted),
+            ]),
+          ),
+        ),
+      ]);
+      layout(opacityRoot, phase: EnginePhase.composite);
+
+      _expectPrunedRegions(
+        opacityRoot,
+        _payload(<int, List<Rect>>{
+          1: const <Rect>[claimBeforeUnpainted, claimAfterUnpainted],
+          3: const <Rect>[fullCoverAll],
+        }),
+        pruned: <_CountingVisitChildrenBox>[prunedBeforeUnpainted, prunedAfterUnpainted],
+      );
     });
   });
 }
