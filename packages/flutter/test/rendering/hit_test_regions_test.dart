@@ -5360,6 +5360,19 @@ void main() {
       }
     }
 
+    const ulp1e9 = 1.1920928955078125e-7;
+
+    RenderBox regionClaim(Rect rect) =>
+        _at(const Rect.fromLTWH(0, 0, 100, 100), _RegionHitTestBox(<Rect>[rect]));
+
+    void expectRootRegionsWithParity(RenderBox root, Float64List expected) {
+      layout(root);
+      final Float64List? withEarlyStop = computeHitTestRegions(root);
+      final Float64List? withoutEarlyStop = computeHitTestRegions(root, enableEarlyStop: false);
+      expect(withEarlyStop, expected);
+      _expectByteIdentical(withEarlyStop!, withoutEarlyStop!);
+    }
+
     test('debugIsSimple2dScaleTranslate accepts only positive finite 2D scales with finite '
         'translations', () {
       Matrix4 withEntry(int index, double value) => Matrix4.identity()..storage[index] = value;
@@ -5423,6 +5436,328 @@ void main() {
         expected,
       );
       expect(regionsFor(_pvStack(1, [_targetAt(inner), _targetAt(outer)], size: 500)), expected);
+    });
+
+    test('preserves dense equal-size disjoint grids and subsumes them under a full barrier', () {
+      const pvRect = Rect.fromLTWH(0, 0, 400, 400);
+      final gridCells = <Rect>[
+        for (var row = 0; row < 8; row++)
+          for (var col = 0; col < 8; col++)
+            Rect.fromLTWH(10.0 + col * 45.0, 10.0 + row * 45.0, 30, 30),
+      ];
+
+      // All 64 equal-size disjoint grid cells are preserved, while a trailing
+      // duplicate of the last cell (which still overlaps an unsplit cap-8
+      // uncovered rect) is deduplicated by forward containment.
+      expectRegionsWithParity(
+        _stack(<RenderBox>[
+          _pvAt(pvRect, 1),
+          for (final Rect cell in gridCells) _targetAt(cell),
+          _targetAt(gridCells.last),
+        ]),
+        _oneGroup(1, gridCells),
+        byteIdentical: true,
+        reason: 'dense equal-size disjoint grid',
+      );
+
+      // A full barrier painted after the dense grid subsumes all 64 grid cells,
+      // keeps debug claimer tracking in lockstep, and prunes trailing targets.
+      const barrier = Rect.fromLTWH(0, 0, 400, 400);
+      final trailing = _CountingVisitChildrenBox(child: _hitTarget());
+      final RenderStack barrierRoot = _stack(<RenderBox>[
+        _pvAt(pvRect, 1),
+        for (final Rect cell in gridCells) _targetAt(cell),
+        _targetAt(barrier),
+        _at(const Rect.fromLTWH(50, 50, 40, 40), trailing),
+      ]);
+      layout(barrierRoot, phase: EnginePhase.composite);
+      _expectPrunedRegions(
+        binding.renderView,
+        _oneGroup(1, const <Rect>[barrier]),
+        pruned: <_CountingVisitChildrenBox>[trailing],
+        byteIdentical: true,
+        reason: 'full barrier subsuming dense equal-size grid',
+      );
+    });
+
+    test('two-pass deduplication preserves equal-dimension 1-ULP rects without corrupting later '
+        'claims', () {
+      // At 1e9 scale, ulp(1e9) = 2^-23 while ulp(2e9) = 2^-22, so [ulpNarrow],
+      // [ulpMid], and [ulpWide] all have float64 width == 2e9 and height == 100
+      // while strictly nesting as ulpNarrow ⊂ ulpMid ⊂ ulpWide.
+      const pvRect = Rect.fromLTRB(-1e9 - 1000, 0, 1e9 + 1000, 2000);
+      // Populate uncoveredRects to the cap of 8 (1 -> 4 -> 7 -> 8) using rects
+      // of at least 2e9 x 100 so minRectWidth >= 2e9 and minRectHeight >= 100
+      // before [smallBoundsLowering] is claimed, leaving the top strip
+      // (-1e9-1000, 0, 1e9+1000, 1200) unsplit when the remaining claims run.
+      const setupRects = <Rect>[
+        Rect.fromLTRB(-1e9, 1200, 1e9, 1300),
+        Rect.fromLTRB(-1e9, 1400, 1e9, 1500),
+        Rect.fromLTRB(-1e9 - 1000, 1600, 1e9 + 1000, 1700),
+      ];
+      const ulpNarrow = Rect.fromLTRB(-1e9, 0, 1e9 - ulp1e9, 100);
+      // Intervening disjoint rect that a single-pass compaction would shift
+      // over [ulpNarrow] before returning early on [ulpWide].
+      const disjointBetween = Rect.fromLTRB(-1e9, 200, 1e9, 300);
+      const ulpWide = Rect.fromLTRB(-1e9, 0, 1e9 + ulp1e9, 100);
+      // Small disjoint rect lowering minRectWidth/minRectHeight so [ulpMid]
+      // would enter Pass 2 if Pass 1 did not exit first.
+      const smallBoundsLowering = Rect.fromLTRB(-1e9, 400, -1e9 + 100, 450);
+      const ulpMid = Rect.fromLTRB(-1e9, 0, 1e9, 100);
+
+      final root = _OutsideBoundsStack(<RenderBox>[
+        _at(pvRect, _platformView(1)),
+        for (final Rect rect in <Rect>[
+          ...setupRects,
+          ulpNarrow,
+          disjointBetween,
+          ulpWide,
+          smallBoundsLowering,
+          ulpMid,
+        ])
+          regionClaim(rect),
+      ]);
+      expectRootRegionsWithParity(
+        root,
+        _oneGroup(1, <Rect>[
+          ...setupRects,
+          ulpNarrow,
+          disjointBetween,
+          ulpWide,
+          smallBoundsLowering,
+        ]),
+      );
+    });
+
+    test('recomputes per-group min and max rect dimensions after backward subsumption '
+        'compaction', () {
+      const pvRect = Rect.fromLTRB(-1e9 - 2000, 0, 1e9 + 2000, 2000);
+      // Populate uncoveredRects to the cap of 8 (1 -> 4 -> 7 -> 8) using rects
+      // of at least (2e9 + 200) x 120 so [ulpNarrow] (2e9 x 100) becomes the
+      // unique minimum-dimension surviving rect once it subsumes [small].
+      const setupRects = <Rect>[
+        Rect.fromLTRB(-1e9 - 100, 1200, 1e9 + 100, 1320),
+        Rect.fromLTRB(-1e9 - 100, 1400, 1e9 + 100, 1520),
+        Rect.fromLTRB(-1e9 - 2000, 1600, 1e9 + 2000, 1720),
+      ];
+      const small = Rect.fromLTRB(-1e9, 0, -1e9 + 100, 50);
+      const ulpNarrow = Rect.fromLTRB(-1e9, 0, 1e9 - ulp1e9, 100);
+      const ulpWide = Rect.fromLTRB(-1e9, 0, 1e9 + ulp1e9, 100);
+
+      // Claiming [small] lowers minRectWidth/minRectHeight to 100x50; subsuming
+      // [small] with [ulpNarrow] must recompute minRectWidth/minRectHeight back
+      // up to 2e9x100 so equal-dimension 1-ULP-larger [ulpWide] skips backward
+      // subsumption and preserves [ulpNarrow].
+      final minRecomputeRoot = _OutsideBoundsStack(<RenderBox>[
+        _at(pvRect, _platformView(1)),
+        for (final Rect rect in <Rect>[...setupRects, small, ulpNarrow, ulpWide]) regionClaim(rect),
+      ]);
+      expectRootRegionsWithParity(
+        minRecomputeRoot,
+        _oneGroup(1, <Rect>[...setupRects, ulpNarrow, ulpWide]),
+      );
+
+      // Recomputing after adding the subsuming rect must include its own
+      // dimensions in both min and max bounds: [wider] (2e9+100 x 100, smaller
+      // than setupRects but wider than [ulpNarrow]/[ulpWide]) must still
+      // subsume [ulpNarrow] and [ulpWide], and after [giant] (height 200)
+      // subsumes [tinyInGiant], [innerInGiant] (height 160 > setupRects height
+      // 120) must be dropped by forward containment against [giant].
+      const wider = Rect.fromLTRB(-1e9 - 50, 0, 1e9 + 50, 100);
+      const tinyInGiant = Rect.fromLTRB(-1e9, 550, -1e9 + 50, 600);
+      const giant = Rect.fromLTRB(-1e9 - 1500, 500, 1e9 + 1500, 700);
+      const innerInGiant = Rect.fromLTRB(-1e9, 520, 1e9, 680);
+      final boundsIncludeNewRoot = _OutsideBoundsStack(<RenderBox>[
+        _at(pvRect, _platformView(1)),
+        for (final Rect rect in <Rect>[
+          ...setupRects,
+          small,
+          ulpNarrow,
+          ulpWide,
+          wider,
+          tinyInGiant,
+          giant,
+          innerInGiant,
+        ])
+          regionClaim(rect),
+      ]);
+      expectRootRegionsWithParity(
+        boundsIncludeNewRoot,
+        _oneGroup(1, <Rect>[...setupRects, wider, giant]),
+      );
+    });
+
+    test('subsumes and deduplicates rects on exact single-axis width and height boundaries', () {
+      const pvRect = Rect.fromLTWH(0, 0, 400, 400);
+      // Fill uncoveredRects to cap 8 (1 -> 4 -> 7 -> 8) so the top strip
+      // (0, 0, 400, 200) stays unsplit and later contained rects reach Pass 1.
+      const setupRects = <Rect>[
+        Rect.fromLTRB(10, 200, 390, 240),
+        Rect.fromLTRB(10, 260, 390, 300),
+        Rect.fromLTRB(0, 320, 400, 360),
+      ];
+      // Height-only strict growth (w == minRectWidth, h > minRectHeight)
+      // subsumes [smallH], and [containedSameMaxH] hits Pass 1 at h == maxRectHeight.
+      const smallH = Rect.fromLTWH(20, 40, 40, 20);
+      const taller = Rect.fromLTWH(20, 20, 40, 60);
+      const containedSameMaxH = Rect.fromLTWH(25, 20, 30, 60);
+      // Width-only strict growth (w > minRectWidth, h == minRectHeight)
+      // subsumes [smallW], and [containedSameMaxW] hits Pass 1 at w == maxRectWidth.
+      const smallW = Rect.fromLTWH(100, 20, 20, 40);
+      const wider = Rect.fromLTWH(80, 20, 60, 40);
+      const wideTop = Rect.fromLTWH(0, 100, 400, 40);
+      const containedSameMaxW = Rect.fromLTWH(0, 110, 400, 20);
+
+      expectRegionsWithParity(
+        _stack(<RenderBox>[
+          _pvAt(pvRect, 1),
+          for (final Rect rect in <Rect>[
+            ...setupRects,
+            smallH,
+            taller,
+            containedSameMaxH,
+            smallW,
+            wider,
+            wideTop,
+            containedSameMaxW,
+          ])
+            _targetAt(rect),
+        ]),
+        _oneGroup(1, <Rect>[...setupRects, taller, wider, wideTop]),
+        byteIdentical: true,
+      );
+    });
+
+    test('maintains cross-axis dimension bounds across no-op scans and partial compaction', () {
+      const pvRect = Rect.fromLTWH(0, 0, 400, 400);
+      // Three 60x50 setup rects fill uncoveredRects to cap 8 (1 -> 4 -> 7 -> 8)
+      // while staying strictly inside the cross-axis bounds set below.
+      const setupRects = <Rect>[
+        Rect.fromLTWH(20, 210, 60, 50),
+        Rect.fromLTWH(20, 280, 60, 50),
+        Rect.fromLTWH(0, 350, 60, 50),
+      ];
+      // [tallNarrow] sets minW=20, maxH=100; [shortWide] sets maxW=100, minH=20.
+      const tallNarrow = Rect.fromLTWH(10, 10, 20, 100);
+      const shortWide = Rect.fromLTWH(100, 10, 100, 20);
+      // [medium] (60x60) enters both Pass 1 and Pass 2 without matching or
+      // subsuming any rect (no-op compaction where writeIndex == priorLength).
+      const medium = Rect.fromLTWH(220, 10, 60, 60);
+      // [coverShortWide] (120x40) partially compacts only [shortWide], shifting
+      // [medium] left and recomputing cross-axis bounds from [tallNarrow] and
+      // [coverShortWide] (min=20x40, max=120x100).
+      const coverShortWide = Rect.fromLTWH(90, 5, 120, 40);
+      const insideCover = Rect.fromLTWH(95, 10, 110, 30);
+      const insideTall = Rect.fromLTWH(12, 15, 16, 90);
+      const coverTall = Rect.fromLTWH(5, 5, 30, 110);
+
+      expectRegionsWithParity(
+        _stack(<RenderBox>[
+          _pvAt(pvRect, 1),
+          for (final Rect rect in <Rect>[
+            ...setupRects,
+            tallNarrow,
+            shortWide,
+            medium,
+            coverShortWide,
+            insideCover,
+            insideTall,
+            coverTall,
+          ])
+            _targetAt(rect),
+        ]),
+        _oneGroup(1, <Rect>[...setupRects, medium, coverShortWide, coverTall]),
+        byteIdentical: true,
+      );
+    });
+
+    test('isolates per-group rect dimension bounds across multiple platform view groups', () {
+      const pv1Rect = Rect.fromLTRB(-1e9 - 1000, 0, 1e9 + 1000, 500);
+      const pv2Rect = Rect.fromLTRB(-1e9 - 1000, 600, 1e9 + 1000, 2600);
+      // Group 1 records a tiny 20x20 rect and a 300x300 rect.
+      const g1Small = Rect.fromLTRB(-1e9, 10, -1e9 + 20, 30);
+      const g1Large = Rect.fromLTRB(-1e9, 100, -1e9 + 300, 400);
+      // Group 2 starts fresh: cap-8 setup rects keep its min dimensions at
+      // 2e9 x 100 so Group 1's 20x20 bounds must not leak and cause [g2UlpWide]
+      // to subsume [g2UlpNarrow] (where g2UlpNarrow ⊂ g2UlpMid ⊂ g2UlpWide at
+      // identical float64 2e9 x 100 dimensions).
+      const g2Setup = <Rect>[
+        Rect.fromLTRB(-1e9, 1800, 1e9, 1900),
+        Rect.fromLTRB(-1e9, 2000, 1e9, 2100),
+        Rect.fromLTRB(-1e9 - 1000, 2200, 1e9 + 1000, 2300),
+      ];
+      const g2UlpNarrow = Rect.fromLTRB(-1e9, 700, 1e9 - ulp1e9, 800);
+      const g2UlpWide = Rect.fromLTRB(-1e9, 700, 1e9 + ulp1e9, 800);
+      const g2UlpMid = Rect.fromLTRB(-1e9, 700, 1e9, 800);
+      // Claims over PV1's uncovered area painted after PV2 belong to Group 2
+      // and compact within Group 2 without affecting Group 1.
+      const g2OverPv1Small = Rect.fromLTRB(-1e9 + 500, 10, -1e9 + 550, 60);
+      const g2OverPv1Large = Rect.fromLTRB(-1e9 + 490, 5, -1e9 + 560, 75);
+
+      final root = _OutsideBoundsStack(<RenderBox>[
+        _at(pv1Rect, _platformView(1)),
+        for (final Rect rect in <Rect>[g1Small, g1Large]) regionClaim(rect),
+        _at(pv2Rect, _platformView(2)),
+        for (final Rect rect in <Rect>[
+          ...g2Setup,
+          g2UlpNarrow,
+          g2UlpWide,
+          g2UlpMid,
+          g2OverPv1Small,
+          g2OverPv1Large,
+        ])
+          regionClaim(rect),
+      ]);
+      expectRootRegionsWithParity(
+        root,
+        _payload(<int, List<Rect>>{
+          1: <Rect>[g1Small, g1Large],
+          2: <Rect>[...g2Setup, g2UlpNarrow, g2UlpWide, g2OverPv1Large],
+        }),
+      );
+    });
+
+    test('deduplicates finite rects whose width overflows to infinity without losing '
+        'containment', () {
+      const pvRect = Rect.fromLTWH(0, 0, 400, 1000);
+      // Seven full-width overflow strips split uncoveredRects to cap 8
+      // (1 -> 2 -> ... -> 8), leaving (0, 0, 400, 200) unsplit with
+      // minRectWidth == maxRectWidth == infinity and min/max height == 60.
+      final setupRects = <Rect>[
+        for (var i = 0; i < 7; i++)
+          Rect.fromLTRB(-1e308, 200.0 + i * 70.0, 1e308, 260.0 + i * 70.0),
+      ];
+      // [infNarrow] ⊂ [infMid] ⊂ [infWide] all have width == infinity, h == 50.
+      const infNarrow = Rect.fromLTRB(-1e308, 10, 1e308, 60);
+      const infWide = Rect.fromLTRB(-1.5e308, 10, 1.5e308, 60);
+      const infMid = Rect.fromLTRB(-1.2e308, 10, 1.2e308, 60);
+      const finiteInner = Rect.fromLTRB(20, 20, 100, 50);
+      // Height growth (inf >= inf && 60 > 50) subsumes both [infNarrow] and
+      // [infWide] and recomputes minRectHeight back up to 60 while keeping
+      // minRectWidth at infinity.
+      const infTaller = Rect.fromLTRB(-1.5e308, 5, 1.5e308, 65);
+      // A finite rect lowers minRectWidth, and an overflow-width rect subsumes it.
+      const finiteSmall = Rect.fromLTRB(20, 100, 60, 120);
+      const infSubsumer = Rect.fromLTRB(-1e308, 95, 1e308, 125);
+
+      final root = _OutsideBoundsStack(<RenderBox>[
+        _at(pvRect, _platformView(1)),
+        for (final Rect rect in <Rect>[
+          ...setupRects,
+          infNarrow,
+          infWide,
+          infMid,
+          finiteInner,
+          infTaller,
+          finiteSmall,
+          infSubsumer,
+        ])
+          regionClaim(rect),
+      ]);
+      expectRootRegionsWithParity(
+        root,
+        _oneGroup(1, <Rect>[...setupRects, infTaller, infSubsumer]),
+      );
     });
 
     test('reuses cached Float64List when unchanged and allocates fresh ones on change or '
