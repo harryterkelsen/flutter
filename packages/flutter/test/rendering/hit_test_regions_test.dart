@@ -2612,8 +2612,7 @@ void main() {
           (
             description: 'zero-width RenderClipRect',
             container: const Rect.fromLTWH(50, 50, 0, 100),
-            wrap: (RenderBox child) =>
-                RenderClipRect(child: _overflowBox(100, 100, child)),
+            wrap: (RenderBox child) => RenderClipRect(child: _overflowBox(100, 100, child)),
           ),
           (
             description: 'rotated zero-width RenderClipRect',
@@ -2650,7 +2649,6 @@ void main() {
         }
       },
     );
-
 
     test('non-finite and infinite-edge paint clips handle platform views according to intersection validity', () {
       binding.renderView.configuration = _viewConfiguration(devicePixelRatio: 2.0);

@@ -2302,7 +2302,7 @@ void main() {
               viewId: 1,
               controller: controller,
             ),
-            _positionedOpaqueOverlay(overlay),
+            _opaqueTarget(overlay),
           ],
         ),
       ),
@@ -2411,7 +2411,7 @@ void main() {
             children: <Widget>[
               if (withPersistentPv1) ...<Widget>[
                 Positioned(left: 0, top: 0, width: 100, height: 100, child: _platformView(1)),
-                _positionedOpaqueOverlay(overlay1),
+                _opaqueTarget(overlay1),
               ],
               if (mounted)
                 _positionedClippedPlatformView(
@@ -2421,8 +2421,8 @@ void main() {
                   withPersistentPv1 ? 2 : 1,
                   offset: offset,
                 ),
-              _positionedOpaqueOverlay(withPersistentPv1 ? overlay2 : overlay1),
-              if (!withPersistentPv1) _positionedOpaqueOverlay(unclippedOverlay),
+              _opaqueTarget(withPersistentPv1 ? overlay2 : overlay1),
+              if (!withPersistentPv1) _opaqueTarget(unclippedOverlay),
             ],
           ),
         );
