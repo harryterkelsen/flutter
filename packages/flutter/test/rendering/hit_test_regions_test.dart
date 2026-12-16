@@ -759,6 +759,22 @@ ViewConfiguration _viewConfiguration({double devicePixelRatio = 1.0}) {
   );
 }
 
+class _CustomMatrixViewConfiguration extends ViewConfiguration {
+  const _CustomMatrixViewConfiguration({
+    required this.matrix,
+    super.logicalConstraints,
+    super.physicalConstraints,
+  });
+
+  final Matrix4 matrix;
+
+  @override
+  Matrix4 toMatrix() => matrix.clone();
+
+  @override
+  bool shouldUpdateMatrix(ViewConfiguration oldConfiguration) => true;
+}
+
 class _FakeFlutterView extends Fake implements ui.FlutterView {
   _FakeFlutterView({required this.viewId, this.onRender});
 
@@ -7388,6 +7404,462 @@ void main() {
           allOf(contains('under-claim'), contains(describeIdentity(unclaimed))),
         ]),
       );
+    });
+
+    test('resolves exact opaque targets in deep translucent chains and across mid-chain non-opaque mouse regions', () {
+      // Deep chain (D = 22) with an opaque mid-chain target at depth 10 followed
+      // by a 12-node translucent tail, exercising binary search termination.
+      const opaquePrefixDepth = 10;
+      const translucentTailDepth = 12;
+      var hitTestCalls = 0;
+      RenderBox claimingChain = _hitTarget(behavior: HitTestBehavior.translucent);
+      for (var i = 0; i < translucentTailDepth; i++) {
+        claimingChain = RenderPointerListener(
+          behavior: HitTestBehavior.translucent,
+          child: _CountingHitTestCallsBox(onHitTest: () => hitTestCalls += 1, child: claimingChain),
+        );
+      }
+      claimingChain = RenderPointerListener(behavior: HitTestBehavior.opaque, child: claimingChain);
+      for (var i = 0; i < opaquePrefixDepth; i++) {
+        claimingChain = _CountingHitTestCallsBox(
+          onHitTest: () => hitTestCalls += 1,
+          child: claimingChain,
+        );
+      }
+      final RenderBox deepClaimingRoot = RenderPointerListener(
+        behavior: HitTestBehavior.opaque,
+        child: _stack(<RenderBox>[
+          _at(const Rect.fromLTWH(0, 0, 100, 100), _platformView(1)),
+          _at(const Rect.fromLTWH(0, 0, 100, 100), claimingChain),
+        ]),
+      );
+      final List<FlutterErrorDetails> deepClaimingErrors = captureFrameErrors(
+        () => regionsFor(deepClaimingRoot),
+      );
+      expect(deepClaimingErrors, isEmpty);
+      // Binary search runs O(log D) probes (each walking <= D nodes), far fewer
+      // than the quadratic O(D^2) scan (~250+ calls for D = 22).
+      expect(hitTestCalls, greaterThan(opaquePrefixDepth + translucentTailDepth));
+      expect(hitTestCalls, lessThan(150));
+
+      // Pinpoint an unclaimed opaque node at depth k above a deep translucent tail,
+      // and verify mid-chain RenderMouseRegion(opaque: false) breaks the primary chain
+      // without letting an opaque ancestor mask an over-claim or miss an under-claim.
+      RenderBox unclaimedTail = _hitTarget(behavior: HitTestBehavior.translucent);
+      for (var i = 0; i < translucentTailDepth; i++) {
+        unclaimedTail = RenderPointerListener(
+          behavior: HitTestBehavior.translucent,
+          child: unclaimedTail,
+        );
+      }
+      final unclaimedMid = RenderPointerListener(
+        behavior: HitTestBehavior.opaque,
+        child: unclaimedTail,
+      );
+      registerHitTestRegionVisitor(unclaimedMid, (HitTestRegionVisitor visitor) {});
+      RenderBox unclaimedChain = unclaimedMid;
+      for (var i = 0; i < opaquePrefixDepth; i++) {
+        unclaimedChain = RenderProxyBox(unclaimedChain);
+      }
+
+      RenderBox pureTranslucentTail = _hitTarget(behavior: HitTestBehavior.translucent);
+      for (var i = 0; i < 20; i++) {
+        pureTranslucentTail = RenderPointerListener(
+          behavior: HitTestBehavior.translucent,
+          child: pureTranslucentTail,
+        );
+      }
+
+      final midMouseUnclaimed = _UnclaimedOpaqueHitBox();
+      final midMouseOverclaimer = _OverclaimingHitBox();
+      final RenderBox combinedRoot = RenderPointerListener(
+        behavior: HitTestBehavior.opaque,
+        child: _stack(<RenderBox>[
+          _at(const Rect.fromLTWH(0, 0, 100, 100), _platformView(2)),
+          _at(const Rect.fromLTWH(0, 0, 100, 100), unclaimedChain),
+          _at(const Rect.fromLTWH(120, 0, 100, 100), RenderIgnorePointer(child: _platformView(3))),
+          _at(const Rect.fromLTWH(120, 0, 100, 100), pureTranslucentTail),
+          _at(
+            const Rect.fromLTWH(0, 120, 100, 100),
+            RenderMouseRegion(
+              opaque: false,
+              child: _stack(<RenderBox>[
+                _at(
+                  const Rect.fromLTWH(0, 0, 100, 100),
+                  RenderIgnorePointer(child: _platformView(4)),
+                ),
+                _at(const Rect.fromLTWH(0, 0, 100, 100), _hitTarget()),
+              ]),
+            ),
+          ),
+          _at(
+            const Rect.fromLTWH(120, 120, 100, 100),
+            RenderMouseRegion(
+              opaque: false,
+              child: _stack(<RenderBox>[
+                _at(
+                  const Rect.fromLTWH(0, 0, 100, 100),
+                  RenderIgnorePointer(child: _platformView(5)),
+                ),
+                _at(const Rect.fromLTWH(0, 0, 100, 100), midMouseUnclaimed),
+              ]),
+            ),
+          ),
+          _at(
+            const Rect.fromLTWH(240, 120, 100, 100),
+            RenderMouseRegion(
+              opaque: false,
+              child: _stack(<RenderBox>[
+                _at(
+                  const Rect.fromLTWH(0, 0, 100, 100),
+                  RenderIgnorePointer(child: _platformView(6)),
+                ),
+                _at(const Rect.fromLTWH(0, 0, 100, 100), midMouseOverclaimer),
+              ]),
+            ),
+          ),
+        ]),
+      );
+      final List<FlutterErrorDetails> combinedErrors = captureFrameErrors(
+        () => regionsFor(combinedRoot),
+      );
+      expect(
+        errorSummaries(combinedErrors),
+        unorderedMatches(<Matcher>[
+          allOf(contains('under-claim'), contains(describeIdentity(unclaimedMid))),
+          allOf(contains('under-claim'), contains(describeIdentity(midMouseUnclaimed))),
+          allOf(contains('over-claim'), contains(describeIdentity(midMouseOverclaimer))),
+        ]),
+      );
+    });
+
+    test('isolates branch-order and candidate caches across overlapping sibling branches in result.path', () {
+      final overclaimer = _OverclaimingHitBox();
+      final unclaimedAbsorber = _UnclaimedAbsorbPointer(child: _hitTarget());
+      final unclaimedAbsorberRegion = RenderMouseRegion(opaque: false, child: unclaimedAbsorber);
+
+      final RenderStack root = _stack(<RenderBox>[
+        // Overlapping siblings in a single hit-test path: later translucent mouse
+        // region above PV(1) followed by an earlier absorbing mouse region below PV(1).
+        _at(
+          const Rect.fromLTWH(0, 0, 100, 100),
+          _stack(<RenderBox>[
+            _at(
+              const Rect.fromLTWH(0, 0, 100, 100),
+              RenderMouseRegion(opaque: false, child: RenderAbsorbPointer(child: _hitTarget())),
+            ),
+            _at(const Rect.fromLTWH(0, 0, 100, 100), RenderIgnorePointer(child: _platformView(1))),
+            _at(
+              const Rect.fromLTWH(0, 0, 100, 100),
+              RenderMouseRegion(
+                opaque: false,
+                child: _hitTarget(behavior: HitTestBehavior.translucent),
+              ),
+            ),
+          ]),
+        ),
+        // Same topology with an over-claimer on top: the earlier absorbing branch
+        // below PV(2) must not inherit the later branch order and mask the over-claim.
+        _at(
+          const Rect.fromLTWH(120, 0, 100, 100),
+          _stack(<RenderBox>[
+            _at(
+              const Rect.fromLTWH(0, 0, 100, 100),
+              RenderMouseRegion(opaque: false, child: RenderAbsorbPointer(child: _hitTarget())),
+            ),
+            _at(const Rect.fromLTWH(0, 0, 100, 100), RenderIgnorePointer(child: _platformView(2))),
+            _at(
+              const Rect.fromLTWH(0, 0, 100, 100),
+              RenderMouseRegion(
+                opaque: false,
+                child: _hitTarget(behavior: HitTestBehavior.translucent),
+              ),
+            ),
+            _at(const Rect.fromLTWH(0, 0, 100, 100), overclaimer),
+          ]),
+        ),
+        // Two overlapping later sibling branches above PV(3): a top non-accepting
+        // mouse region must not cache-mask an unclaimed absorbing sibling beneath it.
+        _at(
+          const Rect.fromLTWH(240, 0, 100, 100),
+          _stack(<RenderBox>[
+            _at(const Rect.fromLTWH(0, 0, 100, 100), RenderIgnorePointer(child: _platformView(3))),
+            _at(const Rect.fromLTWH(0, 0, 100, 100), unclaimedAbsorberRegion),
+            _at(
+              const Rect.fromLTWH(0, 0, 100, 100),
+              RenderMouseRegion(
+                opaque: false,
+                child: _hitTarget(behavior: HitTestBehavior.translucent),
+              ),
+            ),
+          ]),
+        ),
+      ]);
+
+      Float64List? regions;
+      final List<FlutterErrorDetails> errors = captureFrameErrors(() {
+        regions = regionsFor(root);
+      });
+      expect(
+        regions,
+        _payload(<int, List<Rect>>{
+          1: <Rect>[],
+          2: const <Rect>[Rect.fromLTWH(120, 0, 100, 100)],
+          3: <Rect>[],
+        }),
+      );
+      expect(
+        errorSummaries(errors),
+        unorderedMatches(<Matcher>[
+          allOf(contains('over-claim'), contains(describeIdentity(overclaimer))),
+          allOf(
+            contains('under-claim'),
+            anyOf(
+              contains(describeIdentity(unclaimedAbsorber)),
+              contains(describeIdentity(unclaimedAbsorberRegion)),
+            ),
+          ),
+        ]),
+      );
+    });
+
+    test('verifies horizontal firstIsTop viewports and RenderSliverIgnorePointer blocking child absorbers', () {
+      RenderViewport leftFirstIsTopViewport(List<RenderSliver> children) => RenderViewport(
+        axisDirection: AxisDirection.left,
+        crossAxisDirection: AxisDirection.down,
+        offset: ViewportOffset.zero(),
+        children: children,
+      );
+
+      RenderSliver horizontalSliver(double width, RenderBox child) {
+        return RenderSliverToBoxAdapter(
+          child: RenderConstrainedBox(
+            additionalConstraints: BoxConstraints.tightFor(width: width),
+            child: child,
+          ),
+        );
+      }
+
+      // Valid claiming sliver painted on top of an ignored PV in AxisDirection.left
+      // with default SliverPaintOrder.firstIsTop (firstChild paints on top).
+      final RenderViewport claimingLeftViewport = leftFirstIsTopViewport(<RenderSliver>[
+        _OverlappingSliver(child: _sized(100, 100, _hitTarget())),
+        horizontalSliver(100, RenderIgnorePointer(child: _platformView(1))),
+      ]);
+
+      // Unclaimed absorbing sliver painted on top of an ignored PV in AxisDirection.left.
+      final unclaimedLeftAbsorber = _UnclaimedAbsorbPointer(child: _sized(100, 100, _hitTarget()));
+      final unclaimedLeftSliver = _OverlappingSliver(child: unclaimedLeftAbsorber);
+      final RenderViewport unclaimedLeftViewport = leftFirstIsTopViewport(<RenderSliver>[
+        unclaimedLeftSliver,
+        horizontalSliver(100, RenderIgnorePointer(child: _platformView(2))),
+      ]);
+
+      // Absorbing sliver painted *below* an ignored PV in firstIsTop must not claim
+      // or trigger a false under-claim.
+      final RenderViewport belowLeftViewport = leftFirstIsTopViewport(<RenderSliver>[
+        _OverlappingSliver(child: RenderIgnorePointer(child: _sized(100, 100, _platformView(3)))),
+        horizontalSliver(100, RenderAbsorbPointer(child: _hitTarget())),
+      ]);
+
+      // RenderSliverIgnorePointer above a child RenderAbsorbPointer inside a
+      // non-box passthrough host must clear topmostChildBlocker to null.
+      final ignoredSliverAbsorberHost = _OpaqueNonBoxHost(
+        child: _NonBoxPassthrough(
+          child: RenderViewport(
+            crossAxisDirection: AxisDirection.right,
+            offset: ViewportOffset.zero(),
+            children: <RenderSliver>[
+              RenderSliverIgnorePointer(
+                sliver: RenderSliverToBoxAdapter(
+                  child: RenderAbsorbPointer(child: _sized(100, 100, _platformView(4))),
+                ),
+              ),
+            ],
+          ),
+        ),
+      );
+
+      final RenderStack root = _stack(<RenderBox>[
+        _at(const Rect.fromLTWH(0, 0, 200, 100), claimingLeftViewport),
+        _at(
+          const Rect.fromLTWH(0, 120, 200, 100),
+          RenderMouseRegion(opaque: false, child: unclaimedLeftViewport),
+        ),
+        _at(const Rect.fromLTWH(220, 0, 200, 100), belowLeftViewport),
+        _at(const Rect.fromLTWH(220, 120, 100, 100), ignoredSliverAbsorberHost),
+      ]);
+
+      Float64List? regions;
+      final List<FlutterErrorDetails> errors = captureFrameErrors(() {
+        regions = regionsFor(root);
+      });
+      expect(
+        regions,
+        _payload(<int, List<Rect>>{
+          1: const <Rect>[Rect.fromLTWH(100, 0, 100, 100)],
+          2: const <Rect>[],
+          3: const <Rect>[],
+          4: const <Rect>[],
+        }),
+      );
+      expect(
+        errorSummaries(errors),
+        unorderedMatches(<Matcher>[
+          allOf(
+            contains('under-claim'),
+            anyOf(
+              contains(describeIdentity(unclaimedLeftAbsorber)),
+              contains(describeIdentity(unclaimedLeftSliver)),
+              contains(describeIdentity(unclaimedLeftViewport)),
+            ),
+          ),
+        ]),
+      );
+    });
+
+    test('handles sub-pixel and 2.0-unit zero-crossing overlaps and singular view configurations without throwing', () {
+      // Test both sub-pixel (0.2) and exact 2.0-unit overlaps crossing zero on both axes.
+      final cases = <(String label, double pvShift, double boxShift, double boxExtent)>[
+        ('sub-pixel 0.2', -0.1, -0.3, 0.4),
+        ('boundary 2.0', -0.3, -0.5, 2.2),
+      ];
+      for (final (String label, double pvShift, double boxShift, double boxExtent) in cases) {
+        for (final Axis axis in Axis.values) {
+          final overclaimer = _OverclaimingHitBox();
+          final RenderBox transformedOverclaimer =
+              RenderTransform(
+                  transform: axis == Axis.horizontal
+                      ? Matrix4.translationValues(boxShift, 0.0, 0.0)
+                      : Matrix4.translationValues(0.0, boxShift, 0.0),
+                  child: axis == Axis.horizontal
+                      ? _sized(boxExtent, 10.0, overclaimer)
+                      : _sized(10.0, boxExtent, overclaimer),
+                )
+                ..parentData = (StackParentData()
+                  ..left = 4.0
+                  ..top = 4.0);
+          final RenderBox root = RenderTransform(
+            transform: Matrix4.translationValues(-4.0, -4.0, 0.0),
+            child: _stack(<RenderBox>[
+              _at(
+                const Rect.fromLTWH(4.0, 4.0, 10.0, 10.0),
+                RenderTransform(
+                  transform: axis == Axis.horizontal
+                      ? Matrix4.translationValues(pvShift, 0.0, 0.0)
+                      : Matrix4.translationValues(0.0, pvShift, 0.0),
+                  child: _platformView(1),
+                ),
+              ),
+              transformedOverclaimer,
+            ]),
+          );
+
+          final List<FlutterErrorDetails> errors = captureFrameErrors(() => regionsFor(root));
+          expect(
+            errorSummaries(errors),
+            unorderedMatches(<Matcher>[
+              allOf(contains('over-claim'), contains(describeIdentity(overclaimer))),
+            ]),
+            reason: '$label ($axis)',
+          );
+        }
+      }
+
+      // Singular ViewConfiguration (devicePixelRatio == 0.0): skips cleanly without throwing.
+      binding.renderView.configuration = _viewConfiguration(devicePixelRatio: 0.0);
+      final RenderStack singularRoot = _stack(<RenderBox>[
+        _at(const Rect.fromLTWH(0, 0, 100, 100), _platformView(2)),
+        _at(const Rect.fromLTWH(0, 0, 100, 100), _OverclaimingHitBox()),
+      ]);
+      Float64List? singularRegions;
+      final List<FlutterErrorDetails> singularErrors = captureFrameErrors(() {
+        singularRegions = regionsFor(singularRoot);
+      });
+      expect(singularRegions, isNull);
+      expect(singularErrors, isEmpty);
+
+      // ViewConfiguration with subnormal z-scale whose 3D determinant is non-zero
+      // (so computeHitTestRegions produces groups) but whose tryInvert overflows to
+      // non-finite: verifier must skip cleanly without throwing.
+      const logical = BoxConstraints.tightFor(width: 800.0, height: 600.0);
+      binding.renderView.configuration = _CustomMatrixViewConfiguration(
+        matrix: Matrix4.diagonal3Values(1.0, 1.0, 1e-320),
+        logicalConstraints: logical,
+        physicalConstraints: logical,
+      );
+      final RenderStack overflowInverseRoot = _stack(<RenderBox>[
+        _at(const Rect.fromLTWH(0, 0, 100, 100), _platformView(3)),
+        _at(const Rect.fromLTWH(0, 0, 100, 100), _OverclaimingHitBox()),
+      ]);
+      Float64List? overflowRegions;
+      final List<FlutterErrorDetails> overflowErrors = captureFrameErrors(() {
+        overflowRegions = regionsFor(overflowInverseRoot);
+      });
+      expect(overflowRegions, isNotNull);
+      expect(overflowErrors, isEmpty);
+    });
+
+    test('respects hit-test clips on absorbers under non-box branches and sliver groups', () {
+      // 1. Non-box branch under RenderMouseRegion(opaque: false) where the
+      // absorber overflows a 100x100 hit-test-clipping box: outside x < 100,
+      // the absorber cannot receive hits and _OpaqueNonBoxHost paints behind PV(1).
+      final RenderBox nonBoxUnderMouseRegion = RenderMouseRegion(
+        opaque: false,
+        child: _OpaqueNonBoxHost(
+          child: _NonBoxPassthrough(
+            child: RenderPositionedBox(
+              alignment: Alignment.topLeft,
+              child: _sized(
+                100,
+                100,
+                _overflowBox(200, 100, RenderAbsorbPointer(child: _platformView(1))),
+              ),
+            ),
+          ),
+        ),
+      );
+
+      // 2. RenderSliverMainAxisGroup under RenderViewport with an earlier opaque
+      // sliver painted beneath a hit-test-clipped absorber sliver: outside x < 100,
+      // the absorber cannot receive hits and only the earlier sliver behind PV(2) hits.
+      final sliverGroup = RenderSliverMainAxisGroup()
+        ..addAll(<RenderSliver>[
+          _OverlappingSliver(
+            child: RenderPositionedBox(
+              alignment: Alignment.topLeft,
+              child: _sized(
+                100,
+                100,
+                _overflowBox(200, 100, RenderAbsorbPointer(child: _platformView(2))),
+              ),
+            ),
+          ),
+          _sliver(100, _hitTarget()),
+        ]);
+      final sliverGroupViewport = RenderViewport(
+        crossAxisDirection: AxisDirection.right,
+        offset: ViewportOffset.zero(),
+        children: <RenderSliver>[sliverGroup],
+      );
+
+      final RenderBox root = _stack(<RenderBox>[
+        _at(const Rect.fromLTWH(0, 0, 200, 100), nonBoxUnderMouseRegion),
+        _at(const Rect.fromLTWH(0, 120, 200, 200), sliverGroupViewport),
+      ]);
+
+      Float64List? regions;
+      final List<FlutterErrorDetails> errors = captureFrameErrors(() {
+        regions = regionsFor(root);
+      });
+      expect(
+        regions,
+        _payload(<int, List<Rect>>{
+          1: const <Rect>[Rect.fromLTWH(0, 0, 100, 100)],
+          2: const <Rect>[Rect.fromLTWH(0, 120, 100, 100)],
+        }),
+      );
+      expect(errors, isEmpty);
     });
   });
 }
