@@ -2205,6 +2205,47 @@ void main() {
       );
     });
 
+    test(
+      'claims are grouped under the platform view painted most recently before them when uncovered',
+      () {
+        // Full-screen barrier covers PV1 and empties its uncovered rects, so
+        // onlyOverPv1 is dropped while PV2 still receives buttonOverPv2.
+        const buttonOverPv1 = Rect.fromLTWH(20, 30, 80, 40);
+        const barrier = Rect.fromLTWH(0, 0, 800, 600);
+        const dialogHeader = Rect.fromLTWH(100, 100, 200, 40);
+        const buttonOverPv2 = Rect.fromLTWH(120, 160, 50, 30);
+        const onlyOverPv1 = Rect.fromLTWH(320, 20, 40, 40);
+        RenderStack buildBarrierStack(Rect cover) => _stack(<RenderBox>[
+          _at(const Rect.fromLTWH(0, 0, 400, 400), _platformView(1)),
+          _at(buttonOverPv1, _hitTarget()),
+          _at(cover, _hitTarget()),
+          _at(dialogHeader, _hitTarget()),
+          _at(const Rect.fromLTWH(100, 140, 200, 200), _platformView(2)),
+          _at(buttonOverPv2, _hitTarget()),
+          _at(onlyOverPv1, _hitTarget()),
+        ]);
+        expectRegionsWithParity(
+          buildBarrierStack(barrier),
+          _payload(<int, List<Rect>>{
+            1: <Rect>[barrier],
+            2: <Rect>[buttonOverPv2],
+          }),
+          byteIdentical: true,
+          reason: 'full barrier covers PV1',
+        );
+        const partialBarrier = Rect.fromLTWH(0, 0, 300, 600);
+        expectRegionsWithParity(
+          buildBarrierStack(partialBarrier),
+          _payload(<int, List<Rect>>{
+            1: <Rect>[partialBarrier],
+            2: <Rect>[buttonOverPv2, onlyOverPv1],
+          }),
+          byteIdentical: true,
+          reason: 'partial barrier leaves PV1 strip uncovered',
+        );
+      },
+    );
+
     test('paint clips, empty boxes, edge-touching boxes, singular/non-finite transforms, '
         'and unlaid-out roots are handled accurately', () {
       RenderBox clippedAway(RenderBox child) => RenderClipRect(child: _translated(200, 200, child));
@@ -6987,6 +7028,86 @@ void main() {
               expectedPv1Rects: const <Rect>[],
               expectedPv2Rects: const <Rect>[outerOverOverflowPv2],
             ),
+            (
+              description: 'multi-widget cover before claiming container wrapping PV2',
+              pv1Rect: const Rect.fromLTWH(0, 0, 400, 400),
+              buildMiddle: (List<_CountingVisitChildrenBox> pruned) {
+                final prePv2 = _CountingVisitChildrenBox(child: _hitTarget());
+                pruned.add(prePv2);
+                return <RenderBox>[
+                  _at(const Rect.fromLTWH(0, 0, 400, 100), _hitTarget()),
+                  _at(const Rect.fromLTWH(0, 100, 400, 300), _hitTarget()),
+                  _at(
+                    containerRect,
+                    RenderPointerListener(
+                      behavior: HitTestBehavior.opaque,
+                      child: _stack(<RenderBox>[
+                        // Straddles the y=100 seam between the two covering boxes.
+                        _at(const Rect.fromLTWH(10, 30, 40, 40), prePv2),
+                        _at(const Rect.fromLTWH(20, 60, 150, 120), _platformView(2)),
+                        _at(const Rect.fromLTWH(30, 120, 50, 40), _hitTarget()),
+                      ]),
+                    ),
+                  ),
+                ];
+              },
+              expectedPv1Rects: const <Rect>[
+                Rect.fromLTWH(0, 0, 400, 100),
+                Rect.fromLTWH(0, 100, 400, 300),
+              ],
+              expectedPv2Rects: const <Rect>[controlOverPv2],
+            ),
+            (
+              description: 'multi-widget cover before foregroundPainter container wrapping PV2',
+              pv1Rect: const Rect.fromLTWH(0, 0, 400, 400),
+              buildMiddle: (List<_CountingVisitChildrenBox> pruned) {
+                final prePv2 = _CountingVisitChildrenBox(child: _hitTarget());
+                pruned.add(prePv2);
+                return <RenderBox>[
+                  _at(const Rect.fromLTWH(0, 0, 400, 100), _hitTarget()),
+                  _at(const Rect.fromLTWH(0, 100, 400, 300), _hitTarget()),
+                  _at(
+                    containerRect,
+                    RenderCustomPaint(
+                      foregroundPainter: const _NullableHitTestPainter(true),
+                      child: _stack(<RenderBox>[
+                        _at(const Rect.fromLTWH(10, 30, 40, 40), prePv2),
+                        _at(const Rect.fromLTWH(20, 60, 150, 120), _platformView(2)),
+                      ]),
+                    ),
+                  ),
+                ];
+              },
+              expectedPv1Rects: const <Rect>[
+                Rect.fromLTWH(0, 0, 400, 100),
+                Rect.fromLTWH(0, 100, 400, 300),
+              ],
+              expectedPv2Rects: const <Rect>[containerRect],
+            ),
+            (
+              description: 'partial cover before clip-missed container wrapping PV2',
+              pv1Rect: const Rect.fromLTWH(0, 0, 400, 400),
+              buildMiddle: (List<_CountingVisitChildrenBox> pruned) {
+                final prePv2 = _CountingVisitChildrenBox(child: _hitTarget());
+                pruned.add(prePv2);
+                return <RenderBox>[
+                  _at(const Rect.fromLTWH(0, 0, 400, 100), _hitTarget()),
+                  _at(
+                    const Rect.fromLTWH(0, 0, 400, 400),
+                    _TestClipRectBox(
+                      clipRect: const Rect.fromLTWH(0, 0, 400, 100),
+                      child: _stack(<RenderBox>[
+                        _at(const Rect.fromLTWH(10, 10, 40, 40), prePv2),
+                        _at(const Rect.fromLTWH(80, 10, 120, 80), _platformView(2)),
+                        _at(const Rect.fromLTWH(100, 20, 50, 40), _hitTarget()),
+                      ]),
+                    ),
+                  ),
+                ];
+              },
+              expectedPv1Rects: const <Rect>[Rect.fromLTWH(0, 0, 400, 100)],
+              expectedPv2Rects: const <Rect>[Rect.fromLTWH(100, 20, 50, 40)],
+            ),
           ];
 
       for (final testCase in cases) {
@@ -7502,6 +7623,471 @@ void main() {
         }
       },
     );
+
+    test('stops visiting platform-view-free subtrees once multiple widgets collectively cover '
+        'platform views', () {
+      const pvRect = Rect.fromLTWH(0, 0, 400, 400);
+      final cases = <({String description, List<Rect> covers, Rect trailingRect})>[
+        (
+          description: 'top bar + body (adjacent)',
+          covers: const <Rect>[Rect.fromLTWH(0, 0, 400, 100), Rect.fromLTWH(0, 100, 400, 300)],
+          trailingRect: const Rect.fromLTWH(50, 80, 100, 40),
+        ),
+        (
+          description: 'side rail + body (overlapping)',
+          covers: const <Rect>[Rect.fromLTWH(0, 0, 120, 400), Rect.fromLTWH(100, 0, 300, 400)],
+          trailingRect: const Rect.fromLTWH(80, 150, 60, 60),
+        ),
+        (
+          description: '2x2 quadrants',
+          covers: const <Rect>[
+            Rect.fromLTWH(0, 0, 200, 200),
+            Rect.fromLTWH(200, 0, 200, 200),
+            Rect.fromLTWH(0, 200, 200, 200),
+            Rect.fromLTWH(200, 200, 200, 200),
+          ],
+          trailingRect: const Rect.fromLTWH(180, 180, 40, 40),
+        ),
+      ];
+
+      for (final testCase in cases) {
+        final trailing = _CountingVisitChildrenBox(child: _hitTarget());
+        final RenderStack root = _stack(<RenderBox>[
+          _at(pvRect, _platformView(1)),
+          for (final Rect cover in testCase.covers) _at(cover, _hitTarget()),
+          _at(testCase.trailingRect, trailing),
+        ]);
+        layout(root, phase: EnginePhase.composite);
+
+        _expectPrunedRegions(
+          root,
+          _payload(<int, List<Rect>>{1: testCase.covers}),
+          pruned: <_CountingVisitChildrenBox>[trailing],
+          byteIdentical: true,
+          reason: testCase.description,
+        );
+      }
+
+      // Covering PV2 while PV1 still has an uncovered bottom half does not
+      // trigger early exit until PV1's remaining half is also covered.
+      const pv1TopHalf = Rect.fromLTWH(0, 0, 200, 100);
+      const pv1BottomHalf = Rect.fromLTWH(0, 100, 200, 100);
+      const pv2Cover = Rect.fromLTWH(250, 0, 200, 200);
+      final targetOverPv1Bottom = _CountingHitTestBox();
+      final trailingAfterAllCovered = _CountingVisitChildrenBox(child: _hitTarget());
+      final RenderStack multiPvRoot = _stack(<RenderBox>[
+        _at(const Rect.fromLTWH(0, 0, 200, 200), _platformView(1)),
+        _at(pv1TopHalf, _hitTarget()),
+        _at(const Rect.fromLTWH(250, 0, 200, 200), _platformView(2)),
+        _at(pv2Cover, _hitTarget()),
+        _at(const Rect.fromLTWH(20, 120, 60, 40), targetOverPv1Bottom),
+        _at(pv1BottomHalf, _hitTarget()),
+        _at(const Rect.fromLTWH(50, 80, 60, 40), trailingAfterAllCovered),
+      ]);
+      layout(multiPvRoot, phase: EnginePhase.composite);
+
+      targetOverPv1Bottom.visitCount = 0;
+      _expectPrunedRegions(
+        multiPvRoot,
+        _payload(<int, List<Rect>>{
+          1: const <Rect>[pv1TopHalf],
+          2: const <Rect>[pv2Cover, pv1BottomHalf],
+        }),
+        pruned: <_CountingVisitChildrenBox>[trailingAfterAllCovered],
+        byteIdentical: true,
+        reason: 'two platform views collectively covered',
+      );
+      // Visited once with early stop and once without (before pv1BottomHalf
+      // completes coverage of PV1).
+      expect(targetOverPv1Bottom.visitCount, 2);
+    });
+
+    test('prunes subtrees clipped or bounded to already-covered portions of a platform view while '
+        'preserving later barrier subsumption', () {
+      const pvRect = Rect.fromLTWH(0, 0, 400, 400);
+      const topBar = Rect.fromLTWH(0, 0, 400, 100);
+      const bottomButton = Rect.fromLTWH(50, 200, 80, 40);
+      const barrier = Rect.fromLTWH(0, 0, 800, 600);
+
+      for (final withBarrier in <bool>[false, true]) {
+        final clippedTop = _CountingVisitChildrenBox(
+          child: _stack(<RenderBox>[_at(const Rect.fromLTWH(10, 10, 80, 40), _hitTarget())]),
+        );
+        final boundedTop = _CountingVisitChildrenBox(child: _hitTarget());
+        final afterBarrier = _CountingVisitChildrenBox(child: _hitTarget());
+        final RenderStack root = _stack(<RenderBox>[
+          _at(pvRect, _platformView(1)),
+          _at(topBar, _hitTarget()),
+          _at(pvRect, _TestClipRectBox(clipRect: topBar, child: clippedTop)),
+          _at(const Rect.fromLTWH(20, 10, 120, 80), RenderProxyBox(boundedTop)),
+          if (withBarrier) _at(barrier, _hitTarget()),
+          _at(bottomButton, withBarrier ? afterBarrier : _hitTarget()),
+        ]);
+        layout(root, phase: EnginePhase.composite);
+
+        _expectPrunedRegions(
+          root,
+          _payload(<int, List<Rect>>{
+            1: withBarrier ? const <Rect>[barrier] : const <Rect>[topBar, bottomButton],
+          }),
+          pruned: <_CountingVisitChildrenBox>[
+            clippedTop,
+            boundedTop,
+            if (withBarrier) afterBarrier,
+          ],
+          byteIdentical: true,
+          reason: withBarrier
+              ? 'barrier after partial top-bar coverage'
+              : 'partial top-bar coverage',
+        );
+      }
+    });
+
+    test('caps per-group uncovered rects conservatively at 8 and still empties them on full '
+        'coverage', () {
+      const pvRect = Rect.fromLTWH(0, 0, 400, 400);
+      const topBar = Rect.fromLTWH(0, 0, 400, 100);
+      const bottomCover = Rect.fromLTWH(0, 100, 400, 300);
+      const exposedTarget = Rect.fromLTWH(320, 320, 40, 40);
+      // Ten disjoint 20x20 chips strictly inside the bottom (0, 100, 400, 300)
+      // strip: the first three split uncovered rects 1 -> 4 -> 7 -> 8, and the
+      // remaining seven exceed the cap of 8 so splits fall back conservatively.
+      final chips = <Rect>[
+        const Rect.fromLTWH(20, 115, 20, 20),
+        const Rect.fromLTWH(55, 140, 20, 20),
+        const Rect.fromLTWH(0, 160, 20, 20),
+        for (var i = 0; i < 7; i++) Rect.fromLTWH(20.0 + i * 45, 200.0 + (i % 2) * 50, 20, 20),
+      ];
+
+      // Conservative fallback keeps all chips and remaining exposed areas
+      // claimable while preserving the earlier top-bar trim.
+      final prunedInTopBar = _CountingVisitChildrenBox(child: _hitTarget());
+      final RenderStack chippedRoot = _stack(<RenderBox>[
+        _at(pvRect, _platformView(1)),
+        _at(topBar, _hitTarget()),
+        _at(const Rect.fromLTWH(20, 10, 80, 40), RenderProxyBox(prunedInTopBar)),
+        for (final Rect chip in chips) _at(chip, _hitTarget()),
+        _at(exposedTarget, _hitTarget()),
+      ]);
+      layout(chippedRoot, phase: EnginePhase.composite);
+
+      _expectPrunedRegions(
+        chippedRoot,
+        _payload(<int, List<Rect>>{
+          1: <Rect>[topBar, ...chips, exposedTarget],
+        }),
+        pruned: <_CountingVisitChildrenBox>[prunedInTopBar],
+        byteIdentical: true,
+        reason: 'conservative fallback after >8 chips',
+      );
+
+      // A subsequent rect covering all remaining uncovered rects (without
+      // covering topBar) still empties uncoveredRects via unconditional 1 -> 0
+      // removals and prunes trailing seam-straddling subtrees.
+      final trailingSeam = _CountingVisitChildrenBox(child: _hitTarget());
+      final RenderStack coveredAfterCapRoot = _stack(<RenderBox>[
+        _at(pvRect, _platformView(1)),
+        _at(topBar, _hitTarget()),
+        for (final Rect chip in chips) _at(chip, _hitTarget()),
+        _at(bottomCover, _hitTarget()),
+        _at(const Rect.fromLTWH(50, 80, 60, 40), trailingSeam),
+      ]);
+      layout(coveredAfterCapRoot, phase: EnginePhase.composite);
+
+      _expectPrunedRegions(
+        coveredAfterCapRoot,
+        _payload(<int, List<Rect>>{
+          1: const <Rect>[topBar, bottomCover],
+        }),
+        pruned: <_CountingVisitChildrenBox>[trailingSeam],
+        byteIdentical: true,
+        reason: 'full remaining cover after cap',
+      );
+    });
+
+    test('applies in-place trims and frees slots before splitting uncovered rects at the per-group '
+        'cap', () {
+      const pvRect = Rect.fromLTWH(0, 0, 400, 400);
+      // Split uncovered rects 1 -> 4 -> 7 -> 8:
+      //   u0=(0,0,400,40), u1=(0,60,400,100), u2=(0,40,20,60), u3=(40,40,400,60),
+      //   u4=(0,160,400,400), u5=(0,100,150,120), u6=(170,100,400,120), u7=(100,120,400,160).
+      const hole1 = Rect.fromLTRB(20, 40, 40, 60);
+      const hole2 = Rect.fromLTRB(150, 100, 170, 120);
+      const corner3 = Rect.fromLTRB(0, 120, 100, 160);
+      // Pass 1 single-edge trim (1 -> 1) on u5 while already at cap 8, leaving
+      // u5 = (100, 100, 150, 120).
+      const trimAtCap = Rect.fromLTRB(0, 100, 100, 120);
+      // Single claim that simultaneously removes u5 in Pass 1 (1 -> 0, freeing
+      // a slot 8 -> 7), overlaps u1 with a 3-strip cut exceeding cap 8 (skipped
+      // via continue), and splits u7 into 2 strips (7 -> 8).
+      const combinedClaim = Rect.fromLTRB(80, 80, 160, 140);
+      const u1Remaining = Rect.fromLTRB(10, 65, 50, 95);
+      const u7RightRemaining = Rect.fromLTRB(200, 125, 240, 135);
+      const u7BottomRemaining = Rect.fromLTRB(110, 145, 150, 155);
+
+      final prunedInTrim = _CountingVisitChildrenBox(child: _hitTarget());
+      final prunedInRemovedU5 = _CountingVisitChildrenBox(child: _hitTarget());
+      final prunedInSplitU7 = _CountingVisitChildrenBox(child: _hitTarget());
+      final RenderStack root = _stack(<RenderBox>[
+        _at(pvRect, _platformView(1)),
+        _at(hole1, _hitTarget()),
+        _at(hole2, _hitTarget()),
+        _at(corner3, _hitTarget()),
+        _at(trimAtCap, _hitTarget()),
+        _at(const Rect.fromLTRB(10, 102, 80, 118), RenderProxyBox(prunedInTrim)),
+        _at(combinedClaim, _hitTarget()),
+        _at(const Rect.fromLTRB(105, 102, 145, 118), RenderProxyBox(prunedInRemovedU5)),
+        _at(const Rect.fromLTRB(105, 122, 155, 138), RenderProxyBox(prunedInSplitU7)),
+        _at(u1Remaining, _hitTarget()),
+        _at(u7RightRemaining, _hitTarget()),
+        _at(u7BottomRemaining, _hitTarget()),
+      ]);
+      layout(root, phase: EnginePhase.composite);
+
+      _expectPrunedRegions(
+        root,
+        _payload(<int, List<Rect>>{
+          1: const <Rect>[
+            hole1,
+            hole2,
+            corner3,
+            trimAtCap,
+            combinedClaim,
+            u1Remaining,
+            u7RightRemaining,
+            u7BottomRemaining,
+          ],
+        }),
+        pruned: <_CountingVisitChildrenBox>[prunedInTrim, prunedInRemovedU5, prunedInSplitU7],
+        byteIdentical: true,
+      );
+    });
+
+    test('preserves edge-touching uncovered strips across 2-strip, 3-strip, and fractional DPR '
+        'subtractions', () {
+      const pvRect = Rect.fromLTWH(0, 0, 400, 400);
+
+      // 3-strip U-cut flush with left edge followed by edge-touching neighbors
+      // (zero-overlap along y=100 and y=250) must leave the adjacent strip intact.
+      const uCut = Rect.fromLTRB(0, 100, 120, 250);
+      const topTouch = Rect.fromLTRB(0, 0, 400, 100);
+      const bottomRightTouch = Rect.fromLTRB(120, 250, 400, 400);
+      const rightStripTarget = Rect.fromLTRB(120, 100, 160, 140);
+      const bottomLeftTarget = Rect.fromLTRB(0, 250, 40, 290);
+      final prunedInUCut = _CountingVisitChildrenBox(child: _hitTarget());
+      final RenderStack uCutRoot = _stack(<RenderBox>[
+        _at(pvRect, _platformView(1)),
+        _at(uCut, _hitTarget()),
+        _at(const Rect.fromLTRB(10, 120, 110, 230), RenderProxyBox(prunedInUCut)),
+        _at(topTouch, _hitTarget()),
+        _at(bottomRightTouch, _hitTarget()),
+        _at(rightStripTarget, _hitTarget()),
+        _at(bottomLeftTarget, _hitTarget()),
+      ]);
+      layout(uCutRoot, phase: EnginePhase.composite);
+      _expectPrunedRegions(
+        uCutRoot,
+        _payload(<int, List<Rect>>{
+          1: const <Rect>[uCut, topTouch, bottomRightTouch, rightStripTarget, bottomLeftTarget],
+        }),
+        pruned: <_CountingVisitChildrenBox>[prunedInUCut],
+        byteIdentical: true,
+        reason: '3-strip U-cut and edge-touching neighbors',
+      );
+
+      // Horizontal and vertical bisecting bands (1 -> 2 -> 4 corners), then
+      // covering all four corners triggers full-cover early exit.
+      const hBand = Rect.fromLTRB(0, 150, 400, 250);
+      const vBand = Rect.fromLTRB(150, 0, 250, 400);
+      const corners = <Rect>[
+        Rect.fromLTRB(0, 0, 150, 150),
+        Rect.fromLTRB(250, 0, 400, 150),
+        Rect.fromLTRB(0, 250, 150, 400),
+        Rect.fromLTRB(250, 250, 400, 400),
+      ];
+      final prunedInHBand = _CountingVisitChildrenBox(child: _hitTarget());
+      final prunedInVBand = _CountingVisitChildrenBox(child: _hitTarget());
+      final trailingCross = _CountingVisitChildrenBox(child: _hitTarget());
+      final RenderStack crossRoot = _stack(<RenderBox>[
+        _at(pvRect, _platformView(1)),
+        _at(hBand, _hitTarget()),
+        _at(vBand, _hitTarget()),
+        _at(const Rect.fromLTRB(20, 160, 100, 240), RenderProxyBox(prunedInHBand)),
+        _at(const Rect.fromLTRB(160, 20, 240, 100), RenderProxyBox(prunedInVBand)),
+        for (final Rect corner in corners) _at(corner, _hitTarget()),
+        _at(const Rect.fromLTRB(100, 100, 300, 300), trailingCross),
+      ]);
+      layout(crossRoot, phase: EnginePhase.composite);
+      _expectPrunedRegions(
+        crossRoot,
+        _payload(<int, List<Rect>>{
+          1: <Rect>[hBand, vBand, ...corners],
+        }),
+        pruned: <_CountingVisitChildrenBox>[prunedInHBand, prunedInVBand, trailingCross],
+        byteIdentical: true,
+        reason: '2-strip bisecting cross',
+      );
+
+      // Dyadic fractional DPR (1.25): exact seam triggers full-cover early exit.
+      binding.renderView.configuration = _viewConfiguration(devicePixelRatio: 1.25);
+      final trailingDyadic = _CountingVisitChildrenBox(child: _hitTarget());
+      final RenderStack dyadicRoot = _stack(<RenderBox>[
+        _at(pvRect, _platformView(1)),
+        _at(const Rect.fromLTWH(0, 0, 400, 100), _hitTarget()),
+        _at(const Rect.fromLTWH(0, 100, 400, 300), _hitTarget()),
+        _at(const Rect.fromLTWH(50, 80, 100, 320), trailingDyadic),
+      ]);
+      layout(dyadicRoot, phase: EnginePhase.composite);
+      _expectPrunedRegions(
+        binding.renderView,
+        _payload(<int, List<Rect>>{
+          1: const <Rect>[Rect.fromLTRB(0, 0, 500, 125), Rect.fromLTRB(0, 125, 500, 500)],
+        }),
+        pruned: <_CountingVisitChildrenBox>[trailingDyadic],
+        byteIdentical: true,
+        reason: 'fractional DPR 1.25 multi-widget cover',
+      );
+
+      // Non-dyadic fractional DPR (1.15): 1.15 * 100 + 1.15 * 200 rounds 1 ULP
+      // below 1.15 * 300; subtraction stays valid, prunes interior seam boxes,
+      // and maintains byte-identical parity with enableEarlyStop: false.
+      binding.renderView.configuration = _viewConfiguration(devicePixelRatio: 1.15);
+      final prunedSeamNonDyadic = _CountingVisitChildrenBox(child: _hitTarget());
+      final RenderStack nonDyadicRoot = _stack(<RenderBox>[
+        _at(const Rect.fromLTWH(0, 0, 300, 300), _platformView(1)),
+        _at(const Rect.fromLTWH(0, 0, 300, 100), _hitTarget()),
+        _at(const Rect.fromLTWH(0, 100, 300, 200), _hitTarget()),
+        _at(const Rect.fromLTWH(50, 80, 100, 40), RenderProxyBox(prunedSeamNonDyadic)),
+      ]);
+      layout(nonDyadicRoot, phase: EnginePhase.composite);
+      prunedSeamNonDyadic.visitChildrenCount = 0;
+      final Float64List? withEarlyStop = computeHitTestRegions(binding.renderView);
+      expect(
+        withEarlyStop,
+        _payloadCloseTo(<int, List<Rect>>{
+          1: const <Rect>[Rect.fromLTWH(0, 0, 300, 100), Rect.fromLTWH(0, 100, 300, 200)],
+        }, scale: 1.15),
+      );
+      expect(prunedSeamNonDyadic.visitChildrenCount, 0);
+      final Float64List? withoutEarlyStop = computeHitTestRegions(
+        binding.renderView,
+        enableEarlyStop: false,
+      );
+      _expectByteIdentical(withEarlyStop!, withoutEarlyStop!, reason: 'fractional DPR 1.15 parity');
+      expect(prunedSeamNonDyadic.visitChildrenCount, 1);
+    });
+
+    test('post-order AbsorbPointer and foregroundPainter claims complete multi-widget coverage '
+        'and trigger early exit', () {
+      const pv1Rect = Rect.fromLTWH(0, 0, 400, 400);
+      const topBar = Rect.fromLTWH(0, 0, 400, 100);
+      const bottomPostOrder = Rect.fromLTWH(0, 100, 400, 300);
+
+      final claimers =
+          <({String description, bool absorbsChildren, RenderBox Function(RenderBox child) wrap})>[
+            (
+              description: 'RenderAbsorbPointer',
+              absorbsChildren: true,
+              wrap: (RenderBox child) => RenderAbsorbPointer(child: child),
+            ),
+            (
+              description: 'RenderCustomPaint.foregroundPainter',
+              absorbsChildren: false,
+              wrap: (RenderBox child) => RenderCustomPaint(
+                foregroundPainter: const _NullableHitTestPainter(true),
+                child: child,
+              ),
+            ),
+          ];
+
+      for (final claimer in claimers) {
+        // Post-order claim completes coverage of earlier PV1.
+        final _CountingVisitChildrenBox? absorbedChild = claimer.absorbsChildren
+            ? _CountingVisitChildrenBox(child: _hitTarget())
+            : null;
+        final trailingSingle = _CountingVisitChildrenBox(child: _hitTarget());
+        final RenderBox singleInner =
+            absorbedChild ??
+            _stack(<RenderBox>[_at(const Rect.fromLTWH(20, 20, 60, 60), _hitTarget())]);
+        final RenderStack singleRoot = _stack(<RenderBox>[
+          _at(pv1Rect, _platformView(1)),
+          _at(topBar, _hitTarget()),
+          _at(bottomPostOrder, claimer.wrap(singleInner)),
+          _at(const Rect.fromLTWH(50, 80, 100, 40), trailingSingle),
+        ]);
+        layout(singleRoot, phase: EnginePhase.composite);
+
+        _expectPrunedRegions(
+          singleRoot,
+          _payload(<int, List<Rect>>{
+            1: const <Rect>[topBar, bottomPostOrder],
+          }),
+          pruned: <_CountingVisitChildrenBox>[?absorbedChild, trailingSingle],
+          byteIdentical: true,
+          reason: '${claimer.description} single PV',
+        );
+
+        // Post-order claim wraps nested PV2 and empties both PV1 and PV2.
+        final trailingNested = _CountingVisitChildrenBox(child: _hitTarget());
+        final RenderStack nestedRoot = _stack(<RenderBox>[
+          _at(pv1Rect, _platformView(1)),
+          _at(topBar, _hitTarget()),
+          _at(
+            bottomPostOrder,
+            claimer.wrap(
+              _stack(<RenderBox>[_at(const Rect.fromLTWH(20, 20, 120, 100), _platformView(2))]),
+            ),
+          ),
+          _at(const Rect.fromLTWH(50, 80, 100, 40), trailingNested),
+        ]);
+        layout(nestedRoot, phase: EnginePhase.composite);
+
+        _expectPrunedRegions(
+          nestedRoot,
+          _payload(<int, List<Rect>>{
+            1: const <Rect>[topBar],
+            2: const <Rect>[bottomPostOrder],
+          }),
+          pruned: <_CountingVisitChildrenBox>[trailingNested],
+          byteIdentical: true,
+          reason: '${claimer.description} nested PV2',
+        );
+      }
+    });
+
+    test('continues tracking and pruning uncovered strips on later platform views after an earlier '
+        'group is empty', () {
+      const pv1Cover = Rect.fromLTWH(0, 0, 200, 200);
+      const pv2TopHalf = Rect.fromLTWH(250, 0, 200, 100);
+      const pv2BottomHalf = Rect.fromLTWH(250, 100, 200, 100);
+      final prunedInPv2Top = _CountingVisitChildrenBox(child: _hitTarget());
+      final targetOverPv2Bottom = _CountingHitTestBox();
+      final trailingAfterAll = _CountingVisitChildrenBox(child: _hitTarget());
+
+      final RenderStack root = _stack(<RenderBox>[
+        _at(pv1Cover, _platformView(1)),
+        _at(pv1Cover, _hitTarget()),
+        _at(const Rect.fromLTWH(250, 0, 200, 200), _platformView(2)),
+        _at(pv2TopHalf, _hitTarget()),
+        _at(const Rect.fromLTWH(270, 20, 80, 40), RenderProxyBox(prunedInPv2Top)),
+        _at(const Rect.fromLTWH(270, 120, 60, 40), targetOverPv2Bottom),
+        _at(pv2BottomHalf, _hitTarget()),
+        _at(const Rect.fromLTWH(280, 80, 60, 40), trailingAfterAll),
+      ]);
+      layout(root, phase: EnginePhase.composite);
+
+      targetOverPv2Bottom.visitCount = 0;
+      _expectPrunedRegions(
+        root,
+        _payload(<int, List<Rect>>{
+          1: const <Rect>[pv1Cover],
+          2: const <Rect>[pv2TopHalf, pv2BottomHalf],
+        }),
+        pruned: <_CountingVisitChildrenBox>[prunedInPv2Top, trailingAfterAll],
+        byteIdentical: true,
+      );
+      expect(targetOverPv2Bottom.visitCount, 2);
+    });
   });
 
   group('debugCheckHitTestRegions', () {

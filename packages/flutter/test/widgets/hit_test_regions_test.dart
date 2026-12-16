@@ -2634,6 +2634,278 @@ void main() {
     },
   );
 
+  testWidgets(
+    'multi-widget top-bar plus body and Row split-pane layouts over a platform view trigger early exit',
+    (WidgetTester tester) async {
+      enablePass(tester);
+      const pvRect = Rect.fromLTWH(0, 0, 400, 400);
+
+      final cases =
+          <({String description, Widget coverLayout, Rect trailingRect, Set<Rect> expectedRects})>[
+            (
+              description: 'Column top-bar + body',
+              coverLayout: const Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: <Widget>[
+                  SizedBox(height: 100, child: ColoredBox(color: Color(0xFF112233))),
+                  Expanded(child: Listener(behavior: HitTestBehavior.opaque)),
+                ],
+              ),
+              trailingRect: const Rect.fromLTWH(50, 80, 100, 40),
+              expectedRects: <Rect>{
+                const Rect.fromLTWH(0, 0, 400, 100),
+                const Rect.fromLTWH(0, 100, 400, 300),
+              },
+            ),
+            (
+              description: 'Row split-pane',
+              coverLayout: const Row(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: <Widget>[
+                  SizedBox(width: 120, child: ColoredBox(color: Color(0xFF223344))),
+                  Expanded(child: Listener(behavior: HitTestBehavior.opaque)),
+                ],
+              ),
+              trailingRect: const Rect.fromLTWH(100, 150, 60, 60),
+              expectedRects: <Rect>{
+                const Rect.fromLTWH(0, 0, 120, 400),
+                const Rect.fromLTWH(120, 0, 280, 400),
+              },
+            ),
+          ];
+
+      for (final testCase in cases) {
+        final GlobalKey trailingKey = GlobalKey();
+        await tester.pumpWidget(
+          Directionality(
+            textDirection: TextDirection.ltr,
+            child: Stack(
+              children: <Widget>[
+                Positioned.fromRect(rect: pvRect, child: _platformView(1)),
+                Positioned.fromRect(rect: pvRect, child: testCase.coverLayout),
+                Positioned.fromRect(
+                  rect: testCase.trailingRect,
+                  child: _VisitCounter(
+                    key: trailingKey,
+                    child: const Listener(behavior: HitTestBehavior.opaque),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        );
+
+        final RenderView renderView = RendererBinding.instance.renderViews.single;
+        final _RenderVisitCounter trailingCounter = tester.renderObject<_RenderVisitCounter>(
+          find.byKey(trailingKey),
+        );
+        expect(_lastRegions(), <int, Set<Rect>>{
+          1: testCase.expectedRects,
+        }, reason: testCase.description);
+        expect(trailingCounter.visitChildrenCount, 0, reason: testCase.description);
+
+        _expectLastPayloadByteIdenticalParity(renderView, reason: testCase.description);
+        expect(trailingCounter.visitChildrenCount, 1, reason: testCase.description);
+      }
+    },
+  );
+
+  testWidgets(
+    'showGeneralDialog ModalBarrier over a partially covered platform view subsumes earlier partial claims and preserves nested PV2',
+    (WidgetTester tester) async {
+      enablePass(tester);
+      const pv1Rect = Rect.fromLTWH(0, 0, 500, 500);
+      const topBar = Rect.fromLTWH(0, 0, 500, 100);
+      const bottomButton = Rect.fromLTWH(40, 200, 80, 40);
+      const barrier = Rect.fromLTWH(0, 0, 800, 600);
+      const dialogButton = Rect.fromLTWH(120, 160, 50, 30);
+      final GlobalKey topToolbarKey = GlobalKey();
+      final GlobalKey prePv2Key = GlobalKey();
+      final GlobalKey onlyOverPv1Key = GlobalKey();
+      late BuildContext homeContext;
+
+      await tester.pumpWidget(
+        _app(
+          Builder(
+            builder: (BuildContext context) {
+              homeContext = context;
+              return Stack(
+                children: <Widget>[
+                  Positioned.fromRect(rect: pv1Rect, child: _platformView(1)),
+                  Positioned.fromRect(
+                    rect: topBar,
+                    child: const ColoredBox(color: Color(0xFF112233)),
+                  ),
+                  _positionedClippedVisitCounter(
+                    const Rect.fromLTWH(20, 10, 120, 60),
+                    topToolbarKey,
+                  ),
+                  _opaqueTarget(bottomButton),
+                ],
+              );
+            },
+          ),
+        ),
+      );
+
+      final RenderView renderView = RendererBinding.instance.renderViews.single;
+      final _RenderVisitCounter topToolbarCounter = tester.renderObject<_RenderVisitCounter>(
+        find.byKey(topToolbarKey),
+      );
+      expect(_lastRegions(), <int, Set<Rect>>{
+        1: <Rect>{topBar, bottomButton},
+      });
+      expect(topToolbarCounter.visitChildrenCount, 0);
+      _expectLastPayloadByteIdenticalParity(renderView, reason: 'before dialog');
+      expect(topToolbarCounter.visitChildrenCount, 1);
+
+      showGeneralDialog<void>(
+        context: homeContext,
+        barrierDismissible: true,
+        barrierLabel: 'Dismiss',
+        pageBuilder: (_, _, _) => Stack(
+          children: <Widget>[
+            Positioned.fromRect(
+              rect: const Rect.fromLTWH(60, 60, 100, 60),
+              child: _VisitCounter(
+                key: prePv2Key,
+                child: const ColoredBox(color: Color(0xFFFFFFFF)),
+              ),
+            ),
+            Positioned.fromRect(
+              rect: const Rect.fromLTWH(100, 140, 200, 200),
+              child: _platformView(2),
+            ),
+            _opaqueTarget(dialogButton),
+            _positionedClippedVisitCounter(const Rect.fromLTWH(350, 20, 40, 40), onlyOverPv1Key),
+          ],
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      final _RenderVisitCounter prePv2Counter = tester.renderObject<_RenderVisitCounter>(
+        find.byKey(prePv2Key),
+      );
+      final _RenderVisitCounter onlyOverPv1Counter = tester.renderObject<_RenderVisitCounter>(
+        find.byKey(onlyOverPv1Key),
+      );
+      topToolbarCounter.visitChildrenCount = 0;
+      prePv2Counter.visitChildrenCount = 0;
+      onlyOverPv1Counter.visitChildrenCount = 0;
+      tester.binding.scheduleFrame();
+      await tester.pump();
+
+      expect(_lastRegions().keys, <int>[1, 2]);
+      expect(_lastRegions(), <int, Set<Rect>>{
+        1: <Rect>{barrier},
+        2: <Rect>{dialogButton},
+      });
+      expect(topToolbarCounter.visitChildrenCount, 0);
+      expect(prePv2Counter.visitChildrenCount, 0);
+      expect(onlyOverPv1Counter.visitChildrenCount, 0);
+
+      _expectLastPayloadByteIdenticalParity(renderView, reason: 'with dialog');
+      expect(topToolbarCounter.visitChildrenCount, 1);
+      expect(prePv2Counter.visitChildrenCount, 1);
+      expect(onlyOverPv1Counter.visitChildrenCount, 1);
+    },
+  );
+
+  testWidgets(
+    're-exposes uncovered strips and resumes pruning when covering widgets shrink, unmount, and return across frames',
+    (WidgetTester tester) async {
+      enablePass(tester);
+      const pvRect = Rect.fromLTWH(0, 0, 400, 400);
+      const topBar = Rect.fromLTWH(0, 0, 400, 100);
+      const fullBottom = Rect.fromLTWH(0, 100, 400, 300);
+      const shrunkBottom = Rect.fromLTWH(0, 100, 400, 80);
+      const topTarget = Rect.fromLTWH(50, 20, 80, 40);
+      const bottomTarget = Rect.fromLTWH(50, 200, 80, 40);
+      final GlobalKey topCounterKey = GlobalKey();
+      final GlobalKey bottomCounterKey = GlobalKey();
+
+      Widget buildTree({required bool showTop, required Rect bottomRect}) => Directionality(
+        textDirection: TextDirection.ltr,
+        child: Stack(
+          children: <Widget>[
+            Positioned.fromRect(rect: pvRect, child: _platformView(1)),
+            if (showTop) _opaqueTarget(topBar),
+            _opaqueTarget(bottomRect),
+            _positionedClippedVisitCounter(topTarget, topCounterKey),
+            _positionedClippedVisitCounter(bottomTarget, bottomCounterKey),
+          ],
+        ),
+      );
+
+      final frames =
+          <
+            ({
+              String reason,
+              bool showTop,
+              Rect bottomRect,
+              Set<Rect> expectedRects,
+              int topVisits,
+              int bottomVisits,
+            })
+          >[
+            (
+              reason: 'initial full cover',
+              showTop: true,
+              bottomRect: fullBottom,
+              expectedRects: <Rect>{topBar, fullBottom},
+              topVisits: 0,
+              bottomVisits: 0,
+            ),
+            (
+              reason: 'shrunk bottom cover',
+              showTop: true,
+              bottomRect: shrunkBottom,
+              expectedRects: <Rect>{topBar, shrunkBottom, bottomTarget},
+              topVisits: 0,
+              bottomVisits: 1,
+            ),
+            (
+              reason: 'removed top cover',
+              showTop: false,
+              bottomRect: fullBottom,
+              expectedRects: <Rect>{fullBottom, topTarget},
+              topVisits: 1,
+              bottomVisits: 0,
+            ),
+            (
+              reason: 'restored full cover',
+              showTop: true,
+              bottomRect: fullBottom,
+              expectedRects: <Rect>{topBar, fullBottom},
+              topVisits: 0,
+              bottomVisits: 0,
+            ),
+          ];
+
+      _RenderVisitCounter? topCounter;
+      _RenderVisitCounter? bottomCounter;
+      for (final frame in frames) {
+        topCounter?.visitChildrenCount = 0;
+        bottomCounter?.visitChildrenCount = 0;
+        await tester.pumpWidget(buildTree(showTop: frame.showTop, bottomRect: frame.bottomRect));
+        topCounter ??= tester.renderObject<_RenderVisitCounter>(find.byKey(topCounterKey));
+        bottomCounter ??= tester.renderObject<_RenderVisitCounter>(find.byKey(bottomCounterKey));
+        expect(_lastRegions(), <int, Set<Rect>>{1: frame.expectedRects}, reason: frame.reason);
+        expect(topCounter.visitChildrenCount, frame.topVisits, reason: frame.reason);
+        expect(bottomCounter.visitChildrenCount, frame.bottomVisits, reason: frame.reason);
+        _expectLastPayloadByteIdenticalParity(
+          RendererBinding.instance.renderViews.single,
+          reason: frame.reason,
+        );
+      }
+
+      final Float64List? restoredPayload = _lastPayload();
+      tester.binding.scheduleFrame();
+      await tester.pump();
+      expect(identical(_lastPayload(), restoredPayload), isTrue);
+    },
+  );
+
   // The second call sees the flag that the first call turned on,
   // so only the first call's teardown may decide the final value.
   for (final (String name, void Function(WidgetTester) helper)
@@ -2696,6 +2968,16 @@ Widget _multiViewStack({
 
 Widget _positionedPlatformView(Widget child) =>
     _positioned(const Rect.fromLTWH(0, 0, 200, 200), child);
+
+Widget _positionedClippedVisitCounter(Rect rect, GlobalKey key) => Positioned.fromRect(
+  rect: rect,
+  child: ClipRect(
+    child: _VisitCounter(
+      key: key,
+      child: const Listener(behavior: HitTestBehavior.opaque),
+    ),
+  ),
+);
 
 Widget _positionedTranslatedPlatformView(Rect rect, int viewId, Offset offset) {
   return Positioned.fromRect(
