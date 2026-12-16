@@ -408,6 +408,11 @@ const int _maxUncoveredRectsPerPlatformView = 8;
 /// * [uncoveredRects] tracks a conservative superset of the portion of
 ///   [platformViewRect] not yet covered by claimed regions painted after this
 ///   platform view, capped at [_maxUncoveredRectsPerPlatformView] rectangles.
+/// * [minRectWidth], [minRectHeight], [maxRectWidth], and [maxRectHeight] track
+///   the minimum and maximum dimensions of the rectangles currently in [rects]
+///   (initialized to [double.infinity] and `0.0` respectively when [rects] is
+///   empty) so same-group containment deduplication can skip forward or
+///   backward scans when [rects] cannot contain or be contained by a new claim.
 class _PlatformViewHitTestGroup {
   _PlatformViewHitTestGroup({required this.viewId, required this.platformViewRect})
     : uncoveredRects = <Rect>[platformViewRect];
@@ -416,6 +421,10 @@ class _PlatformViewHitTestGroup {
   final Rect platformViewRect;
   final List<Rect> rects = <Rect>[];
   final List<Rect> uncoveredRects;
+  double minRectWidth = double.infinity;
+  double minRectHeight = double.infinity;
+  double maxRectWidth = 0.0;
+  double maxRectHeight = 0.0;
 }
 
 // Per-render-object hit-test region overrides registered by render objects
@@ -1511,29 +1520,97 @@ Float64List? computeHitTestRegions(
       return;
     }
     // Attribute the region to the topmost platform view painted so far,
-    // deduplicating any rectangles within the group that are contained in
-    // another rectangle in the same group in a single pass.
-    final List<Rect> rects = groups.last.rects;
-    var writeIndex = 0;
-    for (var i = 0; i < rects.length; i++) {
-      final Rect existing = rects[i];
-      if (_rectContains(existing, claimedRect)) {
-        // Stored rects are finite and mutually non-containing, so no earlier
-        // rect can have been subsumed by [claimedRect] if [existing] covers it.
-        assert(writeIndex == i);
-        return;
-      }
-      if (!_rectContains(claimedRect, existing)) {
-        if (writeIndex != i) {
-          rects[writeIndex] = existing;
+    // deduplicating rectangles within the group in two dimension-guarded passes
+    // so an early return never leaves in-place compaction partially applied.
+    final _PlatformViewHitTestGroup group = groups.last;
+    final List<Rect> rects = group.rects;
+    final double w = claimedRect.width;
+    final double h = claimedRect.height;
+
+    // Pass 1 (read-only forward containment): if [claimedRect] can fit inside
+    // any stored rect, check for an existing container before mutating [rects]
+    // or [debugTracker].
+    if (w <= group.maxRectWidth && h <= group.maxRectHeight) {
+      for (var i = 0; i < rects.length; i++) {
+        if (_rectContains(rects[i], claimedRect)) {
+          return;
         }
-        assert(debugTracker == null || debugTracker.compactClaimer(i, writeIndex));
-        writeIndex++;
       }
     }
-    rects.length = writeIndex;
+
+    // Pass 2 (backward subsumption compaction): only scan for subsumed earlier
+    // rects when [claimedRect] is at least as large in both dimensions and
+    // strictly larger in at least one than the group's smallest stored rect, so
+    // equal-size disjoint grids skip backward scans in O(1).
+    //
+    // In IEEE 754 float64 at 1e9-scale coordinates (where ulp(2e9) > ulp(1e9)),
+    // two rects can have identical float64 width and height while the second
+    // strictly contains the first within 1 ULP. Keeping the strict
+    // larger-dimension guard leaves both in [rects], and the read-only Pass 1
+    // above guarantees a later rect contained in the second and subsuming the
+    // first returns cleanly without corrupting [rects] or [debugTracker].
+    final int priorLength = rects.length;
+    var writeIndex = priorLength;
+    if ((w > group.minRectWidth && h >= group.minRectHeight) ||
+        (w >= group.minRectWidth && h > group.minRectHeight)) {
+      writeIndex = 0;
+      for (var i = 0; i < priorLength; i++) {
+        final Rect existing = rects[i];
+        if (!_rectContains(claimedRect, existing)) {
+          if (writeIndex != i) {
+            rects[writeIndex] = existing;
+          }
+          assert(debugTracker == null || debugTracker.compactClaimer(i, writeIndex));
+          writeIndex++;
+        }
+      }
+      if (writeIndex < priorLength) {
+        rects.length = writeIndex;
+      }
+    }
     rects.add(claimedRect);
     assert(debugTracker == null || debugTracker.finishAddClaim(writeIndex));
+
+    if (writeIndex < priorLength) {
+      double minW = double.infinity;
+      double minH = double.infinity;
+      var maxW = 0.0;
+      var maxH = 0.0;
+      for (var i = 0; i < rects.length; i++) {
+        final Rect rect = rects[i];
+        final double rw = rect.width;
+        final double rh = rect.height;
+        if (rw < minW) {
+          minW = rw;
+        }
+        if (rh < minH) {
+          minH = rh;
+        }
+        if (rw > maxW) {
+          maxW = rw;
+        }
+        if (rh > maxH) {
+          maxH = rh;
+        }
+      }
+      group.minRectWidth = minW;
+      group.minRectHeight = minH;
+      group.maxRectWidth = maxW;
+      group.maxRectHeight = maxH;
+    } else {
+      if (w < group.minRectWidth) {
+        group.minRectWidth = w;
+      }
+      if (h < group.minRectHeight) {
+        group.minRectHeight = h;
+      }
+      if (w > group.maxRectWidth) {
+        group.maxRectWidth = w;
+      }
+      if (h > group.maxRectHeight) {
+        group.maxRectHeight = h;
+      }
+    }
 
     // Subtract unconditionally (even when [enableEarlyStop] is false) so
     // [overlapsAnyUncoveredPlatformView] sees the same shrinking uncovered sets
