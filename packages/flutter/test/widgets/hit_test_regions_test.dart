@@ -2496,6 +2496,144 @@ void main() {
     },
   );
 
+  testWidgets(
+    'Transform.translate, view resize, and unmount clip platform views to RenderView physical bounds at 2.0 DPR',
+    (WidgetTester tester) async {
+      enablePass(tester);
+      const inViewOverlay = Rect.fromLTWH(720, 520, 60, 40);
+      const disjointOverlay = Rect.fromLTWH(20, 20, 80, 40);
+      const partialResizeOverlay = Rect.fromLTWH(510, 120, 30, 30);
+      const offScreenResizeOverlay = Rect.fromLTWH(560, 120, 30, 30);
+
+      Widget buildTree(Offset offset, {bool mounted = true}) => Directionality(
+        textDirection: TextDirection.ltr,
+        child: Stack(
+          clipBehavior: Clip.none,
+          children: <Widget>[
+            if (mounted)
+              _positionedTranslatedPlatformView(const Rect.fromLTWH(0, 0, 200, 200), 1, offset),
+            _opaqueTarget(inViewOverlay),
+            _opaqueTarget(disjointOverlay),
+            _opaqueTarget(partialResizeOverlay),
+            _opaqueTarget(offScreenResizeOverlay),
+          ],
+        ),
+      );
+
+      // Completely outside the right edge of the 800x600 view (1600x1200 physical).
+      await tester.pumpWidget(buildTree(const Offset(900, 0)));
+      final RenderView renderView = RendererBinding.instance.renderViews.single;
+      expect(attachedPlatformViewsFor(renderView.owner!), hasLength(1));
+      expect(_lastPayload(), isNull);
+      _expectLastPayloadByteIdenticalParity(renderView, reason: 'off-screen right');
+
+      // Partially outside the bottom-right corner at logical (700, 500)-(900, 700)
+      // -> physical (1400, 1000)-(1800, 1400), clipped to (1400, 1000)-(1600, 1200).
+      await tester.pumpWidget(buildTree(const Offset(700, 500)));
+      expect(_lastRegions(), <int, Set<Rect>>{
+        1: <Rect>{inViewOverlay},
+      });
+      expect(_lastPayload(), Float64List.fromList(<double>[1, 1, 1440, 1040, 1560, 1120]));
+      _expectLastPayloadByteIdenticalParity(renderView, reason: 'partially off-screen');
+
+      // Translating completely off the left edge clears cached regions back to null.
+      await tester.pumpWidget(buildTree(const Offset(-250, 0)));
+      expect(attachedPlatformViewsFor(renderView.owner!), hasLength(1));
+      expect(_lastPayload(), isNull);
+      _expectLastPayloadByteIdenticalParity(renderView, reason: 'off-screen left');
+
+      // Resizing the FlutterView clips the PV to partial (550x600) then off-screen (400x600).
+      await tester.pumpWidget(buildTree(const Offset(500, 100)));
+      tester.view.physicalSize = const Size(550, 600) * _devicePixelRatio;
+      await tester.pump();
+      expect(_lastRegions(), <int, Set<Rect>>{
+        1: <Rect>{partialResizeOverlay},
+      });
+      _expectLastPayloadByteIdenticalParity(renderView, reason: 'partial resize');
+
+      tester.view.physicalSize = const Size(400, 600) * _devicePixelRatio;
+      await tester.pump();
+      expect(attachedPlatformViewsFor(renderView.owner!), hasLength(1));
+      expect(_lastPayload(), isNull);
+      _expectLastPayloadByteIdenticalParity(renderView, reason: 'off-screen resize');
+
+      // Unmounting while off-screen unregisters the PV cleanly.
+      await tester.pumpWidget(buildTree(const Offset(500, 100), mounted: false));
+      expect(attachedPlatformViewsFor(renderView.owner!), isEmpty);
+      expect(_lastPayload(), isNull);
+    },
+  );
+
+  testWidgets(
+    'ModalBarrier triggers early coverage for partially off-screen platform views with off-screen sibling platform views',
+    (WidgetTester tester) async {
+      enablePass(tester);
+      const barrier = Rect.fromLTWH(0, 0, 800, 600);
+      final GlobalKey afterBarrierCounterKey = GlobalKey();
+      final GlobalKey afterOffScreenPvCounterKey = GlobalKey();
+
+      await tester.pumpWidget(
+        Directionality(
+          textDirection: TextDirection.ltr,
+          child: Stack(
+            clipBehavior: Clip.none,
+            children: <Widget>[
+              _positionedTranslatedPlatformView(
+                const Rect.fromLTWH(0, 0, 100, 100),
+                1,
+                const Offset(-200, 0),
+              ),
+              _positionedTranslatedPlatformView(
+                const Rect.fromLTWH(0, 0, 200, 200),
+                2,
+                const Offset(700, 500),
+              ),
+              const Positioned.fill(child: ModalBarrier(dismissible: false)),
+              Positioned.fromRect(
+                rect: const Rect.fromLTWH(720, 520, 60, 40),
+                child: _VisitCounter(
+                  key: afterBarrierCounterKey,
+                  child: const Listener(behavior: HitTestBehavior.opaque),
+                ),
+              ),
+              _positionedTranslatedPlatformView(
+                const Rect.fromLTWH(0, 0, 100, 100),
+                3,
+                const Offset(900, 0),
+              ),
+              Positioned.fromRect(
+                rect: const Rect.fromLTWH(730, 530, 50, 40),
+                child: _VisitCounter(
+                  key: afterOffScreenPvCounterKey,
+                  child: const Listener(behavior: HitTestBehavior.opaque),
+                ),
+              ),
+            ],
+          ),
+        ),
+      );
+
+      final RenderView renderView = RendererBinding.instance.renderViews.single;
+      final _RenderVisitCounter afterBarrierCounter = tester.renderObject<_RenderVisitCounter>(
+        find.byKey(afterBarrierCounterKey),
+      );
+      final _RenderVisitCounter afterOffScreenPvCounter = tester.renderObject<_RenderVisitCounter>(
+        find.byKey(afterOffScreenPvCounterKey),
+      );
+
+      expect(attachedPlatformViewsFor(renderView.owner!), hasLength(3));
+      expect(_lastRegions(), <int, Set<Rect>>{
+        2: <Rect>{barrier},
+      });
+      expect(afterBarrierCounter.visitChildrenCount, 0);
+      expect(afterOffScreenPvCounter.visitChildrenCount, 0);
+
+      _expectLastPayloadByteIdenticalParity(renderView);
+      expect(afterBarrierCounter.visitChildrenCount, 1);
+      expect(afterOffScreenPvCounter.visitChildrenCount, 1);
+    },
+  );
+
   // The second call sees the flag that the first call turned on,
   // so only the first call's teardown may decide the final value.
   for (final (String name, void Function(WidgetTester) helper)
@@ -2558,6 +2696,33 @@ Widget _multiViewStack({
 
 Widget _positionedPlatformView(Widget child) =>
     _positioned(const Rect.fromLTWH(0, 0, 200, 200), child);
+
+Widget _positionedTranslatedPlatformView(Rect rect, int viewId, Offset offset) {
+  return Positioned.fromRect(
+    rect: rect,
+    child: Transform.translate(offset: offset, child: _platformView(viewId)),
+  );
+}
+
+void _expectLastPayloadByteIdenticalParity(RenderView renderView, {String? reason}) {
+  final Float64List? payload = _lastPayload();
+  final Float64List? withoutEarlyStop = computeHitTestRegions(renderView, enableEarlyStop: false);
+  if (payload == null) {
+    expect(withoutEarlyStop, isNull, reason: reason);
+    return;
+  }
+  expect(withoutEarlyStop, isNotNull, reason: reason);
+  expect(
+    payload.buffer.asUint8List(payload.offsetInBytes, payload.lengthInBytes),
+    equals(
+      withoutEarlyStop!.buffer.asUint8List(
+        withoutEarlyStop.offsetInBytes,
+        withoutEarlyStop.lengthInBytes,
+      ),
+    ),
+    reason: reason,
+  );
+}
 
 Widget _positionedClippedPlatformView(
   Rect rect,
