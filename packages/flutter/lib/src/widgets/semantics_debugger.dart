@@ -9,6 +9,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/scheduler.dart';
 
+import '../rendering/_hit_test_regions.dart';
 import 'basic.dart';
 import 'binding.dart';
 import 'framework.dart';
@@ -405,7 +406,15 @@ class _IgnorePointerWithSemantics extends SingleChildRenderObjectWidget {
 }
 
 class _RenderIgnorePointerWithSemantics extends RenderProxyBox {
-  _RenderIgnorePointerWithSemantics();
+  _RenderIgnorePointerWithSemantics() {
+    // Gate on (kIsWeb || kDebugMode) so non-web release/profile builds
+    // tree-shake the hit-test region hook machinery completely.
+    if (kIsWeb || kDebugMode) {
+      registerHitTestRegionChildrenFilter(this, _neverHitTestsChildren);
+    }
+  }
+
+  static bool _neverHitTestsChildren() => false;
 
   @override
   bool hitTest(BoxHitTestResult result, {required Offset position}) => false;
