@@ -2182,6 +2182,46 @@ class _DebugHitTestRegionVerifier {
     return siblingAccepted;
   }
 
+  bool _hitClipPathContains(
+    RenderObject descendant,
+    RenderBox ancestor,
+    Offset ancestorLocalPosition,
+  ) {
+    for (
+      RenderObject? step = descendant.parent;
+      step != null && !identical(step, ancestor);
+      step = step.parent
+    ) {
+      if (step is RenderBox &&
+          !_hitTestsChildrenOutsideBoundsFor(
+            step,
+            hooks: _hasHitTestRegionHooks ? _hitTestRegionHooks[step] : null,
+          ) &&
+          !_isPointInDescendant(step, ancestor, ancestorLocalPosition)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  bool _branchResultAcceptedOnOrAbovePlatformView(
+    BoxHitTestResult branchResult,
+    int platformViewIndex,
+  ) {
+    if (branchResult.path.isEmpty) {
+      return true;
+    }
+    final RenderObject? hitLeaf = _opaqueHitRenderObject(branchResult);
+    if (hitLeaf == null) {
+      return false;
+    }
+    if (platformViewAncestors[platformViewIndex].contains(hitLeaf)) {
+      return true;
+    }
+    return hitLeaf is! PlatformViewRenderBox &&
+        _isPaintedAfterPlatformView(hitLeaf, platformViewIndex);
+  }
+
   // Returns whether an [ancestor] of [platformViewIndex] accepted a hit at
   // [ancestorLocalPosition] via a target painted above that platform view (a
   // foreground painter on [ancestor], a reachable platform-view branch when
@@ -2219,7 +2259,8 @@ class _DebugHitTestRegionVerifier {
             ancestorLocalPosition,
             branchResult,
           );
-          if (branchHit ||
+          if ((branchHit &&
+                  _branchResultAcceptedOnOrAbovePlatformView(branchResult, platformViewIndex)) ||
               _resultIncludesPlatformViewInRange(
                 branchResult,
                 platformViewIndex,
@@ -2237,7 +2278,8 @@ class _DebugHitTestRegionVerifier {
           ancestorLocalPosition,
           branchResult,
         );
-        if (branchHit ||
+        if ((branchHit &&
+                _branchResultAcceptedOnOrAbovePlatformView(branchResult, platformViewIndex)) ||
             _resultIncludesPlatformViewInRange(
               branchResult,
               platformViewIndex,
@@ -2249,6 +2291,7 @@ class _DebugHitTestRegionVerifier {
       } else {
         final Rect? platformViewClip = platformViewInfo.hitTestClip;
         if ((platformViewClip == null || platformViewClip.contains(rootSampleForReachableBranch)) &&
+            _hitClipPathContains(platformViewInfo.box, ancestor, ancestorLocalPosition) &&
             _isPointInDescendant(platformViewInfo.box, ancestor, ancestorLocalPosition)) {
           return true;
         }
@@ -2261,21 +2304,25 @@ class _DebugHitTestRegionVerifier {
       if (identical(topmostChildBlocker, ancestor)) {
         return ancestor.hitTest(BoxHitTestResult(), position: ancestorLocalPosition);
       }
-      if (_boxAcceptsAtAncestorPosition(topmostChildBlocker, ancestor, ancestorLocalPosition)) {
+      if (_hitClipPathContains(topmostChildBlocker, ancestor, ancestorLocalPosition) &&
+          _boxAcceptsAtAncestorPosition(topmostChildBlocker, ancestor, ancestorLocalPosition)) {
         if (branch is RenderBox) {
-          if (branch.hasSize &&
-              !branchTestedFalse &&
-              _hitTestBoxChild(ancestor, branch, ancestorLocalPosition)) {
-            return true;
+          if (branch.hasSize && !branchTestedFalse) {
+            final branchResult = BoxHitTestResult();
+            if (_hitTestBoxChild(ancestor, branch, ancestorLocalPosition, branchResult) &&
+                _branchResultAcceptedOnOrAbovePlatformView(branchResult, platformViewIndex)) {
+              return true;
+            }
           }
         } else if (ancestor is RenderViewportBase && branch is RenderSliver) {
-          if (!branchTestedFalse &&
-              _hitTestViewportSliver(ancestor, branch, ancestorLocalPosition)) {
-            return true;
+          if (!branchTestedFalse) {
+            final branchResult = BoxHitTestResult();
+            if (_hitTestViewportSliver(ancestor, branch, ancestorLocalPosition, branchResult) &&
+                _branchResultAcceptedOnOrAbovePlatformView(branchResult, platformViewIndex)) {
+              return true;
+            }
           }
-        } else if (platformViewInfo.hitTestClip == null ||
-            rootSampleForReachableBranch == null ||
-            platformViewInfo.hitTestClip!.contains(rootSampleForReachableBranch)) {
+        } else {
           return true;
         }
       }
