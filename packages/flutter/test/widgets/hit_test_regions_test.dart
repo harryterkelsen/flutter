@@ -2824,6 +2824,111 @@ void main() {
     },
   );
 
+  testWidgets(
+    're-exposes uncovered strips and resumes pruning when covering widgets shrink, unmount, and return across frames',
+    (WidgetTester tester) async {
+      enablePass(tester);
+      const pvRect = Rect.fromLTWH(0, 0, 400, 400);
+      const topBar = Rect.fromLTWH(0, 0, 400, 100);
+      const fullBottom = Rect.fromLTWH(0, 100, 400, 300);
+      const shrunkBottom = Rect.fromLTWH(0, 100, 400, 80);
+      const topTarget = Rect.fromLTWH(50, 20, 80, 40);
+      const bottomTarget = Rect.fromLTWH(50, 200, 80, 40);
+      final GlobalKey topCounterKey = GlobalKey();
+      final GlobalKey bottomCounterKey = GlobalKey();
+
+      Widget countedTarget(Rect rect, GlobalKey key) => Positioned.fromRect(
+        rect: rect,
+        child: ClipRect(
+          child: _VisitCounter(
+            key: key,
+            child: const Listener(behavior: HitTestBehavior.opaque),
+          ),
+        ),
+      );
+
+      Widget buildTree({required bool showTop, required Rect bottomRect}) => Directionality(
+        textDirection: TextDirection.ltr,
+        child: Stack(
+          children: <Widget>[
+            Positioned.fromRect(rect: pvRect, child: _platformView(1)),
+            if (showTop) _opaqueTarget(topBar),
+            _opaqueTarget(bottomRect),
+            countedTarget(topTarget, topCounterKey),
+            countedTarget(bottomTarget, bottomCounterKey),
+          ],
+        ),
+      );
+
+      final frames =
+          <
+            ({
+              String reason,
+              bool showTop,
+              Rect bottomRect,
+              Set<Rect> expectedRects,
+              int topVisits,
+              int bottomVisits,
+            })
+          >[
+            (
+              reason: 'initial full cover',
+              showTop: true,
+              bottomRect: fullBottom,
+              expectedRects: <Rect>{topBar, fullBottom},
+              topVisits: 0,
+              bottomVisits: 0,
+            ),
+            (
+              reason: 'shrunk bottom cover',
+              showTop: true,
+              bottomRect: shrunkBottom,
+              expectedRects: <Rect>{topBar, shrunkBottom, bottomTarget},
+              topVisits: 0,
+              bottomVisits: 1,
+            ),
+            (
+              reason: 'removed top cover',
+              showTop: false,
+              bottomRect: fullBottom,
+              expectedRects: <Rect>{fullBottom, topTarget},
+              topVisits: 1,
+              bottomVisits: 0,
+            ),
+            (
+              reason: 'restored full cover',
+              showTop: true,
+              bottomRect: fullBottom,
+              expectedRects: <Rect>{topBar, fullBottom},
+              topVisits: 0,
+              bottomVisits: 0,
+            ),
+          ];
+
+      _RenderVisitCounter? topCounter;
+      _RenderVisitCounter? bottomCounter;
+      for (final frame in frames) {
+        topCounter?.visitChildrenCount = 0;
+        bottomCounter?.visitChildrenCount = 0;
+        await tester.pumpWidget(buildTree(showTop: frame.showTop, bottomRect: frame.bottomRect));
+        topCounter ??= tester.renderObject<_RenderVisitCounter>(find.byKey(topCounterKey));
+        bottomCounter ??= tester.renderObject<_RenderVisitCounter>(find.byKey(bottomCounterKey));
+        expect(_lastRegions(), <int, Set<Rect>>{1: frame.expectedRects}, reason: frame.reason);
+        expect(topCounter.visitChildrenCount, frame.topVisits, reason: frame.reason);
+        expect(bottomCounter.visitChildrenCount, frame.bottomVisits, reason: frame.reason);
+        _expectLastPayloadByteIdenticalParity(
+          RendererBinding.instance.renderViews.single,
+          reason: frame.reason,
+        );
+      }
+
+      final Float64List? restoredPayload = _lastPayload();
+      tester.binding.scheduleFrame();
+      await tester.pump();
+      expect(identical(_lastPayload(), restoredPayload), isTrue);
+    },
+  );
+
   // The second call sees the flag that the first call turned on,
   // so only the first call's teardown may decide the final value.
   for (final (String name, void Function(WidgetTester) helper)
