@@ -5360,6 +5360,19 @@ void main() {
       }
     }
 
+    const ulp1e9 = 1.1920928955078125e-7;
+
+    RenderBox regionClaim(Rect rect) =>
+        _at(const Rect.fromLTWH(0, 0, 100, 100), _RegionHitTestBox(<Rect>[rect]));
+
+    void expectRootRegionsWithParity(RenderBox root, Float64List expected) {
+      layout(root);
+      final Float64List? withEarlyStop = computeHitTestRegions(root);
+      final Float64List? withoutEarlyStop = computeHitTestRegions(root, enableEarlyStop: false);
+      expect(withEarlyStop, expected);
+      _expectByteIdentical(withEarlyStop!, withoutEarlyStop!);
+    }
+
     test('debugIsSimple2dScaleTranslate accepts only positive finite 2D scales with finite '
         'translations', () {
       Matrix4 withEntry(int index, double value) => Matrix4.identity()..storage[index] = value;
@@ -5469,81 +5482,87 @@ void main() {
 
     test('two-pass deduplication preserves equal-dimension 1-ULP rects without corrupting later '
         'claims', () {
-      // At 1e9 scale, ulp(1e9) = 2^-23 while ulp(2e9) = 2^-22, so [e], [c2],
-      // and [c] all have float64 width == 2e9 and height == 100 while strictly
-      // nesting as e ⊂ c2 ⊂ c.
-      const ulp1e9 = 1.1920928955078125e-7;
+      // At 1e9 scale, ulp(1e9) = 2^-23 while ulp(2e9) = 2^-22, so [ulpNarrow],
+      // [ulpMid], and [ulpWide] all have float64 width == 2e9 and height == 100
+      // while strictly nesting as ulpNarrow ⊂ ulpMid ⊂ ulpWide.
       const pvRect = Rect.fromLTRB(-1e9 - 1000, 0, 1e9 + 1000, 2000);
       // Populate uncoveredRects to the cap of 8 (1 -> 4 -> 7 -> 8) using rects
       // of at least 2e9 x 100 so minRectWidth >= 2e9 and minRectHeight >= 100
-      // before [s] is claimed, leaving the top strip (-1e9-1000, 0, 1e9+1000, 1200)
-      // unsplit when [e], [x], [c], [s], and [c2] are claimed.
+      // before [smallBoundsLowering] is claimed, leaving the top strip
+      // (-1e9-1000, 0, 1e9+1000, 1200) unsplit when the remaining claims run.
       const setupRects = <Rect>[
         Rect.fromLTRB(-1e9, 1200, 1e9, 1300),
         Rect.fromLTRB(-1e9, 1400, 1e9, 1500),
         Rect.fromLTRB(-1e9 - 1000, 1600, 1e9 + 1000, 1700),
       ];
-      const e = Rect.fromLTRB(-1e9, 0, 1e9 - ulp1e9, 100);
-      const x = Rect.fromLTRB(-1e9, 200, 1e9, 300);
-      const c = Rect.fromLTRB(-1e9, 0, 1e9 + ulp1e9, 100);
-      const s = Rect.fromLTRB(-1e9, 400, -1e9 + 100, 450);
-      const c2 = Rect.fromLTRB(-1e9, 0, 1e9, 100);
+      const ulpNarrow = Rect.fromLTRB(-1e9, 0, 1e9 - ulp1e9, 100);
+      // Intervening disjoint rect that a single-pass compaction would shift
+      // over [ulpNarrow] before returning early on [ulpWide].
+      const disjointBetween = Rect.fromLTRB(-1e9, 200, 1e9, 300);
+      const ulpWide = Rect.fromLTRB(-1e9, 0, 1e9 + ulp1e9, 100);
+      // Small disjoint rect lowering minRectWidth/minRectHeight so [ulpMid]
+      // would enter Pass 2 if Pass 1 did not exit first.
+      const smallBoundsLowering = Rect.fromLTRB(-1e9, 400, -1e9 + 100, 450);
+      const ulpMid = Rect.fromLTRB(-1e9, 0, 1e9, 100);
 
       final root = _OutsideBoundsStack(<RenderBox>[
         _at(pvRect, _platformView(1)),
-        for (final Rect rect in <Rect>[...setupRects, e, x, c, s, c2])
-          _at(const Rect.fromLTWH(0, 0, 100, 100), _RegionHitTestBox(<Rect>[rect])),
+        for (final Rect rect in <Rect>[
+          ...setupRects,
+          ulpNarrow,
+          disjointBetween,
+          ulpWide,
+          smallBoundsLowering,
+          ulpMid,
+        ])
+          regionClaim(rect),
       ]);
-      layout(root);
-
-      final Float64List expected = _oneGroup(1, <Rect>[...setupRects, e, x, c, s]);
-      final Float64List? withEarlyStop = computeHitTestRegions(root);
-      final Float64List? withoutEarlyStop = computeHitTestRegions(root, enableEarlyStop: false);
-      expect(withEarlyStop, expected);
-      _expectByteIdentical(withEarlyStop!, withoutEarlyStop!);
+      expectRootRegionsWithParity(
+        root,
+        _oneGroup(1, <Rect>[
+          ...setupRects,
+          ulpNarrow,
+          disjointBetween,
+          ulpWide,
+          smallBoundsLowering,
+        ]),
+      );
     });
 
     test('recomputes per-group min and max rect dimensions after backward subsumption '
         'compaction', () {
-      const ulp1e9 = 1.1920928955078125e-7;
       const pvRect = Rect.fromLTRB(-1e9 - 2000, 0, 1e9 + 2000, 2000);
       // Populate uncoveredRects to the cap of 8 (1 -> 4 -> 7 -> 8) using rects
-      // of at least (2e9 + 200) x 120 so [e] (2e9 x 100) becomes the unique
-      // minimum-dimension surviving rect once it subsumes [small].
+      // of at least (2e9 + 200) x 120 so [ulpNarrow] (2e9 x 100) becomes the
+      // unique minimum-dimension surviving rect once it subsumes [small].
       const setupRects = <Rect>[
         Rect.fromLTRB(-1e9 - 100, 1200, 1e9 + 100, 1320),
         Rect.fromLTRB(-1e9 - 100, 1400, 1e9 + 100, 1520),
         Rect.fromLTRB(-1e9 - 2000, 1600, 1e9 + 2000, 1720),
       ];
       const small = Rect.fromLTRB(-1e9, 0, -1e9 + 100, 50);
-      const e = Rect.fromLTRB(-1e9, 0, 1e9 - ulp1e9, 100);
-      const c = Rect.fromLTRB(-1e9, 0, 1e9 + ulp1e9, 100);
+      const ulpNarrow = Rect.fromLTRB(-1e9, 0, 1e9 - ulp1e9, 100);
+      const ulpWide = Rect.fromLTRB(-1e9, 0, 1e9 + ulp1e9, 100);
 
       // Claiming [small] lowers minRectWidth/minRectHeight to 100x50; subsuming
-      // [small] with [e] must recompute minRectWidth/minRectHeight back up to
-      // 2e9x100 so equal-dimension 1-ULP-larger [c] skips backward subsumption
-      // and preserves [e].
+      // [small] with [ulpNarrow] must recompute minRectWidth/minRectHeight back
+      // up to 2e9x100 so equal-dimension 1-ULP-larger [ulpWide] skips backward
+      // subsumption and preserves [ulpNarrow].
       final minRecomputeRoot = _OutsideBoundsStack(<RenderBox>[
         _at(pvRect, _platformView(1)),
-        for (final Rect rect in <Rect>[...setupRects, small, e, c])
-          _at(const Rect.fromLTWH(0, 0, 100, 100), _RegionHitTestBox(<Rect>[rect])),
+        for (final Rect rect in <Rect>[...setupRects, small, ulpNarrow, ulpWide]) regionClaim(rect),
       ]);
-      layout(minRecomputeRoot);
-      final Float64List expectedAfterMinRecompute = _oneGroup(1, <Rect>[...setupRects, e, c]);
-      final Float64List? minWithEarlyStop = computeHitTestRegions(minRecomputeRoot);
-      final Float64List? minWithoutEarlyStop = computeHitTestRegions(
+      expectRootRegionsWithParity(
         minRecomputeRoot,
-        enableEarlyStop: false,
+        _oneGroup(1, <Rect>[...setupRects, ulpNarrow, ulpWide]),
       );
-      expect(minWithEarlyStop, expectedAfterMinRecompute);
-      _expectByteIdentical(minWithEarlyStop!, minWithoutEarlyStop!);
 
       // Recomputing after adding the subsuming rect must include its own
       // dimensions in both min and max bounds: [wider] (2e9+100 x 100, smaller
-      // than setupRects but wider than [e]/[c]) must still subsume [e] and [c],
-      // and after [giant] (height 200) subsumes [tinyInGiant], [innerInGiant]
-      // (height 160 > setupRects height 120) must be dropped by forward
-      // containment against [giant].
+      // than setupRects but wider than [ulpNarrow]/[ulpWide]) must still
+      // subsume [ulpNarrow] and [ulpWide], and after [giant] (height 200)
+      // subsumes [tinyInGiant], [innerInGiant] (height 160 > setupRects height
+      // 120) must be dropped by forward containment against [giant].
       const wider = Rect.fromLTRB(-1e9 - 50, 0, 1e9 + 50, 100);
       const tinyInGiant = Rect.fromLTRB(-1e9, 550, -1e9 + 50, 600);
       const giant = Rect.fromLTRB(-1e9 - 1500, 500, 1e9 + 1500, 700);
@@ -5553,24 +5572,19 @@ void main() {
         for (final Rect rect in <Rect>[
           ...setupRects,
           small,
-          e,
-          c,
+          ulpNarrow,
+          ulpWide,
           wider,
           tinyInGiant,
           giant,
           innerInGiant,
         ])
-          _at(const Rect.fromLTWH(0, 0, 100, 100), _RegionHitTestBox(<Rect>[rect])),
+          regionClaim(rect),
       ]);
-      layout(boundsIncludeNewRoot);
-      final Float64List expectedCombined = _oneGroup(1, <Rect>[...setupRects, wider, giant]);
-      final Float64List? combinedWithEarlyStop = computeHitTestRegions(boundsIncludeNewRoot);
-      final Float64List? combinedWithoutEarlyStop = computeHitTestRegions(
+      expectRootRegionsWithParity(
         boundsIncludeNewRoot,
-        enableEarlyStop: false,
+        _oneGroup(1, <Rect>[...setupRects, wider, giant]),
       );
-      expect(combinedWithEarlyStop, expectedCombined);
-      _expectByteIdentical(combinedWithEarlyStop!, combinedWithoutEarlyStop!);
     });
 
     test('subsumes and deduplicates rects on exact single-axis width and height boundaries', () {
@@ -5658,23 +5672,23 @@ void main() {
     });
 
     test('isolates per-group rect dimension bounds across multiple platform view groups', () {
-      const ulp1e9 = 1.1920928955078125e-7;
       const pv1Rect = Rect.fromLTRB(-1e9 - 1000, 0, 1e9 + 1000, 500);
       const pv2Rect = Rect.fromLTRB(-1e9 - 1000, 600, 1e9 + 1000, 2600);
       // Group 1 records a tiny 20x20 rect and a 300x300 rect.
       const g1Small = Rect.fromLTRB(-1e9, 10, -1e9 + 20, 30);
       const g1Large = Rect.fromLTRB(-1e9, 100, -1e9 + 300, 400);
       // Group 2 starts fresh: cap-8 setup rects keep its min dimensions at
-      // 2e9 x 100 so Group 1's 20x20 bounds must not leak and cause [g2c] to
-      // subsume [g2e].
+      // 2e9 x 100 so Group 1's 20x20 bounds must not leak and cause [g2UlpWide]
+      // to subsume [g2UlpNarrow] (where g2UlpNarrow ⊂ g2UlpMid ⊂ g2UlpWide at
+      // identical float64 2e9 x 100 dimensions).
       const g2Setup = <Rect>[
         Rect.fromLTRB(-1e9, 1800, 1e9, 1900),
         Rect.fromLTRB(-1e9, 2000, 1e9, 2100),
         Rect.fromLTRB(-1e9 - 1000, 2200, 1e9 + 1000, 2300),
       ];
-      const g2e = Rect.fromLTRB(-1e9, 700, 1e9 - ulp1e9, 800);
-      const g2c = Rect.fromLTRB(-1e9, 700, 1e9 + ulp1e9, 800);
-      const g2c2 = Rect.fromLTRB(-1e9, 700, 1e9, 800);
+      const g2UlpNarrow = Rect.fromLTRB(-1e9, 700, 1e9 - ulp1e9, 800);
+      const g2UlpWide = Rect.fromLTRB(-1e9, 700, 1e9 + ulp1e9, 800);
+      const g2UlpMid = Rect.fromLTRB(-1e9, 700, 1e9, 800);
       // Claims over PV1's uncovered area painted after PV2 belong to Group 2
       // and compact within Group 2 without affecting Group 1.
       const g2OverPv1Small = Rect.fromLTRB(-1e9 + 500, 10, -1e9 + 550, 60);
@@ -5682,22 +5696,25 @@ void main() {
 
       final root = _OutsideBoundsStack(<RenderBox>[
         _at(pv1Rect, _platformView(1)),
-        for (final Rect rect in <Rect>[g1Small, g1Large])
-          _at(const Rect.fromLTWH(0, 0, 100, 100), _RegionHitTestBox(<Rect>[rect])),
+        for (final Rect rect in <Rect>[g1Small, g1Large]) regionClaim(rect),
         _at(pv2Rect, _platformView(2)),
-        for (final Rect rect in <Rect>[...g2Setup, g2e, g2c, g2c2, g2OverPv1Small, g2OverPv1Large])
-          _at(const Rect.fromLTWH(0, 0, 100, 100), _RegionHitTestBox(<Rect>[rect])),
+        for (final Rect rect in <Rect>[
+          ...g2Setup,
+          g2UlpNarrow,
+          g2UlpWide,
+          g2UlpMid,
+          g2OverPv1Small,
+          g2OverPv1Large,
+        ])
+          regionClaim(rect),
       ]);
-      layout(root);
-
-      final Float64List expected = _payload(<int, List<Rect>>{
-        1: <Rect>[g1Small, g1Large],
-        2: <Rect>[...g2Setup, g2e, g2c, g2OverPv1Large],
-      });
-      final Float64List? withEarlyStop = computeHitTestRegions(root);
-      final Float64List? withoutEarlyStop = computeHitTestRegions(root, enableEarlyStop: false);
-      expect(withEarlyStop, expected);
-      _expectByteIdentical(withEarlyStop!, withoutEarlyStop!);
+      expectRootRegionsWithParity(
+        root,
+        _payload(<int, List<Rect>>{
+          1: <Rect>[g1Small, g1Large],
+          2: <Rect>[...g2Setup, g2UlpNarrow, g2UlpWide, g2OverPv1Large],
+        }),
+      );
     });
 
     test('deduplicates finite rects whose width overflows to infinity without losing '
@@ -5716,7 +5733,8 @@ void main() {
       const infMid = Rect.fromLTRB(-1.2e308, 10, 1.2e308, 60);
       const finiteInner = Rect.fromLTRB(20, 20, 100, 50);
       // Height growth (inf >= inf && 60 > 50) subsumes both [infNarrow] and
-      // [infWide] and recomputes minRectWidth back to infinity.
+      // [infWide] and recomputes minRectHeight back up to 60 while keeping
+      // minRectWidth at infinity.
       const infTaller = Rect.fromLTRB(-1.5e308, 5, 1.5e308, 65);
       // A finite rect lowers minRectWidth, and an overflow-width rect subsumes it.
       const finiteSmall = Rect.fromLTRB(20, 100, 60, 120);
@@ -5734,15 +5752,12 @@ void main() {
           finiteSmall,
           infSubsumer,
         ])
-          _at(const Rect.fromLTWH(0, 0, 100, 100), _RegionHitTestBox(<Rect>[rect])),
+          regionClaim(rect),
       ]);
-      layout(root);
-
-      final Float64List expected = _oneGroup(1, <Rect>[...setupRects, infTaller, infSubsumer]);
-      final Float64List? withEarlyStop = computeHitTestRegions(root);
-      final Float64List? withoutEarlyStop = computeHitTestRegions(root, enableEarlyStop: false);
-      expect(withEarlyStop, expected);
-      _expectByteIdentical(withEarlyStop!, withoutEarlyStop!);
+      expectRootRegionsWithParity(
+        root,
+        _oneGroup(1, <Rect>[...setupRects, infTaller, infSubsumer]),
+      );
     });
 
     test('reuses cached Float64List when unchanged and allocates fresh ones on change or '
