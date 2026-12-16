@@ -2198,6 +2198,14 @@ void main() {
             _targetAt(onlyOverPv1),
           ]),
         ),
+        _payload({
+          1: [buttonOverPv1, overhangingClaim, dialogHeader],
+          2: [buttonOverPv2, onlyOverPv1],
+        }, scale: 2.0),
+      );
+    });
+
+    test('claims are grouped under the platform view painted most recently before them when uncovered', () {
       // Full-screen barrier covers PV1 and empties its uncovered rects, so
       // onlyOverPv1 is dropped while PV2 still receives buttonOverPv2.
       const buttonOverPv1 = Rect.fromLTWH(20, 30, 80, 40);
