@@ -2284,6 +2284,218 @@ void main() {
     },
   );
 
+  testWidgets('platform view scrolled out of a SingleChildScrollView emits no group', (
+    WidgetTester tester,
+  ) async {
+    enablePass(tester);
+    const overlay = Rect.fromLTWH(20, 20, 80, 40);
+    final controller = ScrollController();
+    addTearDown(controller.dispose);
+
+    await tester.pumpWidget(
+      Directionality(
+        textDirection: TextDirection.ltr,
+        child: Stack(
+          children: <Widget>[
+            _positionedScrolledPlatformView(
+              rect: const Rect.fromLTWH(0, 0, 400, 200),
+              viewId: 1,
+              controller: controller,
+            ),
+            _opaqueTarget(overlay),
+          ],
+        ),
+      ),
+    );
+
+    expect(_lastRegions(), <int, Set<Rect>>{
+      1: <Rect>{overlay},
+    });
+
+    // Scroll PV1 completely above the viewport's paint clip while keeping the
+    // SingleChildScrollView child mounted and visited.
+    controller.jumpTo(250);
+    await tester.pump();
+    expect(find.byType(PlatformViewSurface), findsOneWidget);
+    expect(_lastPayload(), isNull);
+    expect(
+      computeHitTestRegions(RendererBinding.instance.renderViews.single, enableEarlyStop: false),
+      isNull,
+    );
+
+    // Scrolling back into the viewport restores PV1's group and claim.
+    controller.jumpTo(0);
+    await tester.pump();
+    expect(_lastRegions(), <int, Set<Rect>>{
+      1: <Rect>{overlay},
+    });
+  });
+
+  testWidgets(
+    'ModalBarrier covering a visible platform view prunes trailing content and skips clipped-out sibling platform views',
+    (WidgetTester tester) async {
+      enablePass(tester);
+      const barrier = Rect.fromLTWH(0, 0, 800, 600);
+      final GlobalKey trailingCounterKey = GlobalKey();
+      final controller = ScrollController(initialScrollOffset: 250);
+      addTearDown(controller.dispose);
+
+      await tester.pumpWidget(
+        Directionality(
+          textDirection: TextDirection.ltr,
+          child: Stack(
+            children: <Widget>[
+              _positionedClippedPlatformView(const Rect.fromLTWH(0, 0, 100, 100), 1),
+              Positioned(left: 0, top: 0, width: 300, height: 300, child: _platformView(2)),
+              const Positioned.fill(child: ModalBarrier(dismissible: false)),
+              _positionedScrolledPlatformView(
+                rect: const Rect.fromLTWH(400, 0, 200, 150),
+                viewId: 3,
+                controller: controller,
+                spacerHeight: 400,
+              ),
+              Positioned(
+                left: 50,
+                top: 50,
+                width: 100,
+                height: 100,
+                child: _VisitCounter(
+                  key: trailingCounterKey,
+                  child: const Listener(behavior: HitTestBehavior.opaque),
+                ),
+              ),
+            ],
+          ),
+        ),
+      );
+
+      final _RenderVisitCounter trailingCounter = tester.renderObject<_RenderVisitCounter>(
+        find.byKey(trailingCounterKey),
+      );
+      expect(_lastRegions(), <int, Set<Rect>>{
+        2: <Rect>{barrier},
+      });
+      expect(trailingCounter.visitChildrenCount, 0);
+
+      final Float64List? withoutEarlyStop = computeHitTestRegions(
+        RendererBinding.instance.renderViews.single,
+        enableEarlyStop: false,
+      );
+      expect(_lastPayload(), equals(withoutEarlyStop));
+      expect(trailingCounter.visitChildrenCount, 1);
+    },
+  );
+
+  testWidgets(
+    'platform view clip transitions from clipped-out to visible to clipped-out and unmount clear cached regions',
+    (WidgetTester tester) async {
+      enablePass(tester);
+      final attachedPayloads = <Float64List?>[];
+      debugAttachHitTestRegionsToSceneOverride = (ui.Scene scene, Float64List? regions) {
+        attachedPayloads.add(regions);
+      };
+      addTearDown(() => debugAttachHitTestRegionsToSceneOverride = null);
+
+      const overlay1 = Rect.fromLTWH(20, 20, 40, 40);
+      const overlay2 = Rect.fromLTWH(320, 20, 40, 40);
+      const unclippedOverlay = Rect.fromLTWH(210, 210, 50, 50);
+
+      Widget buildTree({
+        required bool withPersistentPv1,
+        required bool mounted,
+        required Offset offset,
+      }) {
+        return Directionality(
+          textDirection: TextDirection.ltr,
+          child: Stack(
+            children: <Widget>[
+              if (withPersistentPv1) ...<Widget>[
+                Positioned(left: 0, top: 0, width: 100, height: 100, child: _platformView(1)),
+                _opaqueTarget(overlay1),
+              ],
+              if (mounted)
+                _positionedClippedPlatformView(
+                  withPersistentPv1
+                      ? const Rect.fromLTWH(300, 0, 100, 100)
+                      : const Rect.fromLTWH(0, 0, 100, 100),
+                  withPersistentPv1 ? 2 : 1,
+                  offset: offset,
+                ),
+              _opaqueTarget(withPersistentPv1 ? overlay2 : overlay1),
+              if (!withPersistentPv1) _opaqueTarget(unclippedOverlay),
+            ],
+          ),
+        );
+      }
+
+      Future<void> pumpAndCapture(Widget widget) async {
+        attachedPayloads.clear();
+        await tester.pumpWidget(widget);
+      }
+
+      // 1. Starts clipped out: attached, but emits and attaches null.
+      await pumpAndCapture(
+        buildTree(withPersistentPv1: false, mounted: true, offset: const Offset(200, 200)),
+      );
+      final PipelineOwner viewOwner = RendererBinding.instance.renderViews.single.owner!;
+      expect(attachedPlatformViewsFor(viewOwner), hasLength(1));
+      expect(_lastPayload(), isNull);
+      expect(attachedPayloads, <Float64List?>[null]);
+
+      // 2. Transitions clipped-out -> visible: emits group 1 with overlay1.
+      await pumpAndCapture(buildTree(withPersistentPv1: false, mounted: true, offset: Offset.zero));
+      expect(_lastRegions(), <int, Set<Rect>>{
+        1: <Rect>{overlay1},
+      });
+      expect(attachedPayloads, <Float64List?>[_lastPayload()]);
+
+      // 3. Transitions visible -> clipped-out: clears cache and attaches null.
+      await pumpAndCapture(
+        buildTree(withPersistentPv1: false, mounted: true, offset: const Offset(200, 200)),
+      );
+      expect(attachedPlatformViewsFor(viewOwner), hasLength(1));
+      expect(_lastPayload(), isNull);
+      expect(attachedPayloads, <Float64List?>[null]);
+
+      // 4. Unmounts while clipped out: unregisters cleanly with no stale cache.
+      await pumpAndCapture(
+        buildTree(withPersistentPv1: false, mounted: false, offset: const Offset(200, 200)),
+      );
+      expect(attachedPlatformViewsFor(viewOwner), isEmpty);
+      expect(_lastPayload(), isNull);
+      expect(attachedPayloads, <Float64List?>[null]);
+
+      // Repeat with a persistent visible PV1 alongside a toggling PV2 so group
+      // and debug-verifier pairing stays synchronized across all transitions.
+      await pumpAndCapture(
+        buildTree(withPersistentPv1: true, mounted: true, offset: const Offset(200, 200)),
+      );
+      expect(_lastRegions(), <int, Set<Rect>>{
+        1: <Rect>{overlay1},
+      });
+
+      await pumpAndCapture(buildTree(withPersistentPv1: true, mounted: true, offset: Offset.zero));
+      expect(_lastRegions(), <int, Set<Rect>>{
+        1: <Rect>{overlay1},
+        2: <Rect>{overlay2},
+      });
+
+      await pumpAndCapture(
+        buildTree(withPersistentPv1: true, mounted: true, offset: const Offset(200, 200)),
+      );
+      expect(_lastRegions(), <int, Set<Rect>>{
+        1: <Rect>{overlay1},
+      });
+
+      await pumpAndCapture(
+        buildTree(withPersistentPv1: true, mounted: false, offset: const Offset(200, 200)),
+      );
+      expect(_lastRegions(), <int, Set<Rect>>{
+        1: <Rect>{overlay1},
+      });
+    },
+  );
+
   // The second call sees the flag that the first call turned on,
   // so only the first call's teardown may decide the final value.
   for (final (String name, void Function(WidgetTester) helper)
@@ -2346,6 +2558,40 @@ Widget _multiViewStack({
 
 Widget _positionedPlatformView(Widget child) =>
     _positioned(const Rect.fromLTWH(0, 0, 200, 200), child);
+
+Widget _positionedClippedPlatformView(
+  Rect rect,
+  int viewId, {
+  Offset offset = const Offset(200, 200),
+}) {
+  return Positioned.fromRect(
+    rect: rect,
+    child: ClipRect(
+      child: Transform.translate(offset: offset, child: _platformView(viewId)),
+    ),
+  );
+}
+
+Widget _positionedScrolledPlatformView({
+  required Rect rect,
+  required int viewId,
+  required ScrollController controller,
+  double viewHeight = 150,
+  double spacerHeight = 600,
+}) {
+  return Positioned.fromRect(
+    rect: rect,
+    child: SingleChildScrollView(
+      controller: controller,
+      child: Column(
+        children: <Widget>[
+          SizedBox(width: rect.width, height: viewHeight, child: _platformView(viewId)),
+          SizedBox(width: rect.width, height: spacerHeight),
+        ],
+      ),
+    ),
+  );
+}
 
 class _SceneHitTestRegionsRecorder {
   _SceneHitTestRegionsRecorder() {

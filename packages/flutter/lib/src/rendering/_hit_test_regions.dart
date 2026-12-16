@@ -380,16 +380,19 @@ typedef HitTestRegionVisitor = void Function(Rect localRect);
 
 /// The hit-test regions collected for a single [PlatformViewRenderBox].
 ///
-/// One group is created for every painted, non-empty, visible, non-transparent platform
-/// view encountered during the paint-order walk in [computeHitTestRegions].
+/// One group is created for every painted, visible, non-transparent platform
+/// view whose clipped `platformViewRect` is finite and non-empty during the
+/// paint-order walk in [computeHitTestRegions].
 ///
 /// * `viewId` is the [PlatformViewController.viewId] of the platform view, so
 ///   the engine can tell which platform view the regions sit on top of.
 /// * `platformViewRect` is the platform view's bounds in the root coordinate space,
 ///   intersected with any ancestor paint clip (but not ancestor [RenderBox]
 ///   hit-test bounds, since the browser still delivers pointer events to the
-///   visible DOM element). It is used to decide whether a render object
-///   painted later actually covers a platform view.
+///   visible DOM element). Always finite and non-empty (platform views whose
+///   clipped bounds are empty or non-finite do not create a group). It is used
+///   to decide whether a render object painted later actually covers a platform
+///   view.
 /// * `rects` are the regions, in the root coordinate space, of the render
 ///   boxes painted after this platform view (and before the next one) that
 ///   overlap a platform view and accept pointer events.
@@ -886,10 +889,13 @@ bool _isSimple2dScaleTranslate(Matrix4 transform) {
 bool debugIsSimple2dScaleTranslate(Matrix4 transform) => _isSimple2dScaleTranslate(transform);
 
 // Maps [localRect] by [transform] into the root coordinate space, using a fast
-// path when [isSimple] (from [_isSimple2dScaleTranslate]) is true and
-// [localRect] is finite.
+// path when [isSimple] (from [_isSimple2dScaleTranslate]) is true.
+//
+// Because [_isSimple2dScaleTranslate] guarantees positive finite scale factors
+// and finite translations, scaling and translating preserves both infinite and
+// NaN edges without producing `0.0 * infinity = NaN` off-diagonal terms.
 Rect _toGlobal(Rect localRect, Matrix4 transform, {required bool isSimple}) {
-  if (isSimple && localRect.isFinite) {
+  if (isSimple) {
     final Float64List s = transform.storage;
     final double sx = s[0];
     final double sy = s[5];
@@ -908,11 +914,14 @@ Rect _toGlobal(Rect localRect, Matrix4 transform, {required bool isSimple}) {
   return MatrixUtils.transformRect(transform, localRect);
 }
 
-// Maps [localRect] by [transform] into the root coordinate space, short-circuiting
-// empty local rects to [Rect.zero] before transforming so rotation does not
-// inflate a degenerate zero-area segment into a non-empty bounding box.
+// Maps [localRect] by [transform] into the root coordinate space,
+// short-circuiting empty or NaN local rects to [Rect.zero] before transforming
+// so rotation does not inflate a degenerate zero-area segment — or the finite
+// corners of a partially-NaN rect — into a non-empty bounding box.
 Rect _toGlobalOrZero(Rect localRect, Matrix4 transform, {required bool isSimple}) {
-  return localRect.isEmpty ? Rect.zero : _toGlobal(localRect, transform, isSimple: isSimple);
+  return localRect.isEmpty || localRect.hasNaN
+      ? Rect.zero
+      : _toGlobal(localRect, transform, isSimple: isSimple);
 }
 
 bool _isInterceptablePlatformView(PlatformViewRenderBox view) {
@@ -992,10 +1001,10 @@ bool _isInterceptablePlatformView(PlatformViewRenderBox view) {
 ///
 /// In one sentence: walk the render tree in paint order, tracking the
 /// accumulated paint transform and clips; every time a platform view is
-/// painted, start a new group for it, and every region in which a render
-/// box painted after that accepts pointer events is transformed and clipped,
-/// and, if it overlaps any platform view painted so far, added to the most
-/// recent group.
+/// painted with finite, non-empty clipped bounds, start a new group for it,
+/// and every region in which a render box painted after that accepts pointer
+/// events is transformed and clipped, and, if it overlaps any platform view
+/// painted so far, added to the most recent group.
 ///
 /// In more detail:
 ///
@@ -1023,7 +1032,8 @@ bool _isInterceptablePlatformView(PlatformViewRenderBox view) {
 ///     (except for the children of a [RenderViewportBase], which are clipped to
 ///     the viewport's bounds unless [RenderViewportBase.clipBehavior] is
 ///     [Clip.none]), which clips both platform views and claimed Flutter
-///     rectangles.
+///     rectangles. A platform view whose clipped bounds are empty or
+///     non-finite emits no group and does not affect coverage checks.
 ///   * A hit-test clip accumulated from each ancestor [RenderBox]'s bounds,
 ///     matching [RenderBox.hitTest]'s `size.contains(position)` check. This
 ///     clips claimed Flutter rectangles (so content overflowing a non-clipping
@@ -1105,9 +1115,11 @@ bool _isInterceptablePlatformView(PlatformViewRenderBox view) {
 ///   back to an unpruned walk.
 /// * Platform views that are not registered with [root]'s [PipelineOwner] when
 ///   attached (such as [PlatformViewHitTestBehavior.transparent] platform
-///   views), whose [PlatformViewRenderBox.hitTestSelf] returns false, or which
-///   are marked invisible (`isVisible: false`) on the web, do not receive
-///   pointer events, so they are skipped and do not start a group.
+///   views), whose [PlatformViewRenderBox.hitTestSelf] returns false, which are
+///   marked invisible (`isVisible: false`) on the web, or whose transformed
+///   bounds (after intersecting with the accumulated paint clip) are empty or
+///   non-finite, do not receive pointer events, so they are skipped and do not
+///   start a group or affect coverage checks.
 /// * Platform views themselves are leaves of the walk; their children (if any)
 ///   are not visited, registered hit-test region hooks on them are ignored, and
 ///   they do not claim regions.
@@ -1131,8 +1143,9 @@ bool _isInterceptablePlatformView(PlatformViewRenderBox view) {
 /// A group with `rectCount == 0` means the platform view is present but no
 /// Flutter content claims pointer events on top of it.
 ///
-/// Returns `null` if no painted, visible, non-transparent [PlatformViewRenderBox]
-/// with a non-empty size is encountered during the walk.
+/// Returns `null` if no painted, visible, non-transparent
+/// [PlatformViewRenderBox] with finite, non-empty paint-clipped bounds is
+/// encountered during the walk.
 @internal
 Float64List? computeHitTestRegions(
   RenderObject root, {
@@ -1204,9 +1217,8 @@ Float64List? computeHitTestRegions(
     assert(rect.isFinite && !rect.isEmpty);
     for (var i = 0; i < groups.length; i++) {
       final Rect platformViewRect = groups[i].platformViewRect;
-      if (platformViewRect.isFinite &&
-          !platformViewRect.isEmpty &&
-          rect.overlaps(platformViewRect)) {
+      assert(platformViewRect.isFinite && !platformViewRect.isEmpty);
+      if (rect.overlaps(platformViewRect)) {
         return true;
       }
     }
@@ -1215,8 +1227,9 @@ Float64List? computeHitTestRegions(
 
   // Non-finite clips (such as single-axis infinite clips or clips whose scaled
   // edge overflows to infinity) must not prune subtrees because intersecting
-  // them with a finite child rect can still overlap a platform view. NaN clips
-  // fall through conservatively and drop child claims individually.
+  // them with a finite child rect can still overlap a platform view.
+  // Transform-induced NaN clips fall through conservatively and drop child
+  // claims or platform views individually.
   bool clipMissesAllPlatformViews(Rect clip) {
     return clip.isEmpty || (clip.isFinite && !overlapsAnyPlatformView(clip));
   }
@@ -1231,8 +1244,9 @@ Float64List? computeHitTestRegions(
   // True when [node] cannot add a claimed region in the current group
   // (including while [groups.isEmpty], so platform-view-free subtrees before
   // the first painted group — or after zero-size, unpainted (`Opacity(0.0)`),
-  // or singular/non-finite-transform platform views — are skipped) and no
-  // platform view remains in [node]'s subtree.
+  // paint-clipped-out/non-finite-clipped, or singular/non-finite-transform
+  // platform views — are skipped) and no platform view remains in [node]'s
+  // subtree.
   bool canPruneSubtree(
     RenderObject node, {
     required bool canClaim,
@@ -1355,9 +1369,8 @@ Float64List? computeHitTestRegions(
       var coversAll = true;
       for (var i = 0; i < groups.length; i++) {
         final Rect platformViewRect = groups[i].platformViewRect;
-        if (platformViewRect.isFinite &&
-            !platformViewRect.isEmpty &&
-            !_rectContains(claimedRect, platformViewRect)) {
+        assert(platformViewRect.isFinite && !platformViewRect.isEmpty);
+        if (!_rectContains(claimedRect, platformViewRect)) {
           coversAll = false;
           break;
         }
@@ -1432,15 +1445,18 @@ Float64List? computeHitTestRegions(
       return;
     }
 
-    // A painted, visible, non-transparent platform view starts a new group.
-    // Everything visited after this point paints on top of it. Unpainted
-    // platform views (such as those inside Opacity(0.0) or a hidden Visibility
-    // with maintainSize: true) and platform views that do not hit-test
-    // themselves (such as PlatformViewHitTestBehavior.transparent views) do not
-    // receive pointer events, while invisible (`isVisible: false`) web platform
-    // views cooperate with Flutter rather than swallowing pointer events; all are
-    // skipped. Platform views are strictly leaves of the walk, so handle them
-    // before looking up or invoking any hooks.
+    // A painted, visible, non-transparent platform view with finite, non-empty
+    // paint-clipped bounds starts a new group. Everything visited after this
+    // point paints on top of it. Unpainted platform views (such as those inside
+    // Opacity(0.0) or a hidden Visibility with maintainSize: true), platform
+    // views whose paint-clipped bounds are empty or non-finite, and platform
+    // views that do not hit-test themselves (such as
+    // PlatformViewHitTestBehavior.transparent views) do not receive pointer
+    // events, while invisible (`isVisible: false`) web platform views cooperate
+    // with Flutter rather than swallowing pointer events; all are skipped
+    // without emitting a group or resetting coverage checks. Platform views are
+    // strictly leaves of the walk, so handle them before looking up or invoking
+    // any hooks.
     //
     // Only [paintClip] applies to platform views, not [hitClip]: a platform
     // view overflowing a non-clipping RenderBox ancestor (such as an
@@ -1454,8 +1470,10 @@ Float64List? computeHitTestRegions(
           !_isInterceptablePlatformView(box)) {
         return;
       }
-      // Count before the [isPainted] check because unpainted views (e.g. under
-      // Opacity(0.0)) remain registered in [attachedPlatformViews].
+      // Count before the [isPainted], size, and clipped-rect checks because
+      // unpainted, empty-sized, and paint-clipped-out views remain registered
+      // in [attachedPlatformViews] and must still count toward
+      // [allPlatformViewsVisited].
       if (attachedPlatformViews != null) {
         visitedVisiblePlatformViews += 1;
         assert(
@@ -1476,6 +1494,9 @@ Float64List? computeHitTestRegions(
           return;
         }
         final Rect platformViewRect = _intersectClip(paintClip, globalRect);
+        if (!platformViewRect.isFinite || platformViewRect.isEmpty) {
+          return;
+        }
         groups.add((
           viewId: box.controller.viewId,
           platformViewRect: platformViewRect,
@@ -2636,9 +2657,8 @@ class _DebugHitTestRegionVerifier {
         }
         for (var platformViewIndex = 0; platformViewIndex <= groupIndex; platformViewIndex++) {
           final Rect platformViewRect = groups[platformViewIndex].platformViewRect;
-          if (!platformViewRect.isFinite ||
-              platformViewRect.isEmpty ||
-              !rect.overlaps(platformViewRect)) {
+          assert(platformViewRect.isFinite && !platformViewRect.isEmpty);
+          if (!rect.overlaps(platformViewRect)) {
             continue;
           }
           final Rect overlap = rect.intersect(platformViewRect);
@@ -2684,9 +2704,7 @@ class _DebugHitTestRegionVerifier {
   void _checkUnderClaims() {
     for (var platformViewIndex = 0; platformViewIndex < groups.length; platformViewIndex++) {
       final Rect platformViewRect = groups[platformViewIndex].platformViewRect;
-      if (!platformViewRect.isFinite || platformViewRect.isEmpty) {
-        continue;
-      }
+      assert(platformViewRect.isFinite && !platformViewRect.isEmpty);
       for (var gy = 0; gy < _gridDivisions; gy++) {
         final double y =
             platformViewRect.top + platformViewRect.height * ((gy + 0.5) / _gridDivisions);
