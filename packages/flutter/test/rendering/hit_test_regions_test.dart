@@ -63,10 +63,7 @@ RenderBox _translatedClipRect(
   RenderBox child, {
   Clip clipBehavior = Clip.hardEdge,
 }) {
-  return RenderClipRect(
-    clipBehavior: clipBehavior,
-    child: RenderTransform(transform: Matrix4.translationValues(dx, dy, 0), child: child),
-  );
+  return RenderClipRect(clipBehavior: clipBehavior, child: _translated(dx, dy, child));
 }
 
 RenderBox _clippedAway(RenderBox child) => _translatedClipRect(200, 200, child);
@@ -764,13 +761,59 @@ class _CountingHitTestCallsBox extends RenderProxyBox {
   }
 }
 
-ViewConfiguration _viewConfiguration({double devicePixelRatio = 1.0}) {
-  final logical = BoxConstraints.tight(const Size(800.0, 600.0));
+/// A non-clipping [RenderStack] that hit-tests its children outside its own
+/// bounds and registers that via [registerHitTestRegionOutsideBoundsFilter],
+/// so off-screen child claims are tested against [RenderView] physical bounds
+/// rather than clipped by [RenderStack]'s paint clip or hit bounds.
+class _OutsideBoundsStack extends RenderStack {
+  _OutsideBoundsStack(List<RenderBox> children)
+    : super(textDirection: TextDirection.ltr, clipBehavior: Clip.none, children: children) {
+    registerHitTestRegionOutsideBoundsFilter(this, () => true);
+  }
+
+  @override
+  bool hitTest(BoxHitTestResult result, {required Offset position}) {
+    if (hitTestChildren(result, position: position)) {
+      result.add(BoxHitTestEntry(this, position));
+      return true;
+    }
+    return false;
+  }
+}
+
+ViewConfiguration _viewConfiguration({
+  double devicePixelRatio = 1.0,
+  Size size = const Size(800.0, 600.0),
+}) {
+  final logical = BoxConstraints.tight(size);
   return ViewConfiguration(
     logicalConstraints: logical,
     physicalConstraints: logical * devicePixelRatio,
     devicePixelRatio: devicePixelRatio,
   );
+}
+
+class _FixedPhysicalSizeViewConfiguration extends ViewConfiguration {
+  const _FixedPhysicalSizeViewConfiguration({
+    required this.physicalSize,
+    required super.logicalConstraints,
+    required super.physicalConstraints,
+  });
+
+  final Size physicalSize;
+
+  @override
+  Size toPhysicalSize(Size logicalSize) => physicalSize;
+
+  @override
+  bool operator ==(Object other) {
+    return other is _FixedPhysicalSizeViewConfiguration &&
+        super == other &&
+        other.physicalSize == physicalSize;
+  }
+
+  @override
+  int get hashCode => Object.hash(super.hashCode, physicalSize);
 }
 
 class _CustomMatrixViewConfiguration extends ViewConfiguration {
@@ -790,16 +833,21 @@ class _CustomMatrixViewConfiguration extends ViewConfiguration {
 }
 
 class _FakeFlutterView extends Fake implements ui.FlutterView {
-  _FakeFlutterView({required this.viewId, this.onRender});
+  _FakeFlutterView({
+    required this.viewId,
+    this.onRender,
+    this.devicePixelRatio = 1.0,
+    this.physicalSize = const Size(800, 600),
+  });
 
   @override
   final int viewId;
   @override
   ui.PlatformDispatcher get platformDispatcher => ui.PlatformDispatcher.instance;
   @override
-  double get devicePixelRatio => 1.0;
+  double devicePixelRatio;
   @override
-  Size get physicalSize => const Size(800, 600);
+  Size physicalSize;
   @override
   ui.ViewConstraints get physicalConstraints => ui.ViewConstraints.tight(physicalSize);
   @override
@@ -957,12 +1005,15 @@ void main() {
     bool registerWithBinding = false,
     VoidCallback? onNeedVisualUpdate,
     void Function(ui.Scene scene)? onRender,
+    ViewConfiguration? configuration,
+    _FakeFlutterView? fakeView,
   }) {
+    assert(fakeView == null || onRender == null);
     final owner = PipelineOwner(onNeedVisualUpdate: onNeedVisualUpdate);
     parent?.adoptChild(owner);
     final view = RenderView(
-      configuration: _viewConfiguration(),
-      view: _FakeFlutterView(viewId: nextFakeViewId++, onRender: onRender),
+      configuration: configuration ?? _viewConfiguration(),
+      view: fakeView ?? _FakeFlutterView(viewId: nextFakeViewId++, onRender: onRender),
     );
     owner.rootNode = view;
     if (registerWithBinding) {
@@ -1591,6 +1642,124 @@ void main() {
       // Removing the platform view attaches null before _view.render runs.
       ((owner.rootNode! as RenderView).child! as RenderStack).remove(pv);
       expectSingleAttachBeforeRender(isNull);
+    });
+
+    test('resizing RenderView across visible, partial, off-screen, and empty bounds and multi-view '
+        'bounds update cached and scene-attached regions', () {
+      final attachedByScene = Map<ui.Scene, Float64List?>.identity();
+      debugAttachHitTestRegionsToSceneOverride = (ui.Scene scene, Float64List? regions) {
+        attachedByScene[scene] = regions;
+      };
+      addTearDown(() => debugAttachHitTestRegionsToSceneOverride = null);
+
+      const overlayA = Rect.fromLTWH(510, 120, 30, 30);
+      const overlayB = Rect.fromLTWH(560, 120, 30, 30);
+      final countingRoot = _CountingVisitChildrenBox(
+        child: _OutsideBoundsStack(<RenderBox>[
+          _at(const Rect.fromLTWH(500, 100, 100, 100), _platformView(1)),
+          _at(overlayA, _hitTarget()),
+          _at(overlayB, _hitTarget()),
+        ]),
+      );
+      Float64List? lastRenderedRegions;
+      final PipelineOwner owner = createViewOwner(
+        countingRoot,
+        configuration: _viewConfiguration(devicePixelRatio: 2.0),
+        onRender: (ui.Scene scene) => lastRenderedRegions = attachedByScene.remove(scene),
+      );
+      final view = owner.rootNode! as RenderView;
+      final Float64List bothExpected = _payload(<int, List<Rect>>{
+        1: const <Rect>[overlayA, overlayB],
+      }, scale: 2.0);
+      final Float64List partialExpected = _payload(<int, List<Rect>>{
+        1: const <Rect>[overlayA],
+      }, scale: 2.0);
+
+      void resizeAndExpect(Size size, Float64List? expected, {bool expectNoWalk = false}) {
+        view.configuration = _viewConfiguration(devicePixelRatio: 2.0, size: size);
+        countingRoot.visitChildrenCount = 0;
+        compositeOwner(owner);
+        expect(debugLastHitTestRegionsFor(owner), expected, reason: 'size=$size');
+        expect(lastRenderedRegions, expected, reason: 'size=$size');
+        expect(
+          computeHitTestRegions(view, enableEarlyStop: false),
+          expected,
+          reason: 'parity size=$size',
+        );
+        if (expectNoWalk) {
+          expect(countingRoot.visitChildrenCount, 0, reason: 'size=$size');
+        }
+      }
+
+      resizeAndExpect(const Size(800, 600), bothExpected);
+      resizeAndExpect(const Size(550, 600), partialExpected);
+      resizeAndExpect(const Size(400, 600), null);
+      expect(attachedPlatformViewsFor(owner), hasLength(1));
+      resizeAndExpect(Size.zero, null, expectNoWalk: true);
+      resizeAndExpect(const Size(800, 600), bothExpected);
+
+      final Float64List restored = debugLastHitTestRegionsFor(owner)!;
+      compositeOwner(owner);
+      expect(identical(debugLastHitTestRegionsFor(owner), restored), isTrue);
+      expect(identical(lastRenderedRegions, restored), isTrue);
+
+      // Multi-view: distinct physical sizes and DPRs clip identically-placed PVs independently.
+      const multiOverlay = Rect.fromLTWH(310, 110, 40, 40);
+      Float64List? view1Attached;
+      Float64List? view2Attached;
+      final fakeView1 = _FakeFlutterView(
+        viewId: nextFakeViewId++,
+        devicePixelRatio: 1.5,
+        physicalSize: const Size(1200, 900),
+        onRender: (ui.Scene scene) => view1Attached = attachedByScene.remove(scene),
+      );
+      final fakeView2 = _FakeFlutterView(
+        viewId: nextFakeViewId++,
+        devicePixelRatio: 2.0,
+        physicalSize: const Size(500, 600),
+        onRender: (ui.Scene scene) => view2Attached = attachedByScene.remove(scene),
+      );
+      _OutsideBoundsStack buildMultiViewStack(int viewId) => _OutsideBoundsStack(<RenderBox>[
+        _at(const Rect.fromLTWH(300, 100, 100, 100), _platformView(viewId)),
+        _at(multiOverlay, _hitTarget()),
+      ]);
+      final view1Counter = _CountingVisitChildrenBox(child: buildMultiViewStack(2));
+      final PipelineOwner owner1 = createViewOwner(
+        view1Counter,
+        parent: binding.rootPipelineOwner,
+        registerWithBinding: true,
+        fakeView: fakeView1,
+      );
+      final PipelineOwner owner2 = createViewOwner(
+        buildMultiViewStack(3),
+        parent: binding.rootPipelineOwner,
+        registerWithBinding: true,
+        fakeView: fakeView2,
+      );
+
+      binding.pumpCompleteFrame();
+      final Float64List expectedView1 = _payload(<int, List<Rect>>{
+        2: const <Rect>[multiOverlay],
+      }, scale: 1.5);
+      expect(debugLastHitTestRegionsFor(owner1), expectedView1);
+      expect(view1Attached, expectedView1);
+      expect(debugLastHitTestRegionsFor(owner2), isNull);
+      expect(view2Attached, isNull);
+
+      fakeView1.physicalSize = Size.zero;
+      fakeView2.physicalSize = const Size(700, 600);
+      binding.handleMetricsChanged();
+      view1Counter.visitChildrenCount = 0;
+      binding.pumpCompleteFrame();
+
+      final Float64List expectedView2 = _payload(<int, List<Rect>>{
+        3: const <Rect>[multiOverlay],
+      }, scale: 2.0);
+      expect(debugLastHitTestRegionsFor(owner1), isNull);
+      expect(view1Attached, isNull);
+      expect(view1Counter.visitChildrenCount, 0);
+      expect(debugLastHitTestRegionsFor(owner2), expectedView2);
+      expect(view2Attached, expectedView2);
     });
 
     test('debugLastHitTestRegionsFor traverses child owners even when parent has a rootNode, and clears when dropped', () {
@@ -2733,6 +2902,568 @@ void main() {
         expectRegionsWithParity(root, expectedKept, reason: testCase.description);
       }
     });
+
+    test('platform views outside RenderView physical bounds emit no group and attract no off-screen claims', () {
+      final cases =
+          <({String description, double dpr, RenderBox Function() pv, RenderBox Function() claim})>[
+            (
+              description: 'translated right of view with transformed claimer at 1x DPR',
+              dpr: 1.0,
+              pv: () =>
+                  _at(const Rect.fromLTWH(0, 50, 100, 100), _translated(850, 0, _platformView(1))),
+              claim: () =>
+                  _at(const Rect.fromLTWH(0, 60, 80, 80), _translated(860, 0, _hitTarget())),
+            ),
+            (
+              description: 'right edge-touching with region claimer at 2x DPR',
+              dpr: 2.0,
+              pv: () =>
+                  _at(const Rect.fromLTWH(0, 50, 100, 100), _translated(800, 0, _platformView(1))),
+              claim: () => _at(
+                const Rect.fromLTWH(0, 0, 100, 100),
+                _RegionHitTestBox(const <Rect>[Rect.fromLTWH(810, 60, 80, 80)]),
+              ),
+            ),
+            (
+              description: 'left edge-touching via RenderTransform at 1x DPR',
+              dpr: 1.0,
+              pv: () =>
+                  _at(const Rect.fromLTWH(0, 50, 100, 100), _translated(-100, 0, _platformView(1))),
+              claim: () => _at(
+                const Rect.fromLTWH(0, 0, 100, 100),
+                _RegionHitTestBox(const <Rect>[Rect.fromLTWH(-90, 60, 80, 80)]),
+              ),
+            ),
+            (
+              description: 'above view edge-touching positioned outside unclipped stack',
+              dpr: 1.0,
+              pv: () => _at(const Rect.fromLTWH(50, -100, 100, 100), _platformView(1)),
+              claim: () => _at(const Rect.fromLTWH(60, -90, 80, 80), _hitTarget()),
+            ),
+            (
+              description: 'below view positioned outside unclipped stack at 2x DPR',
+              dpr: 2.0,
+              pv: () => _at(const Rect.fromLTWH(50, 650, 100, 100), _platformView(1)),
+              claim: () => _at(const Rect.fromLTWH(60, 660, 80, 80), _hitTarget()),
+            ),
+          ];
+
+      for (final testCase in cases) {
+        binding.renderView.configuration = _viewConfiguration(devicePixelRatio: testCase.dpr);
+        final root = _OutsideBoundsStack(<RenderBox>[testCase.pv(), testCase.claim()]);
+        expectRegionsWithParity(root, null, reason: testCase.description);
+        expect(
+          attachedPlatformViewsFor(binding.rootPipelineOwner),
+          hasLength(1),
+          reason: testCase.description,
+        );
+      }
+
+      // A non-RenderView RenderBox root keeps viewBounds null so off-screen
+      // platform views are not clipped.
+      binding.renderView.configuration = _viewConfiguration();
+      const offScreenClaim = Rect.fromLTWH(860, 60, 80, 80);
+      final unclippedBoxRoot = _OutsideBoundsStack(<RenderBox>[
+        _at(const Rect.fromLTWH(0, 50, 100, 100), _translated(850, 0, _platformView(1))),
+        _at(const Rect.fromLTWH(0, 0, 100, 100), _RegionHitTestBox(const <Rect>[offScreenClaim])),
+      ]);
+      expectRegionsWithParity(unclippedBoxRoot, null);
+      final Float64List expectedUnclipped = _payload(<int, List<Rect>>{
+        1: const <Rect>[offScreenClaim],
+      });
+      expect(computeHitTestRegions(unclippedBoxRoot), expectedUnclipped);
+      expect(computeHitTestRegions(unclippedBoxRoot, enableEarlyStop: false), expectedUnclipped);
+    });
+
+    test('platform views partially outside RenderView physical bounds clip claims and barrier '
+        'coverage to visible bounds at 0.5x, 1x, and 2x DPR', () {
+      const inViewPositive = Rect.fromLTWH(720, 520, 60, 40);
+      const inViewNegative = Rect.fromLTWH(20, 20, 60, 40);
+      const fullViewBarrier = Rect.fromLTWH(0, 0, 800, 600);
+
+      for (final dpr in const <double>[0.5, 1.0, 2.0]) {
+        binding.renderView.configuration = _viewConfiguration(devicePixelRatio: dpr);
+
+        // PV1 at logical (700, 500)-(900, 700) maps to physical (1400, 1000)-(1800, 1400)
+        // at 2x DPR, strictly past logical 800x600 so using logical size would drop it.
+        final claimsRoot = _OutsideBoundsStack(<RenderBox>[
+          _at(const Rect.fromLTWH(0, 0, 200, 200), _translated(700, 500, _platformView(1))),
+          _at(inViewPositive, _hitTarget()),
+          _at(const Rect.fromLTWH(0, 0, 60, 60), _translated(820, 520, _hitTarget())),
+          _at(
+            const Rect.fromLTWH(0, 0, 100, 100),
+            _RegionHitTestBox(const <Rect>[Rect.fromLTWH(720, 620, 60, 60)]),
+          ),
+          _at(const Rect.fromLTWH(0, 0, 150, 150), _translated(-50, -50, _platformView(2))),
+          _at(inViewNegative, _hitTarget()),
+          _at(
+            const Rect.fromLTWH(0, 0, 100, 100),
+            _RegionHitTestBox(const <Rect>[Rect.fromLTWH(-40, -40, 30, 30)]),
+          ),
+        ]);
+        expectRegionsWithParity(
+          claimsRoot,
+          _payload(<int, List<Rect>>{
+            1: const <Rect>[inViewPositive],
+            2: const <Rect>[inViewNegative],
+          }, scale: dpr),
+          byteIdentical: true,
+          reason: 'claims at dpr=$dpr',
+        );
+
+        // A view-sized barrier fully covers both partially off-screen platform
+        // views' visible rects and triggers currentGroupFullyCovered early exit.
+        final trailingInView = _CountingVisitChildrenBox(child: _hitTarget());
+        final trailingOffScreen = _CountingVisitChildrenBox(
+          child: _translated(820, 520, _hitTarget()),
+        );
+        final barrierRoot = _OutsideBoundsStack(<RenderBox>[
+          _at(const Rect.fromLTWH(0, 0, 200, 200), _translated(700, 500, _platformView(1))),
+          _at(const Rect.fromLTWH(0, 0, 150, 150), _translated(-50, -50, _platformView(2))),
+          _at(fullViewBarrier, _hitTarget()),
+          _at(inViewPositive, trailingInView),
+          _at(const Rect.fromLTWH(0, 0, 60, 60), trailingOffScreen),
+        ]);
+        layout(barrierRoot, phase: EnginePhase.composite);
+        _expectPrunedRegions(
+          binding.renderView,
+          _payload(<int, List<Rect>>{
+            1: const <Rect>[],
+            2: const <Rect>[fullViewBarrier],
+          }, scale: dpr),
+          pruned: <_CountingVisitChildrenBox>[trailingInView, trailingOffScreen],
+          byteIdentical: true,
+          reason: 'barrier early exit at dpr=$dpr',
+        );
+      }
+    });
+
+    test('platform views overflowing Stack(Clip.none) and OverflowBox stay unclipped by hit bounds '
+        'inside RenderView while clipping overflow past view bounds', () {
+      const overStackInViewOverflow = Rect.fromLTWH(720, 40, 60, 60);
+      const overOverflowBoxInViewOverflow = Rect.fromLTWH(720, 220, 60, 60);
+      const overHardClippedVisible = Rect.fromLTWH(620, 380, 60, 60);
+
+      for (final dpr in const <double>[1.0, 2.0]) {
+        binding.renderView.configuration = _viewConfiguration(devicePixelRatio: dpr);
+        final root = _OutsideBoundsStack(<RenderBox>[
+          // Non-clipping Stack at (600, 20)-(700, 120): PV1 spans (600, 20)-(900, 120),
+          // clipped only to RenderView's right edge x = 800, not the inner stack's x = 700.
+          _at(
+            const Rect.fromLTWH(600, 20, 100, 100),
+            _stack(<RenderBox>[
+              _at(const Rect.fromLTWH(0, 0, 300, 100), _platformView(1)),
+            ], clipBehavior: Clip.none),
+          ),
+          _at(overStackInViewOverflow, _hitTarget()),
+          _at(const Rect.fromLTWH(820, 40, 60, 60), _hitTarget()),
+          // OverflowBox at (600, 200)-(700, 300): PV2 spans (600, 200)-(900, 300),
+          // clipped only to RenderView's right edge x = 800, not OverflowBox's x = 700.
+          _at(const Rect.fromLTWH(600, 200, 100, 100), _overflowBox(300, 100, _platformView(2))),
+          _at(overOverflowBoxInViewOverflow, _hitTarget()),
+          _at(const Rect.fromLTWH(820, 220, 60, 60), _hitTarget()),
+          // Hard-clipped Stack at (600, 360)-(700, 460): paint clip still applies at x = 700.
+          _at(
+            const Rect.fromLTWH(600, 360, 100, 100),
+            _stack(<RenderBox>[_at(const Rect.fromLTWH(0, 0, 300, 100), _platformView(3))]),
+          ),
+          _at(overHardClippedVisible, _hitTarget()),
+          _at(const Rect.fromLTWH(720, 380, 60, 60), _hitTarget()),
+        ]);
+        expectRegionsWithParity(
+          root,
+          _payload(<int, List<Rect>>{
+            1: const <Rect>[overStackInViewOverflow],
+            2: const <Rect>[overOverflowBoxInViewOverflow],
+            3: const <Rect>[overHardClippedVisible],
+          }, scale: dpr),
+          byteIdentical: true,
+          reason: 'dpr=$dpr',
+        );
+      }
+    });
+
+    test('empty or non-finite RenderView returns null immediately without walking, while '
+        'unconfigured RenderView does not throw', () {
+      final attachedPayloads = <Float64List?>[];
+      debugAttachHitTestRegionsToSceneOverride = (ui.Scene scene, Float64List? regions) {
+        attachedPayloads.add(regions);
+      };
+      addTearDown(() => debugAttachHitTestRegionsToSceneOverride = null);
+
+      final countingRoot = _CountingVisitChildrenBox(
+        child: _overflowBox(
+          200,
+          200,
+          _stack(<RenderBox>[
+            _at(const Rect.fromLTWH(0, 0, 200, 200), _platformView(1)),
+            _at(const Rect.fromLTWH(20, 20, 60, 40), _hitTarget()),
+          ]),
+        ),
+      );
+      final PipelineOwner owner = createViewOwner(countingRoot, onRender: (_) {});
+      final view = owner.rootNode! as RenderView;
+      final tightLogical = BoxConstraints.tight(const Size(800, 600));
+      ViewConfiguration fixedPhysical(Size physicalSize) => _FixedPhysicalSizeViewConfiguration(
+        physicalSize: physicalSize,
+        logicalConstraints: tightLogical,
+        physicalConstraints: tightLogical,
+      );
+
+      final emptyOrNonFiniteConfigs = <({String description, ViewConfiguration config})>[
+        (description: 'Size.zero at 1x DPR', config: _viewConfiguration(size: Size.zero)),
+        (
+          description: 'Size.zero at 2x DPR',
+          config: _viewConfiguration(devicePixelRatio: 2.0, size: Size.zero),
+        ),
+        (description: 'zero width', config: _viewConfiguration(size: const Size(0, 600))),
+        (description: 'zero height', config: _viewConfiguration(size: const Size(800, 0))),
+        (
+          description: 'non-empty logical size constrained to zero physical size',
+          config: ViewConfiguration(
+            logicalConstraints: tightLogical,
+            physicalConstraints: BoxConstraints.tight(Size.zero),
+          ),
+        ),
+        (description: 'Size.infinite', config: fixedPhysical(Size.infinite)),
+        (description: 'infinite width', config: fixedPhysical(const Size(double.infinity, 600))),
+        (description: 'infinite height', config: fixedPhysical(const Size(800, double.infinity))),
+        (description: 'NaN width', config: fixedPhysical(const Size(double.nan, 600))),
+        (description: 'NaN height', config: fixedPhysical(const Size(800, double.nan))),
+        (description: 'negative width', config: fixedPhysical(const Size(-100, 600))),
+        (description: 'negative height', config: fixedPhysical(const Size(800, -100))),
+      ];
+
+      for (final testCase in emptyOrNonFiniteConfigs) {
+        view.configuration = _viewConfiguration();
+        compositeOwner(owner);
+        expect(attachedPlatformViewsFor(owner), hasLength(1), reason: testCase.description);
+        expect(debugLastHitTestRegionsFor(owner), isNotNull, reason: testCase.description);
+
+        attachedPayloads.clear();
+        view.configuration = testCase.config;
+        countingRoot.visitChildrenCount = 0;
+        compositeOwner(owner);
+        expect(debugLastHitTestRegionsFor(owner), isNull, reason: testCase.description);
+        expect(attachedPayloads, <Float64List?>[null], reason: testCase.description);
+        expect(countingRoot.visitChildrenCount, 0, reason: testCase.description);
+        expect(computeHitTestRegions(view), isNull, reason: testCase.description);
+        expect(countingRoot.visitChildrenCount, 0, reason: testCase.description);
+        expect(
+          computeHitTestRegions(view, enableEarlyStop: false),
+          isNull,
+          reason: testCase.description,
+        );
+        expect(countingRoot.visitChildrenCount, 0, reason: testCase.description);
+      }
+
+      final unconfiguredView = RenderView(view: binding.platformDispatcher.views.single);
+      addTearDown(unconfiguredView.dispose);
+      expect(unconfiguredView.hasConfiguration, isFalse);
+      expect(computeHitTestRegions(unconfiguredView), isNull);
+      expect(computeHitTestRegions(unconfiguredView, enableEarlyStop: false), isNull);
+    });
+
+    test('fractional-DPR, physical-constrained, and ViewConfiguration.fromView RenderView bounds '
+        'clip platform views without 1-ULP overshoot', () {
+      final tightLogical = BoxConstraints.tight(const Size(800, 600));
+      // Table of fractional DPR (<1 and >1 with non-integer physical width) and clamped
+      // physicalConstraints cases verifying toPhysicalSize(root.size) drives clipping.
+      final configCases =
+          <
+            ({
+              String description,
+              ViewConfiguration config,
+              RenderBox Function() build,
+              Float64List? expected,
+            })
+          >[
+            (
+              description:
+                  '0.5x DPR off-screen PV whose physical rect falls inside unscaled 800x600 but '
+                  'outside physical 400x300',
+              config: _viewConfiguration(devicePixelRatio: 0.5),
+              build: () => _OutsideBoundsStack(<RenderBox>[
+                _at(const Rect.fromLTWH(0, 50, 100, 100), _translated(900, 0, _platformView(1))),
+                _at(const Rect.fromLTWH(0, 60, 40, 40), _translated(910, 0, _hitTarget())),
+              ]),
+              expected: null,
+            ),
+            (
+              description: '1.5x DPR odd logical 333x200 -> 499.5x300.0 physical',
+              config: _viewConfiguration(devicePixelRatio: 1.5, size: const Size(333, 200)),
+              build: () => _OutsideBoundsStack(<RenderBox>[
+                _at(const Rect.fromLTWH(300, 100, 100, 100), _platformView(1)),
+                _at(const Rect.fromLTWH(310, 110, 20, 40), _hitTarget()),
+                _at(const Rect.fromLTWH(334, 110, 40, 40), _hitTarget()),
+              ]),
+              expected: _payload(<int, List<Rect>>{
+                1: const <Rect>[Rect.fromLTWH(310, 110, 20, 40)],
+              }, scale: 1.5),
+            ),
+            (
+              description:
+                  'clamped physicalConstraints drops PV inside size*dpr but outside physical',
+              config: ViewConfiguration(
+                logicalConstraints: tightLogical,
+                physicalConstraints: BoxConstraints.tight(const Size(400, 300)),
+              ),
+              build: () => _OutsideBoundsStack(<RenderBox>[
+                _at(const Rect.fromLTWH(450, 50, 100, 100), _platformView(1)),
+                _at(const Rect.fromLTWH(460, 60, 40, 40), _hitTarget()),
+              ]),
+              expected: null,
+            ),
+            (
+              description: 'clamped physicalConstraints clips partially visible PV',
+              config: ViewConfiguration(
+                logicalConstraints: tightLogical,
+                physicalConstraints: BoxConstraints.tight(const Size(400, 300)),
+              ),
+              build: () => _OutsideBoundsStack(<RenderBox>[
+                _at(const Rect.fromLTWH(350, 50, 100, 100), _platformView(1)),
+                _at(const Rect.fromLTWH(360, 60, 30, 30), _hitTarget()),
+                _at(const Rect.fromLTWH(410, 60, 30, 30), _hitTarget()),
+              ]),
+              expected: _payload(<int, List<Rect>>{
+                1: const <Rect>[Rect.fromLTWH(360, 60, 30, 30)],
+              }),
+            ),
+          ];
+      for (final testCase in configCases) {
+        binding.renderView.configuration = testCase.config;
+        expectRegionsWithParity(
+          testCase.build(),
+          testCase.expected,
+          byteIdentical: true,
+          reason: testCase.description,
+        );
+      }
+
+      // View-sized barrier at fractional 499.5x300.0 physical bounds triggers early exit.
+      binding.renderView.configuration = _viewConfiguration(
+        devicePixelRatio: 1.5,
+        size: const Size(333, 200),
+      );
+      final fracTrailing = _CountingVisitChildrenBox(child: _hitTarget());
+      const fracBarrier = Rect.fromLTWH(0, 0, 333, 200);
+      layout(
+        _OutsideBoundsStack(<RenderBox>[
+          _at(const Rect.fromLTWH(300, 100, 100, 100), _platformView(1)),
+          _at(fracBarrier, _hitTarget()),
+          _at(const Rect.fromLTWH(310, 110, 20, 40), fracTrailing),
+        ]),
+        phase: EnginePhase.composite,
+      );
+      _expectPrunedRegions(
+        binding.renderView,
+        _payload(<int, List<Rect>>{
+          1: const <Rect>[fracBarrier],
+        }, scale: 1.5),
+        pruned: <_CountingVisitChildrenBox>[fracTrailing],
+        byteIdentical: true,
+      );
+
+      // ViewConfiguration.fromView fractional DPRs where IEEE 754 (P / dpr) * dpr
+      // differs from P by 1 ULP (both underflowing and overflowing).
+      ViewConfiguration fromViewConfig(Size physicalSize, double dpr) => ViewConfiguration.fromView(
+        _FakeFlutterView(
+          viewId: nextFakeViewId++,
+          physicalSize: physicalSize,
+          devicePixelRatio: dpr,
+        ),
+      );
+
+      for (final ulpCase
+          in const <({String description, Size physicalSize, double dpr, bool checkBarrier})>[
+            (
+              description: 'underflowing 1-ULP 1920x1080 @ 2.75x',
+              physicalSize: Size(1920, 1080),
+              dpr: 2.75,
+              checkBarrier: true,
+            ),
+            (
+              description: 'underflowing 1-ULP verifier case 375x600 @ 0.67x',
+              physicalSize: Size(375, 600),
+              dpr: 0.67,
+              checkBarrier: false,
+            ),
+            (
+              description: 'overflowing 1-ULP 800x600 @ 2.75x',
+              physicalSize: Size(800, 600),
+              dpr: 2.75,
+              checkBarrier: true,
+            ),
+          ]) {
+        binding.renderView.configuration = fromViewConfig(ulpCase.physicalSize, ulpCase.dpr);
+        final Size logicalSize = ulpCase.physicalSize / ulpCase.dpr;
+        final Rect fullView = Offset.zero & logicalSize;
+
+        // Off-screen PV shifted by 1.0x view width leaves no 1-ULP phantom group
+        // and triggers no false-positive debugCheckHitTestRegions errors.
+        expectRegionsWithParity(
+          _OutsideBoundsStack(<RenderBox>[
+            _at(
+              fullView,
+              RenderFractionalTranslation(
+                translation: const Offset(1.0, 0.0),
+                child: _platformView(1),
+              ),
+            ),
+            _at(fullView, _hitTarget()),
+          ]),
+          null,
+          reason: '${ulpCase.description} (off-screen PV)',
+        );
+
+        if (ulpCase.checkBarrier) {
+          // Full-view barrier over a partially off-screen PV covers its clipped
+          // rect cleanly and triggers currentGroupFullyCovered early exit.
+          final trailing = _CountingVisitChildrenBox(child: _hitTarget());
+          layout(
+            _OutsideBoundsStack(<RenderBox>[
+              _at(
+                fullView,
+                RenderFractionalTranslation(
+                  translation: const Offset(0.5, 0.0),
+                  child: _platformView(1),
+                ),
+              ),
+              _at(fullView, _hitTarget()),
+              _at(Rect.fromLTWH(logicalSize.width * 0.6, 20, 40, 40), trailing),
+            ]),
+            phase: EnginePhase.composite,
+          );
+          _expectPrunedRegions(
+            binding.renderView,
+            _payload(<int, List<Rect>>{
+              1: <Rect>[fullView],
+            }, scale: ulpCase.dpr),
+            pruned: <_CountingVisitChildrenBox>[trailing],
+            byteIdentical: true,
+            reason: '${ulpCase.description} (barrier early exit)',
+          );
+        }
+      }
+    });
+
+    test('rotated, mirrored, and infinite-edge paint-clipped platform views intersect with '
+        'RenderView physical bounds', () {
+      binding.renderView.configuration = _viewConfiguration(devicePixelRatio: 2.0);
+      final cases = <({String description, RenderBox Function() build, Float64List? expected})>[
+        (
+          // Unrotated x=805..905 is outside viewBounds; 45 deg rotation brings left vertex to ~784.29.
+          description: 'rotated PV entering RenderView physical bounds',
+          build: () => _OutsideBoundsStack(<RenderBox>[
+            _at(
+              const Rect.fromLTWH(805, 100, 100, 100),
+              RenderTransform(
+                alignment: Alignment.center,
+                transform: Matrix4.rotationZ(math.pi / 4),
+                child: _platformView(1),
+              ),
+            ),
+            _at(const Rect.fromLTWH(790, 145, 8, 10), _hitTarget()),
+            _at(const Rect.fromLTWH(815, 140, 20, 20), _hitTarget()),
+          ]),
+          expected: _payload(<int, List<Rect>>{
+            1: const <Rect>[Rect.fromLTWH(790, 145, 8, 10)],
+          }, scale: 2.0),
+        ),
+        (
+          description: 'rotated PV remaining outside RenderView physical bounds',
+          build: () => _OutsideBoundsStack(<RenderBox>[
+            _at(
+              const Rect.fromLTWH(880, 100, 100, 100),
+              RenderTransform(
+                alignment: Alignment.center,
+                transform: Matrix4.rotationZ(math.pi / 4),
+                child: _platformView(1),
+              ),
+            ),
+            _at(const Rect.fromLTWH(900, 140, 40, 20), _hitTarget()),
+          ]),
+          expected: null,
+        ),
+        (
+          description: 'mirrored PV crossing left view edge',
+          build: () => _OutsideBoundsStack(<RenderBox>[
+            _at(
+              const Rect.fromLTWH(100, 200, 100, 100),
+              RenderTransform(
+                transform: Matrix4.diagonal3Values(-1, 1, 1),
+                child: _stack(<RenderBox>[
+                  _at(const Rect.fromLTWH(0, 0, 160, 80), _platformView(2)),
+                ], clipBehavior: Clip.none),
+              ),
+            ),
+            _at(const Rect.fromLTWH(20, 220, 40, 40), _hitTarget()),
+            _at(const Rect.fromLTWH(-50, 220, 40, 40), _hitTarget()),
+          ]),
+          expected: _payload(<int, List<Rect>>{
+            2: const <Rect>[Rect.fromLTWH(20, 220, 40, 40)],
+          }, scale: 2.0),
+        ),
+        (
+          description: 'partially off-screen PV under infinite-right paint clip',
+          build: () => _OutsideBoundsStack(<RenderBox>[
+            _at(
+              const Rect.fromLTWH(700, 50, 200, 100),
+              _TestClipRectBox(
+                clipRect: const Rect.fromLTRB(50, 0, double.infinity, 200),
+                child: _platformView(3),
+              ),
+            ),
+            _at(const Rect.fromLTWH(710, 60, 30, 30), _hitTarget()),
+            _at(const Rect.fromLTWH(760, 60, 30, 30), _hitTarget()),
+            _at(const Rect.fromLTWH(810, 60, 30, 30), _hitTarget()),
+          ]),
+          expected: _payload(<int, List<Rect>>{
+            3: const <Rect>[Rect.fromLTWH(760, 60, 30, 30)],
+          }, scale: 2.0),
+        ),
+        (
+          description: 'off-screen PV contained in infinite-right paint clip',
+          build: () => _OutsideBoundsStack(<RenderBox>[
+            _at(
+              const Rect.fromLTWH(850, 50, 100, 100),
+              _TestClipRectBox(
+                clipRect: const Rect.fromLTRB(0, 0, double.infinity, 200),
+                child: _platformView(4),
+              ),
+            ),
+            _at(const Rect.fromLTWH(860, 60, 40, 40), _hitTarget()),
+          ]),
+          expected: null,
+        ),
+        (
+          // Scale 1e307 at 2x DPR keeps transform finite (2e307, scaleProduct 4e307)
+          // while overflowing globalRect.right (2e307 * 100 = infinity), verifying
+          // !globalRect.isFinite rejects it before viewBounds clipping.
+          description: 'non-finite globalRect from extreme scale is not clamped by viewBounds',
+          build: () => _OutsideBoundsStack(<RenderBox>[
+            _at(
+              const Rect.fromLTWH(0, 0, 100, 100),
+              RenderTransform(
+                transform: Matrix4.diagonal3Values(1e307, 1, 1),
+                child: _platformView(5),
+              ),
+            ),
+            _at(const Rect.fromLTWH(10, 10, 50, 50), _hitTarget()),
+          ]),
+          expected: null,
+        ),
+      ];
+
+      for (final testCase in cases) {
+        expectRegionsWithParity(
+          testCase.build(),
+          testCase.expected,
+          byteIdentical: true,
+          reason: testCase.description,
+        );
+      }
+    });
   });
 
   group('claim rules', () {
@@ -3131,8 +3862,8 @@ void main() {
       );
     });
 
-    test('post-order claimers wrapping a paint-clipped platform view start no group and preserve '
-        'earlier attribution and coverage', () {
+    test('post-order claimers wrapping a paint-clipped or off-screen platform view start no group '
+        'and preserve earlier attribution and coverage', () {
       final wrappers = <({String description, RenderBox Function(RenderBox child) wrap})>[
         (
           description: 'RenderAbsorbPointer',
@@ -3146,51 +3877,120 @@ void main() {
           ),
         ),
       ];
+      final excludedPvs = <({String description, RenderBox Function(RenderBox child) wrap})>[
+        (description: 'paint-clipped', wrap: _clippedAway),
+        (description: 'off-screen', wrap: (RenderBox child) => _translated(900, 0, child)),
+      ];
 
       const claimerRect = Rect.fromLTWH(20, 20, 100, 100);
       const barrier = Rect.fromLTWH(0, 0, 250, 250);
+      const inViewCover = Rect.fromLTWH(700, 500, 100, 100);
 
       for (final wrapper in wrappers) {
-        // Alone: clipped-out platform view starts no group, so post-order
-        // claimer emits nothing.
-        final RenderStack aloneRoot = _stack(<RenderBox>[
-          _at(claimerRect, wrapper.wrap(_clippedAway(_platformView(1)))),
-        ]);
-        expectRegionsWithParity(aloneRoot, null, reason: '${wrapper.description} (alone)');
+        for (final excluded in excludedPvs) {
+          final label = '${wrapper.description} (${excluded.description})';
+          // Alone: excluded platform view starts no group, so post-order claimer emits nothing.
+          expectRegionsWithParity(
+            _OutsideBoundsStack(<RenderBox>[
+              _at(claimerRect, wrapper.wrap(excluded.wrap(_platformView(1)))),
+            ]),
+            null,
+            reason: '$label alone',
+          );
 
-        // Over a partially covered earlier visible platform view: post-order
-        // claim remains attributed to PV1.
-        final RenderStack attributedRoot = _stack(<RenderBox>[
-          _at(const Rect.fromLTWH(0, 0, 200, 200), _platformView(1)),
-          _at(claimerRect, wrapper.wrap(_clippedAway(_platformView(2)))),
-        ]);
-        expectRegionsWithParity(
-          attributedRoot,
-          _payload(<int, List<Rect>>{
-            1: <Rect>[claimerRect],
-          }),
-          byteIdentical: true,
-          reason: '${wrapper.description} (partial)',
-        );
+          // Over a partially covered earlier visible platform view: post-order
+          // claim remains attributed to PV1.
+          expectRegionsWithParity(
+            _OutsideBoundsStack(<RenderBox>[
+              _at(const Rect.fromLTWH(0, 0, 200, 200), _platformView(1)),
+              _at(claimerRect, wrapper.wrap(excluded.wrap(_platformView(2)))),
+            ]),
+            _payload(<int, List<Rect>>{
+              1: <Rect>[claimerRect],
+            }),
+            byteIdentical: true,
+            reason: '$label partial',
+          );
 
-        // After a covering barrier over PV1: clipped-out PV2 does not reset
-        // full coverage, so trailing subtrees remain pruned.
+          // After a covering barrier over PV1: excluded PV2 does not reset full
+          // coverage, so trailing subtrees remain pruned.
+          final trailing = _CountingVisitChildrenBox(child: _hitTarget());
+          layout(
+            _OutsideBoundsStack(<RenderBox>[
+              _at(const Rect.fromLTWH(0, 0, 200, 200), _platformView(1)),
+              _at(barrier, _hitTarget()),
+              _at(claimerRect, wrapper.wrap(excluded.wrap(_platformView(2)))),
+              _at(const Rect.fromLTWH(30, 30, 50, 50), trailing),
+            ]),
+            phase: EnginePhase.composite,
+          );
+          _expectPrunedRegions(
+            binding.renderView,
+            _payload(<int, List<Rect>>{
+              1: <Rect>[barrier],
+            }),
+            pruned: <_CountingVisitChildrenBox>[trailing],
+            byteIdentical: true,
+            reason: '$label covered',
+          );
+        }
+      }
+
+      // Partially off-screen platform views wrapped by post-order claimers at 2x DPR.
+      binding.renderView.configuration = _viewConfiguration(devicePixelRatio: 2.0);
+      for (final wrapper in wrappers) {
+        // In-view post-order claimer covering the visible slice triggers early-exit pruning.
         final trailing = _CountingVisitChildrenBox(child: _hitTarget());
-        final RenderStack coveredRoot = _stack(<RenderBox>[
-          _at(const Rect.fromLTWH(0, 0, 200, 200), _platformView(1)),
-          _at(barrier, _hitTarget()),
-          _at(claimerRect, wrapper.wrap(_clippedAway(_platformView(2)))),
-          _at(const Rect.fromLTWH(30, 30, 50, 50), trailing),
-        ]);
-        layout(coveredRoot, phase: EnginePhase.composite);
+        layout(
+          _OutsideBoundsStack(<RenderBox>[
+            _at(inViewCover, wrapper.wrap(_overflowBox(200, 200, _platformView(1)))),
+            _at(const Rect.fromLTWH(720, 520, 40, 40), trailing),
+          ]),
+          phase: EnginePhase.composite,
+        );
         _expectPrunedRegions(
           binding.renderView,
           _payload(<int, List<Rect>>{
-            1: <Rect>[barrier],
-          }),
+            1: const <Rect>[inViewCover],
+          }, scale: 2.0),
           pruned: <_CountingVisitChildrenBox>[trailing],
           byteIdentical: true,
-          reason: '${wrapper.description} (covered)',
+          reason: '${wrapper.description} covering partially off-screen PV',
+        );
+      }
+
+      const partiallyOffScreenAbsorber = Rect.fromLTWH(750, 550, 100, 100);
+      for (final absorberCase
+          in const <({String description, Rect rect, Offset pvShift, List<Rect> expected})>[
+            (
+              description: 'off-screen AbsorbPointer over partially off-screen PV',
+              rect: Rect.fromLTWH(820, 520, 100, 100),
+              pvShift: Offset(-120, -20),
+              expected: <Rect>[],
+            ),
+            (
+              description: 'partially off-screen AbsorbPointer over partially off-screen PV',
+              rect: partiallyOffScreenAbsorber,
+              pvShift: Offset(-50, -50),
+              expected: <Rect>[partiallyOffScreenAbsorber],
+            ),
+          ]) {
+        expectRegionsWithParity(
+          _OutsideBoundsStack(<RenderBox>[
+            _at(
+              absorberCase.rect,
+              RenderAbsorbPointer(
+                child: _translated(
+                  absorberCase.pvShift.dx,
+                  absorberCase.pvShift.dy,
+                  _overflowBox(200, 200, _platformView(1)),
+                ),
+              ),
+            ),
+          ]),
+          _payload(<int, List<Rect>>{1: absorberCase.expected}, scale: 2.0),
+          byteIdentical: true,
+          reason: absorberCase.description,
         );
       }
     });
@@ -6585,44 +7385,45 @@ void main() {
         wrap: (RenderBox child) =>
             _TestClipRectBox(clipRect: const Rect.fromLTRB(0, 0, double.nan, 40), child: child),
       ),
+      (
+        description: 'translated outside RenderView physical bounds',
+        wrap: (RenderBox child) => _translated(1000, 0, child),
+      ),
     ];
 
-    test(
-      'skips paint-clipped and non-finite clipped platform views and prunes subsequent subtrees',
-      () {
-        for (final testCase in clippedOutWrappers) {
-          final pvWrapper = _CountingVisitChildrenBox(child: _platformView(1));
-          final trailing = _CountingVisitChildrenBox(child: _hitTarget());
-          final RenderStack root = _stack(<RenderBox>[
-            _at(const Rect.fromLTWH(0, 0, 200, 150), testCase.wrap(pvWrapper)),
-            _at(const Rect.fromLTWH(10, 10, 100, 100), trailing),
-          ]);
+    test('skips paint-clipped, non-finite clipped, and off-screen platform views and prunes subsequent subtrees', () {
+      for (final testCase in clippedOutWrappers) {
+        final pvWrapper = _CountingVisitChildrenBox(child: _platformView(1));
+        final trailing = _CountingVisitChildrenBox(child: _hitTarget());
+        final RenderStack root = _stack(<RenderBox>[
+          _at(const Rect.fromLTWH(0, 0, 200, 150), testCase.wrap(pvWrapper)),
+          _at(const Rect.fromLTWH(10, 10, 100, 100), trailing),
+        ], clipBehavior: Clip.none);
 
-          layout(root, phase: EnginePhase.composite);
-          expect(
-            attachedPlatformViewsFor(binding.rootPipelineOwner),
-            hasLength(1),
-            reason: testCase.description,
-          );
-          expect(rootRegions(), isNull, reason: testCase.description);
+        layout(root, phase: EnginePhase.composite);
+        expect(
+          attachedPlatformViewsFor(binding.rootPipelineOwner),
+          hasLength(1),
+          reason: testCase.description,
+        );
+        expect(rootRegions(), isNull, reason: testCase.description);
 
-          pvWrapper.visitChildrenCount = 0;
-          _expectPrunedRegions(
-            binding.renderView,
-            null,
-            pruned: <_CountingVisitChildrenBox>[trailing],
-            reason: testCase.description,
-          );
-          // Visited once with early stop and once without, proving the clipped
-          // platform view was walked rather than skipped by a sliver adaptor.
-          expect(pvWrapper.visitChildrenCount, 2, reason: testCase.description);
-        }
-      },
-    );
+        pvWrapper.visitChildrenCount = 0;
+        _expectPrunedRegions(
+          binding.renderView,
+          null,
+          pruned: <_CountingVisitChildrenBox>[trailing],
+          reason: testCase.description,
+        );
+        // Visited once with early stop and once without, proving the clipped
+        // platform view was walked rather than skipped by a sliver adaptor.
+        expect(pvWrapper.visitChildrenCount, 2, reason: testCase.description);
+      }
+    });
 
     test(
       'preserves barrier early exit, group attribution, and debug verification with clipped-out, '
-      'transparent, and invisible platform views',
+      'off-screen, transparent, and invisible platform views',
       () {
         _setInvisiblePlatformViews(const <int>{2});
         const pv3Rect = Rect.fromLTWH(50, 50, 100, 100);
@@ -6642,7 +7443,7 @@ void main() {
           final pv4Wrapper = _CountingVisitChildrenBox(child: _platformView(4));
 
           final RenderStack root = _stack(<RenderBox>[
-            _at(const Rect.fromLTWH(400, 200, 50, 50), _clippedAway(_platformView(1))),
+            _at(const Rect.fromLTWH(400, 200, 50, 50), testCase.wrap(_platformView(1))),
             _at(const Rect.fromLTWH(0, 300, 80, 80), transparentSubtree),
             _at(const Rect.fromLTWH(100, 300, 80, 80), invisibleSubtree),
             _at(const Rect.fromLTWH(10, 10, 40, 40), betweenClippedAndVisible),
@@ -6651,7 +7452,7 @@ void main() {
             _at(const Rect.fromLTWH(60, 60, 40, 40), afterBarrierBeforeClipped),
             _at(const Rect.fromLTWH(400, 0, 200, 150), testCase.wrap(pv4Wrapper)),
             _at(const Rect.fromLTWH(70, 70, 50, 50), afterClippedAfterBarrier),
-          ]);
+          ], clipBehavior: Clip.none);
 
           layout(root, phase: EnginePhase.composite);
           expect(
@@ -6678,24 +7479,27 @@ void main() {
           expect(pv4Wrapper.visitChildrenCount, 2, reason: testCase.description);
         }
 
-        // A clipped-out platform view between a partially covered visible
-        // platform view and a later overlapping box starts no group, so the
-        // later claim remains attributed to the visible platform view.
+        // A clipped-out or off-screen platform view between a partially covered
+        // visible platform view and a later overlapping box starts no group, so
+        // the later claim remains attributed to the visible platform view.
         const claimBefore = Rect.fromLTWH(60, 60, 30, 30);
         const claimAfter = Rect.fromLTWH(100, 100, 30, 30);
-        final RenderStack attributionRoot = _stack(<RenderBox>[
-          _at(pv3Rect, _platformView(3)),
-          _at(claimBefore, _hitTarget()),
-          _at(const Rect.fromLTWH(400, 0, 50, 50), _clippedAway(_platformView(4))),
-          _at(claimAfter, _hitTarget()),
-        ]);
-        expectRegionsWithParity(
-          attributionRoot,
-          _payload(<int, List<Rect>>{
-            3: const <Rect>[claimBefore, claimAfter],
-          }),
-          byteIdentical: true,
-        );
+        for (final testCase in clippedOutWrappers) {
+          final RenderStack attributionRoot = _stack(<RenderBox>[
+            _at(pv3Rect, _platformView(3)),
+            _at(claimBefore, _hitTarget()),
+            _at(const Rect.fromLTWH(400, 0, 50, 50), testCase.wrap(_platformView(4))),
+            _at(claimAfter, _hitTarget()),
+          ], clipBehavior: Clip.none);
+          expectRegionsWithParity(
+            attributionRoot,
+            _payload(<int, List<Rect>>{
+              3: const <Rect>[claimBefore, claimAfter],
+            }),
+            byteIdentical: true,
+            reason: testCase.description,
+          );
+        }
       },
     );
   });
@@ -8266,6 +9070,50 @@ void main() {
         }),
       );
       expect(errors, isEmpty);
+    });
+
+    test('reports over- and under-claims only within visible RenderView physical bounds', () {
+      binding.renderView.configuration = _viewConfiguration(devicePixelRatio: 2.0);
+      _OutsideBoundsStack buildStack(List<RenderBox> extraChildren) =>
+          _OutsideBoundsStack(<RenderBox>[
+            _at(const Rect.fromLTWH(700, 500, 200, 200), _platformView(1)),
+            _at(const Rect.fromLTWH(900, 0, 100, 100), _platformView(2)),
+            ...extraChildren,
+          ]);
+
+      // Verifier ignores unclaimed/over-claiming boxes solely outside viewBounds.
+      expect(
+        captureFrameErrors(() {
+          regionsFor(
+            buildStack(<RenderBox>[
+              _at(const Rect.fromLTWH(820, 520, 60, 40), _UnclaimedOpaqueHitBox()),
+              _at(const Rect.fromLTWH(910, 10, 60, 40), _UnclaimedOpaqueHitBox()),
+              _at(const Rect.fromLTWH(820, 560, 60, 40), _OverclaimingHitBox()),
+            ]),
+          );
+        }),
+        isEmpty,
+      );
+
+      // Placing both inside the visible slice reports only the visible targets.
+      final visibleUnclaimed = _UnclaimedOpaqueHitBox();
+      final visibleOverclaimer = _OverclaimingHitBox();
+      final List<FlutterErrorDetails> visibleErrors = captureFrameErrors(() {
+        regionsFor(
+          buildStack(<RenderBox>[
+            _at(const Rect.fromLTWH(820, 520, 60, 40), _UnclaimedOpaqueHitBox()),
+            _at(const Rect.fromLTWH(710, 510, 35, 35), visibleUnclaimed),
+            _at(const Rect.fromLTWH(755, 555, 35, 35), visibleOverclaimer),
+          ]),
+        );
+      });
+      expect(
+        errorSummaries(visibleErrors),
+        unorderedMatches(<Matcher>[
+          allOf(contains('under-claim'), contains(describeIdentity(visibleUnclaimed))),
+          allOf(contains('over-claim'), contains(describeIdentity(visibleOverclaimer))),
+        ]),
+      );
     });
   });
 }
