@@ -1239,6 +1239,76 @@ void main() {
       ((owner.rootNode! as RenderView).child! as RenderStack).remove(pv);
       expectSingleAttachBeforeRender(isNull);
     });
+
+    test('debugLastHitTestRegionsFor traverses child owners even when parent has a rootNode, and clears when dropped', () {
+      final Rect claim = _ltwh(10, 20, 80, 40);
+      final PipelineOwner parentOwner = createViewOwner(_stack([_targetAt(claim)]));
+      final PipelineOwner childOwner = createPvView(1, claim);
+      parentOwner.adoptChild(childOwner);
+      var childDropped = false;
+      addTearDown(() {
+        if (!childDropped) {
+          parentOwner.dropChild(childOwner);
+        }
+      });
+
+      final Float64List expected = _oneGroup(1, [claim]);
+
+      compositeOwner(parentOwner);
+      compositeOwner(childOwner);
+      expect(regionsOf([childOwner, parentOwner]), [expected, expected]);
+
+      // Dropping and detaching the child clears debugLastHitTestRegionsFor on
+      // both parentOwner and childOwner.
+      parentOwner.dropChild(childOwner);
+      childDropped = true;
+      expect(debugLastHitTestRegionsFor(parentOwner), isNull);
+
+      childOwner.rootNode = null;
+      expect(debugLastHitTestRegionsFor(childOwner), isNull);
+    });
+
+    test('moving a PlatformViewRenderBox between PipelineOwners clears the old view scene and updates the new view scene on compositeFrame', () {
+      final attached1 = <Float64List?>[];
+      final attached2 = <Float64List?>[];
+      final Rect claim1 = _ltwh(10, 20, 80, 40);
+      final Rect claim2 = _ltwh(30, 50, 70, 60);
+      final PlatformViewRenderBox pv = _platformView(1);
+      final RenderStack root1 = _stack([_at(_ltwh(0, 0, 200, 200), pv), _targetAt(claim1)]);
+      final RenderStack root2 = _stack([_targetAt(claim2)]);
+
+      final regionsByScene = Map<ui.Scene, Float64List?>.identity();
+      debugAttachHitTestRegionsToSceneOverride = (ui.Scene scene, Float64List? regions) {
+        regionsByScene[scene] = regions;
+      };
+      addTearDown(() => debugAttachHitTestRegionsToSceneOverride = null);
+
+      final PipelineOwner owner1 = createViewOwner(
+        root1,
+        onRender: (ui.Scene scene) => attached1.add(regionsByScene.remove(scene)),
+      );
+      final PipelineOwner owner2 = createViewOwner(
+        root2,
+        onRender: (ui.Scene scene) => attached2.add(regionsByScene.remove(scene)),
+      );
+
+      final Float64List expected1 = _oneGroup(1, [claim1]);
+      final Float64List expected2 = _oneGroup(1, [claim2]);
+
+      compositeOwner(owner1);
+      compositeOwner(owner2);
+      expect(attached1, <Float64List?>[expected1]);
+      expect(attached2, <Float64List?>[null]);
+      expect(regionsOf([owner1, owner2]), [expected1, null]);
+
+      root1.remove(pv);
+      root2.insert(_at(_ltwh(0, 0, 300, 300), pv));
+      compositeOwner(owner1);
+      compositeOwner(owner2);
+      expect(attached1, <Float64List?>[expected1, null]);
+      expect(attached2, <Float64List?>[null, expected2]);
+      expect(regionsOf([owner1, owner2]), [null, expected2]);
+    });
   });
 
   group('when the flag is already on before setUp', () {

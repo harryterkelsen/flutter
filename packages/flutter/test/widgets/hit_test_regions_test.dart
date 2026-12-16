@@ -20,6 +20,7 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import '../services/fake_platform_views.dart';
+import 'multi_view_testing.dart';
 import 'two_dimensional_utils.dart';
 
 // Widgets are positioned in logical pixels but regions are in physical
@@ -1764,4 +1765,376 @@ void main() {
       2: <Rect>{rect, childTarget},
     });
   });
+
+  testWidgets(
+    'multi-view ViewCollection delivers separate Scene payloads per view, updates per-view DPR, moves platform view between views, and clears payload on view removal',
+    (WidgetTester tester) async {
+      configureTestView(tester);
+
+      final recorder = _SceneHitTestRegionsRecorder();
+      final view1 = _RecordingFakeView(tester.view, recorder: recorder);
+      final view2 = _RecordingFakeView(tester.view, viewId: 101, recorder: recorder);
+
+      Widget buildView1({bool includePv2 = false}) {
+        return _multiViewStack(
+          view: view1,
+          children: <Widget>[
+            _positionedPlatformView(_platformView(1)),
+            _opaqueTarget(const Rect.fromLTWH(10, 20, 50, 60)),
+            if (includePv2) ...<Widget>[
+              _positionedPlatformView(_platformView(2)),
+              _opaqueTarget(const Rect.fromLTWH(30, 40, 70, 80)),
+            ],
+          ],
+        );
+      }
+
+      Widget buildView2({
+        required bool withPlatformView,
+        bool withTransparentPlatformView = false,
+      }) {
+        return _multiViewStack(
+          view: view2,
+          children: <Widget>[
+            if (withTransparentPlatformView)
+              _positionedPlatformView(
+                _platformView(3, hitTestBehavior: PlatformViewHitTestBehavior.transparent),
+              ),
+            if (withPlatformView) _positionedPlatformView(_platformView(2)),
+            _opaqueTarget(const Rect.fromLTWH(30, 40, 70, 80)),
+          ],
+        );
+      }
+
+      final expectedView1 = Float64List.fromList(<double>[1.0, 1.0, 10.0, 20.0, 60.0, 80.0]);
+      final expectedView2 = Float64List.fromList(<double>[2.0, 1.0, 30.0, 40.0, 100.0, 120.0]);
+
+      // 1. Initially only view1 has a platform view; view2 has no platform view.
+      // view1's Scene receives its payload; view2's Scene receives null.
+      await tester.pumpWidget(
+        wrapWithView: false,
+        ViewCollection(views: <Widget>[buildView1(), buildView2(withPlatformView: false)]),
+      );
+
+      expect(view1.lastHitTestRegions, equals(expectedView1));
+      expect(view2.lastHitTestRegions, isNull);
+
+      // 2. Add platform view 2 to view 2. Both views receive separate Scene payloads.
+      await tester.pumpWidget(
+        wrapWithView: false,
+        ViewCollection(views: <Widget>[buildView1(), buildView2(withPlatformView: true)]),
+      );
+      expect(view1.lastHitTestRegions, equals(expectedView1));
+      expect(view2.lastHitTestRegions, equals(expectedView2));
+
+      // Update DPR on view2 only via onMetricsChanged -> view2's payload
+      // coordinates scale by DPR 2.0 on the next pumped frame without a rebuild.
+      view2.devicePixelRatio = 2.0;
+      await tester.pump();
+      expect(view1.lastHitTestRegions, equals(expectedView1));
+      expect(
+        view2.lastHitTestRegions,
+        equals(Float64List.fromList(<double>[2.0, 1.0, 60.0, 80.0, 200.0, 240.0])),
+      );
+
+      // 3. Move platform view 2 from view2 to view1.
+      // view2's Scene receives null and view1's Scene has both groups 1 and 2.
+      view2.devicePixelRatio = 1.0;
+      await tester.pumpWidget(
+        wrapWithView: false,
+        ViewCollection(
+          views: <Widget>[buildView1(includePv2: true), buildView2(withPlatformView: false)],
+        ),
+      );
+      expect(view2.lastHitTestRegions, isNull);
+      expect(
+        view1.lastHitTestRegions,
+        equals(
+          Float64List.fromList(<double>[
+            1.0,
+            1.0,
+            10.0,
+            20.0,
+            60.0,
+            80.0,
+            2.0,
+            1.0,
+            30.0,
+            40.0,
+            100.0,
+            120.0,
+          ]),
+        ),
+      );
+
+      // 4. Detach the last interceptable platform view from view2 while a
+      // transparent platform view stays attached -> view2's Scene clears to
+      // null on the next composited frame without affecting view1.
+      await tester.pumpWidget(
+        wrapWithView: false,
+        ViewCollection(
+          views: <Widget>[
+            buildView1(),
+            buildView2(withPlatformView: true, withTransparentPlatformView: true),
+          ],
+        ),
+      );
+      expect(view2.lastHitTestRegions, equals(expectedView2));
+
+      await tester.pumpWidget(
+        wrapWithView: false,
+        ViewCollection(
+          views: <Widget>[
+            buildView1(),
+            buildView2(withPlatformView: false, withTransparentPlatformView: true),
+          ],
+        ),
+      );
+      expect(view2.lastHitTestRegions, isNull);
+      expect(view1.lastHitTestRegions, equals(expectedView1));
+
+      // 5. Re-pump with platform view 2 back in view2, then remove view2's
+      // View widget from ViewCollection -> view2's PipelineOwner is dropped so
+      // only view1 remains, and removing view1 clears rootPipelineOwner's
+      // cached payload to null.
+      await tester.pumpWidget(
+        wrapWithView: false,
+        ViewCollection(views: <Widget>[buildView1(), buildView2(withPlatformView: true)]),
+      );
+      expect(view2.lastHitTestRegions, equals(expectedView2));
+
+      final childOwnersBefore = <PipelineOwner>[];
+      RendererBinding.instance.rootPipelineOwner.visitChildren(childOwnersBefore.add);
+      expect(childOwnersBefore, hasLength(2));
+
+      await tester.pumpWidget(wrapWithView: false, ViewCollection(views: <Widget>[buildView1()]));
+      final childOwnersAfter = <PipelineOwner>[];
+      RendererBinding.instance.rootPipelineOwner.visitChildren(childOwnersAfter.add);
+      expect(childOwnersAfter, hasLength(1));
+      expect((childOwnersAfter.single.rootNode! as RenderView).flutterView, view1);
+      expect(view1.lastHitTestRegions, equals(expectedView1));
+      expect(_lastPayload(), equals(expectedView1));
+
+      await tester.pumpWidget(wrapWithView: false, const ViewCollection(views: <Widget>[]));
+      expect(_lastPayload(), isNull);
+    },
+  );
+
+  testWidgets(
+    'ViewAnchor child view delivers hit-test regions, exposes debugLastHitTestRegionsFor through rootPipelineOwner, and clears on removal',
+    (WidgetTester tester) async {
+      configureTestView(tester);
+
+      final recorder = _SceneHitTestRegionsRecorder();
+      final secondView = _RecordingFakeView(tester.view, recorder: recorder);
+
+      await tester.pumpWidget(
+        Directionality(
+          textDirection: TextDirection.ltr,
+          child: ViewAnchor(
+            view: _multiViewStack(
+              view: secondView,
+              children: <Widget>[
+                _positionedPlatformView(_platformView(2)),
+                _opaqueTarget(const Rect.fromLTWH(30, 40, 70, 80)),
+              ],
+            ),
+            child: const SizedBox(width: 100, height: 100),
+          ),
+        ),
+      );
+
+      final expectedPayload = Float64List.fromList(<double>[2.0, 1.0, 30.0, 40.0, 100.0, 120.0]);
+      expect(secondView.lastHitTestRegions, equals(expectedPayload));
+      expect(_lastPayload(), equals(expectedPayload));
+
+      // Remove the ViewAnchor's child view -> debugLastHitTestRegionsFor on
+      // rootPipelineOwner becomes null.
+      await tester.pumpWidget(
+        const Directionality(
+          textDirection: TextDirection.ltr,
+          child: ViewAnchor(child: SizedBox(width: 100, height: 100)),
+        ),
+      );
+      expect(_lastPayload(), isNull);
+    },
+  );
+
+  testWidgets(
+    'toggling isAutomaticPointerInterceptorsEnabled off and back on at runtime clears and restores hit-test regions across ViewCollection and ViewAnchor views',
+    (WidgetTester tester) async {
+      configureTestView(tester);
+
+      final recorder = _SceneHitTestRegionsRecorder();
+      final firstView = _RecordingFakeView(tester.view, recorder: recorder);
+      final secondView = _RecordingFakeView(tester.view, viewId: 101, recorder: recorder);
+      final thirdView = _RecordingFakeView(tester.view, viewId: 102, recorder: recorder);
+
+      await tester.pumpWidget(
+        wrapWithView: false,
+        ViewCollection(
+          views: <Widget>[
+            _multiViewStack(
+              view: firstView,
+              children: <Widget>[
+                _positionedPlatformView(_platformView(1)),
+                _opaqueTarget(const Rect.fromLTWH(10, 20, 50, 60)),
+              ],
+            ),
+            _multiViewStack(
+              view: secondView,
+              children: <Widget>[
+                _positionedPlatformView(_platformView(2)),
+                _opaqueTarget(const Rect.fromLTWH(30, 40, 70, 80)),
+              ],
+              viewAnchorChild: _multiViewStack(
+                view: thirdView,
+                children: <Widget>[
+                  _positionedPlatformView(_platformView(3)),
+                  _opaqueTarget(const Rect.fromLTWH(5, 15, 25, 35)),
+                ],
+              ),
+            ),
+          ],
+        ),
+      );
+
+      final expectedFirst = Float64List.fromList(<double>[1.0, 1.0, 10.0, 20.0, 60.0, 80.0]);
+      final expectedSecond = Float64List.fromList(<double>[2.0, 1.0, 30.0, 40.0, 100.0, 120.0]);
+      final expectedThird = Float64List.fromList(<double>[3.0, 1.0, 5.0, 15.0, 30.0, 50.0]);
+      expect(firstView.lastHitTestRegions, equals(expectedFirst));
+      expect(secondView.lastHitTestRegions, equals(expectedSecond));
+      expect(thirdView.lastHitTestRegions, equals(expectedThird));
+      expect(_lastPayload(), isNotNull);
+
+      isAutomaticPointerInterceptorsEnabled = false;
+      expect(tester.binding.hasScheduledFrame, isFalse);
+      expect(_lastPayload(), isNotNull);
+
+      // The next composited frame clears cached regions and renders scenes with
+      // null hit-test regions for every view.
+      tester.binding.scheduleFrame();
+      await tester.pump();
+      expect(_lastPayload(), isNull);
+      expect(firstView.lastHitTestRegions, isNull);
+      expect(secondView.lastHitTestRegions, isNull);
+      expect(thirdView.lastHitTestRegions, isNull);
+
+      // Re-enabling recomputes and re-attaches regions for every view on the
+      // next composited frame.
+      isAutomaticPointerInterceptorsEnabled = true;
+      expect(tester.binding.hasScheduledFrame, isFalse);
+      tester.binding.scheduleFrame();
+      await tester.pump();
+      expect(firstView.lastHitTestRegions, equals(expectedFirst));
+      expect(secondView.lastHitTestRegions, equals(expectedSecond));
+      expect(thirdView.lastHitTestRegions, equals(expectedThird));
+      expect(_lastPayload(), isNotNull);
+    },
+  );
+
+  testWidgets(
+    'reparenting a GlobalKey-keyed platform view between two Views in a single frame clears source view and updates destination view',
+    (WidgetTester tester) async {
+      configureTestView(tester);
+
+      final recorder = _SceneHitTestRegionsRecorder();
+      final firstView = _RecordingFakeView(tester.view, recorder: recorder);
+      final secondView = _RecordingFakeView(tester.view, viewId: 101, recorder: recorder);
+      final GlobalKey pvKey = GlobalKey();
+      final Widget keyedPv = KeyedSubtree(key: pvKey, child: _platformView(1));
+
+      Widget buildTrees({required bool pvInSecondView}) {
+        return ViewCollection(
+          views: <Widget>[
+            _multiViewStack(
+              view: firstView,
+              children: <Widget>[
+                if (!pvInSecondView) _positionedPlatformView(keyedPv),
+                _opaqueTarget(const Rect.fromLTWH(10, 20, 50, 60)),
+              ],
+            ),
+            _multiViewStack(
+              view: secondView,
+              children: <Widget>[
+                if (pvInSecondView) _positionedPlatformView(keyedPv),
+                _opaqueTarget(const Rect.fromLTWH(30, 40, 70, 80)),
+              ],
+            ),
+          ],
+        );
+      }
+
+      await tester.pumpWidget(wrapWithView: false, buildTrees(pvInSecondView: false));
+      expect(
+        firstView.lastHitTestRegions,
+        equals(Float64List.fromList(<double>[1.0, 1.0, 10.0, 20.0, 60.0, 80.0])),
+      );
+      expect(secondView.lastHitTestRegions, isNull);
+
+      await tester.pumpWidget(wrapWithView: false, buildTrees(pvInSecondView: true));
+      expect(firstView.lastHitTestRegions, isNull);
+      expect(
+        secondView.lastHitTestRegions,
+        equals(Float64List.fromList(<double>[1.0, 1.0, 30.0, 40.0, 100.0, 120.0])),
+      );
+    },
+  );
+}
+
+Widget _multiViewStack({
+  required ui.FlutterView view,
+  required List<Widget> children,
+  Widget? viewAnchorChild,
+}) {
+  final stack = Stack(children: children);
+  return View(
+    view: view,
+    child: Directionality(
+      textDirection: TextDirection.ltr,
+      child: viewAnchorChild != null ? ViewAnchor(view: viewAnchorChild, child: stack) : stack,
+    ),
+  );
+}
+
+Widget _positionedPlatformView(Widget child) =>
+    _positioned(const Rect.fromLTWH(0, 0, 200, 200), child);
+
+class _SceneHitTestRegionsRecorder {
+  _SceneHitTestRegionsRecorder() {
+    debugAttachHitTestRegionsToSceneOverride = (ui.Scene scene, Float64List? regions) {
+      _regionsByScene[scene] = regions;
+    };
+    addTearDown(() => debugAttachHitTestRegionsToSceneOverride = null);
+  }
+
+  final Map<ui.Scene, Float64List?> _regionsByScene = Map<ui.Scene, Float64List?>.identity();
+
+  Float64List? takeRegions(ui.Scene scene) => _regionsByScene.remove(scene);
+}
+
+class _RecordingFakeView extends FakeView {
+  _RecordingFakeView(super.view, {super.viewId, required this._recorder});
+
+  final _SceneHitTestRegionsRecorder _recorder;
+
+  double _devicePixelRatio = 1.0;
+
+  @override
+  double get devicePixelRatio => _devicePixelRatio;
+
+  @override
+  set devicePixelRatio(double value) {
+    _devicePixelRatio = value;
+    platformDispatcher.notifyMetricsChanged();
+  }
+
+  Float64List? _lastHitTestRegions;
+
+  Float64List? get lastHitTestRegions => _lastHitTestRegions;
+
+  @override
+  void render(ui.Scene scene, {Size? size}) {
+    _lastHitTestRegions = _recorder.takeRegions(scene);
+  }
 }
