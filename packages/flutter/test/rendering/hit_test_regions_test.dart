@@ -1242,11 +1242,8 @@ void main() {
 
     test('debugLastHitTestRegionsFor traverses child owners even when parent has a rootNode, and clears when dropped', () {
       final Rect claim = _ltwh(10, 20, 80, 40);
-      final PipelineOwner parentOwner = createViewOwner(
-        _stack([_targetAt(claim)]),
-        onRender: (_) {},
-      );
-      final PipelineOwner childOwner = createPvView(1, claim, onRender: (_) {});
+      final PipelineOwner parentOwner = createViewOwner(_stack([_targetAt(claim)]));
+      final PipelineOwner childOwner = createPvView(1, claim);
       parentOwner.adoptChild(childOwner);
       var childDropped = false;
       addTearDown(() {

@@ -1772,8 +1772,8 @@ void main() {
       configureTestView(tester);
 
       final recorder = _SceneHitTestRegionsRecorder();
-      final view1 = _TestFlutterView(tester.view, recorder: recorder);
-      final view2 = _TestFlutterView(tester.view, viewId: 101, recorder: recorder);
+      final view1 = _RecordingFakeView(tester.view, recorder: recorder);
+      final view2 = _RecordingFakeView(tester.view, viewId: 101, recorder: recorder);
 
       Widget buildView1({bool includePv2 = false}) {
         return _multiViewStack(
@@ -1926,7 +1926,7 @@ void main() {
       configureTestView(tester);
 
       final recorder = _SceneHitTestRegionsRecorder();
-      final secondView = _TestFlutterView(tester.view, recorder: recorder);
+      final secondView = _RecordingFakeView(tester.view, recorder: recorder);
 
       await tester.pumpWidget(
         Directionality(
@@ -1966,9 +1966,9 @@ void main() {
       configureTestView(tester);
 
       final recorder = _SceneHitTestRegionsRecorder();
-      final firstView = _TestFlutterView(tester.view, recorder: recorder);
-      final secondView = _TestFlutterView(tester.view, viewId: 101, recorder: recorder);
-      final thirdView = _TestFlutterView(tester.view, viewId: 102, recorder: recorder);
+      final firstView = _RecordingFakeView(tester.view, recorder: recorder);
+      final secondView = _RecordingFakeView(tester.view, viewId: 101, recorder: recorder);
+      final thirdView = _RecordingFakeView(tester.view, viewId: 102, recorder: recorder);
 
       await tester.pumpWidget(
         wrapWithView: false,
@@ -2039,8 +2039,8 @@ void main() {
       configureTestView(tester);
 
       final recorder = _SceneHitTestRegionsRecorder();
-      final firstView = _TestFlutterView(tester.view, recorder: recorder);
-      final secondView = _TestFlutterView(tester.view, viewId: 101, recorder: recorder);
+      final firstView = _RecordingFakeView(tester.view, recorder: recorder);
+      final secondView = _RecordingFakeView(tester.view, viewId: 101, recorder: recorder);
       final GlobalKey pvKey = GlobalKey();
       final Widget keyedPv = KeyedSubtree(key: pvKey, child: _platformView(1));
 
@@ -2113,8 +2113,8 @@ class _SceneHitTestRegionsRecorder {
   Float64List? takeRegions(ui.Scene scene) => _regionsByScene.remove(scene);
 }
 
-class _TestFlutterView extends FakeView {
-  _TestFlutterView(super.view, {super.viewId, required this._recorder});
+class _RecordingFakeView extends FakeView {
+  _RecordingFakeView(super.view, {super.viewId, required this._recorder});
 
   final _SceneHitTestRegionsRecorder _recorder;
 
@@ -2126,7 +2126,7 @@ class _TestFlutterView extends FakeView {
   @override
   set devicePixelRatio(double value) {
     _devicePixelRatio = value;
-    platformDispatcher.onMetricsChanged?.call();
+    platformDispatcher.notifyMetricsChanged();
   }
 
   Float64List? _lastHitTestRegions;
