@@ -2931,6 +2931,52 @@ void main() {
       expect(debugCheckHitTestRegions, isTrue);
     });
   }
+
+  testWidgets(
+    'SemanticsDebugger suppresses child hit-test regions while preserving nested platform views and external overlays',
+    (WidgetTester tester) async {
+      enablePass(tester);
+      const innerOverlay = Rect.fromLTWH(20, 30, 80, 40);
+      const externalOverlay = Rect.fromLTWH(150, 80, 90, 50);
+
+      final Widget debugger = SemanticsDebugger(
+        child: Stack(
+          children: <Widget>[
+            _positioned(const Rect.fromLTWH(0, 0, 500, 500), _platformView(1)),
+            _opaqueTarget(innerOverlay),
+          ],
+        ),
+      );
+
+      await tester.pumpWidget(Directionality(textDirection: TextDirection.ltr, child: debugger));
+      expect(_lastRegions(), <int, Set<Rect>>{1: <Rect>{}});
+      expect(tester.takeException(), isNull);
+      _expectLastPayloadByteIdenticalParity(
+        RendererBinding.instance.renderViews.single,
+        reason: 'SemanticsDebugger without external overlay',
+      );
+
+      await tester.pumpWidget(
+        Directionality(
+          textDirection: TextDirection.ltr,
+          child: Stack(
+            children: <Widget>[
+              Positioned.fill(child: debugger),
+              _opaqueTarget(externalOverlay),
+            ],
+          ),
+        ),
+      );
+      expect(_lastRegions(), <int, Set<Rect>>{
+        1: <Rect>{externalOverlay},
+      });
+      expect(tester.takeException(), isNull);
+      _expectLastPayloadByteIdenticalParity(
+        RendererBinding.instance.renderViews.single,
+        reason: 'SemanticsDebugger with external overlay',
+      );
+    },
+  );
 }
 
 class _VisitCounter extends SingleChildRenderObjectWidget {
